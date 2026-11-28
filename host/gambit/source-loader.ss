@@ -2,19 +2,7 @@
 ;; replay compiled code for a resolved source file through the optional loader
 ;; procedure. The default always interprets the file.
 
-(define (gambit-namespace-path name)
-  (let ((chars (string->list name)))
-    (let check ((rest chars) (need-name? #t))
-      (unless (cond
-                ((null? rest) (not need-name?))
-                ((char=? (car rest) #\.) (and (not need-name?) (check (cdr rest) #t)))
-                ((or (char-alphabetic? (car rest)) (char-numeric? (car rest))
-                     (memv (car rest) '(#\- #\_)))
-                 (check (cdr rest) #f))
-                (else #f))
-        (throw-jvm 'IllegalArgumentException (string-append "Invalid namespace: " name))))
-    (list->string
-      (map (lambda (ch) (case ch ((#\.) #\/) ((#\-) #\_) (else ch))) chars))))
+(##include "../source-resolver.ss")
 
 ;; Gambit's reader tags bracket-delimited lists. Raw Scheme in loaded
 ;; Jolt libraries uses R6RS brackets as grouping delimiters.
@@ -56,17 +44,6 @@
           #!optional (load-file gambit-load-source-file)
                      (compiled-file (lambda (name file) #f)))
   (define loaded (make-table test: string=?))
-  (define (find-file name)
-    (let ((base (gambit-namespace-path name)))
-      (let find-root ((rest roots))
-        (and (pair? rest)
-             (let find-suffix ((suffixes (cdar rest)))
-               (if (null? suffixes)
-                   (find-root (cdr rest))
-                   (let ((file (string-append (caar rest) "/" base (car suffixes))))
-                     (if (and (file-exists? file) (eq? 'regular (file-type file)))
-                         file
-                         (find-suffix (cdr suffixes))))))))))
   (define (load-namespace name force?)
     (when force?
       (throw-jvm 'UnsupportedOperationException
@@ -79,7 +56,10 @@
         ((failed)
          (throw-jvm 'IllegalStateException (string-append "Earlier namespace load failed: " name)))
         (else
-         (let* ((file (find-file name))
+         (let* ((file (source-find-file roots name
+                              (lambda (path)
+                                (and (file-exists? path)
+                                     (eq? 'regular (file-type path))))))
                 (initialize (and file (compiled-file name file)))
                 (trace? (and (not initialize) (getenv "JOLT_TRACE_SOURCE" #f))))
            (unless file

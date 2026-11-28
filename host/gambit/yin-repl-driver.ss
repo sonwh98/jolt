@@ -99,12 +99,7 @@
           (joltffi-ensure-bridge! 'yin.repl)
           (let ((load-ns
                   (gambit-install-source-loader!
-                    (list (list (path-expand "host/gambit/yin" jolt-root) ".jolt")
-                          (list (path-expand "src/jolt" root) ".jolt" ".cljc" ".clj")
-                          (list (path-expand "src/cljc" root) ".cljc" ".clj")
-                          (list (path-expand "src/clj" root) ".clj")
-                          (list (path-expand "stdlib" jolt-root) ".jolt" ".cljc" ".clj")
-                          (list (path-expand "jolt-core" jolt-root) ".cljc" ".clj"))
+                    (source-yin-roots path-expand "host/gambit/yin" jolt-root root)
                     '("clojure.core") load-file compiled-file)))
             (parameterize ((current-directory root))
               (let* ((audit? (getenv "JOLT_YIN_AUDIT" #f))

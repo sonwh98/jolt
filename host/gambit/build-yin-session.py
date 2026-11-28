@@ -40,6 +40,7 @@ def session_key(kernel, runtime, datomworld):
              for name in ("jolt", "cljc", "clj")), runtime / "stdlib", runtime / "jolt-core",
              REPO / "jolt-core"]
     paths = [kernel, REPO / "Makefile", *HOST.glob("yin-*.ss"), HOST / "source-loader.ss",
+             REPO / "host/source-resolver.ss",
              HOST / "host-apply.ss", HOST / "unbound-vars-lib.ss",
              *HOST.joinpath("yin").glob("*.ss"),
              HOST / "build-yin-session.py", HOST / "gen-seed.ss",

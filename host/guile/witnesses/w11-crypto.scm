@@ -24,8 +24,47 @@
 (use-modules (system foreign)
              (system foreign-library)
              (rnrs bytevectors)
+             ((rnrs io ports) #:select (get-string-all))
              (srfi srfi-1)
              (srfi srfi-13))
+
+(define (run-capture program args)
+  (let* ((pipe-ends (pipe))
+         (input (car pipe-ends))
+         (output (cdr pipe-ends)))
+    (dynamic-wind
+      (lambda () #t)
+      (lambda ()
+        (let ((pid (spawn program (cons program args)
+                          #:output output #:error output)))
+          (close-port output)
+          (let ((text (get-string-all input)))
+            (cons (if (eof-object? text) "" text) (cdr (waitpid pid))))))
+      (lambda ()
+        (unless (port-closed? output) (close-port output))
+        (close-port input)))))
+
+(define (crypto-path library)
+  ;; Dl_info holds four pointers, starting with the loaded image's pathname.
+  (let* ((dladdr (foreign-library-function #f "dladdr"
+                                           #:return-type int
+                                           #:arg-types '(* *)))
+         (types '(* * * *))
+         (info (make-c-struct types (make-list 4 %null-pointer)))
+         (symbol (foreign-library-pointer library "EVP_sha256")))
+    (and (not (zero? (dladdr symbol info)))
+         (pointer->string (car (parse-c-struct info types))))))
+
+;; Apple's system dylib can abort inside dlopen. Only the child attempts
+;; the Darwin bare-name lookup. The parent may reopen a resolved absolute
+;; path after a clean probe, never the bare name.
+(when (member "--probe-bare-libcrypto" (cdr (command-line)))
+  (let ((path (false-if-exception
+               (crypto-path (load-foreign-library "libcrypto")))))
+    (if (and path (string-prefix? "/" path)
+             (not (string-prefix? "/usr/lib/" path)))
+        (begin (display path) (newline) (exit 0))
+        (exit 1))))
 
 (define fails 0)
 (define (check label ok)
@@ -49,10 +88,37 @@
 its absence here is expected on a stock install~%"))
 
 ;; ---- K2 libcrypto SHA-256 known-answer -------------------------------------------
+(define (load-darwin-crypto)
+  (let* ((brew (false-if-exception (run-capture "brew" '("--prefix" "openssl@3"))))
+         (prefix (and brew (zero? (cdr brew)) (string-trim-both (car brew))))
+         (path (string-append
+                (if (and prefix (string-prefix? "/" prefix))
+                    prefix
+                    "/opt/homebrew/opt/openssl@3")
+                "/lib/libcrypto.3.dylib")))
+    (or (false-if-exception (load-foreign-library path))
+        (let* ((probe (run-capture (or (getenv "GUILE") "guile")
+                                   (list "--no-auto-compile" (current-filename)
+                                         "--probe-bare-libcrypto")))
+               (output (car probe))
+               (resolved (string-trim-both output)))
+          (cond
+           ((string-contains output "is loading libcrypto in an unsafe way")
+            (format #t "K2a refused Apple's system libcrypto stub. Install OpenSSL 3 (brew install openssl@3).~%")
+            (display output)
+            #f)
+           ((and (zero? (cdr probe)) (string-prefix? "/" resolved))
+            (false-if-exception (load-foreign-library resolved)))
+           (else #f))))))
+
 (define libcrypto
-  (or (false-if-exception (load-foreign-library "libcrypto"))
-      (false-if-exception (load-foreign-library "crypto"))))
-(check "K2a libcrypto loadable through (system foreign-library)"
+  (if (string=? (utsname:sysname (uname)) "Darwin")
+      (load-darwin-crypto)
+      (any (lambda (name) (false-if-exception (load-foreign-library name)))
+           '("libcrypto.so.3" "libcrypto" "crypto"))))
+(when libcrypto
+  (format #t "K2a libcrypto resolved to ~a~%" (crypto-path libcrypto)))
+(check "K2a OpenSSL libcrypto available through (system foreign-library)"
        (and libcrypto #t))
 
 (when libcrypto

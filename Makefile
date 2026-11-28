@@ -189,7 +189,7 @@ CI-GATES := submodules values recordinline corpus nsaudit unit documented grenad
   certify gambitcheck gambitkernel gambitgencheck gambitseedcheck gambitboot gambiteval gambitunbound gambitvars gambitstatics gambittwins gambitprofile grenadinecheck fibers fiberspoll gosm asynctimer ticks interruptnest monitorescape windescape threadsafety maskedacquire ioerrno cas flow
 # The Android shard pool has no provisioned Guile.
 ifeq ($(JOLT-BIONIC),)
-CI-GATES += guilegencheck guileseedcheck guilecheck guilekernel guileeval guileboot guilevars guilestatics guiletwins guileprofile guileunbound
+CI-GATES += guilegencheck guileseedcheck guilecheck guilekernel guileeval guileboot guilevars guilestatics guiletwins guileprofile guileunbound guilesourceload
 endif
 TEST-GATES := submodules selfhost ci
 
@@ -1912,10 +1912,12 @@ GUILE-SKIP = if [ -n "$$JOLT_REQUIRE_GUILE" ]; then \
 	  echo "$@: guile not installed (GUILE_PREFIX=$(GUILE_PREFIX)) — skipped"; \
 	fi
 
-$(GUILE_PLATFORM_LIB): host/guile/ffi/platform.c
+GUILE-BLAKE3 := $(addprefix host/guile/ffi/blake3/,blake3.c blake3_dispatch.c blake3_portable.c)
+GUILE-BLAKE3-FLAGS := -Wno-unused-function -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512 -DBLAKE3_USE_NEON=0
+$(GUILE_PLATFORM_LIB): host/guile/ffi/platform.c $(GUILE-BLAKE3) $(wildcard host/guile/ffi/blake3/*.h)
 	@mkdir -p build/guile
 	@set -eu; out=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$out"' EXIT; \
-	  set -x; $(CC) $(GUILE_CC_FLAGS) $(GUILE_LD_FLAGS) $< -o "$$out"; \
+	  set -x; $(CC) $(GUILE_CC_FLAGS) $(GUILE_LD_FLAGS) $(GUILE-BLAKE3-FLAGS) $< $(GUILE-BLAKE3) -o "$$out"; \
 	  mv -f "$$out" "$@"
 
 # Gambit adapter gate (G1, jolt-mj95.2): loads host/gambit/{prelude-shims,
@@ -2465,7 +2467,7 @@ guileseedcheck:
 	  cmp "$$out/image.ss" host/guile/seed/image.ss; \
 	  echo "$@: both Guile seed files are current"
 
-GUILE-RUNTIME-GATES := guilecheck guilekernel guileeval guileboot guilevars guilestatics guiletwins guileprofile guileunbound
+GUILE-RUNTIME-GATES := guilecheck guilekernel guileeval guileboot guilevars guilestatics guiletwins guileprofile guileunbound guilesourceload
 .PHONY: $(GUILE-RUNTIME-GATES)
 $(GUILE-RUNTIME-GATES):
 	$(GUILE-RUN-GATE)

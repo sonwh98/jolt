@@ -1,0 +1,2 @@
+(ns p4.entry (:require [p4.dependency :as dep]))
+(def answer #?(:guile (+ dep/value 2) :default :wrong-feature))

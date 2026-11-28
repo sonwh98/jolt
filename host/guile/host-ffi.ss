@@ -1,4 +1,4 @@
-;; Public FFI is reserved for qualification after the adapter gate slice.
+;; Phase 4 qualifies the public int32 size query.
 (define (guile-ffi-refusal name)
   (lambda args
     (throw-jvm 'UnsupportedOperationException
@@ -11,6 +11,19 @@
             (def-var! "jolt.ffi" name
               (guile-ffi-refusal (string-append "jolt.ffi/" name))))
   '(
+    "read-into!"
+    "__read-into!"
+    "__read-into-typed!"
+    "__write-array-typed"
+    "__byte-buffer"
+    "free-callable"
+    "register-export"
+    "__arena-callback"
+    "__auto-guard!"
+    "__auto-reclaimed"
+    "__gc-stall-reporter!"
+    "stack-args-correct?"
+    "load-native"
     "load-library"
     "loaded?"
     "load-system-library"
@@ -31,7 +44,6 @@
     "copy"
     "__copy"
     "sizeof"
-    "__sizeof"
     "__size"
     "__remember-size!"
     "__forget-sizes!"
@@ -59,3 +71,14 @@
   (syntax-rules ()
     ((_ (convention ...) name arguments result)
      (sa-foreign-procedure-native-error name arguments result))))
+
+(define %jolt-sizeof-int32
+  (foreign-library-function %jolt-platform-lib "jolt_guile_sizeof_int32"
+                            #:return-type ffi:size_t
+                            #:arg-types '()))
+
+(def-var! "jolt.ffi" "__sizeof"
+  (lambda (type)
+    (if (eq? type (keyword #f "int32"))
+        (%jolt-sizeof-int32)
+        ((guile-ffi-refusal "jolt.ffi/sizeof") type))))

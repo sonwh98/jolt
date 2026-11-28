@@ -1,0 +1,2 @@
+(ns p4.broken)
+(throw (ex-info "fixture failed" {}))

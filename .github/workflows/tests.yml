@@ -247,7 +247,7 @@ jobs:
           status=0
           make CHEZ="$JOLT_CHEZ" GUILE_PREFIX="$GUILE_PREFIX" \
             adaptercheck guilegencheck guileseedcheck guilecheck guilekernel guileeval \
-            guileboot guilevars guilestatics guiletwins guileprofile guileunbound 2>&1 | tee build/guile/gates.log || status=$?
+            guileboot guilevars guilestatics guiletwins guileprofile guileunbound guilesourceload 2>&1 | tee build/guile/gates.log || status=$?
           echo "### gates exit=$status" | tee -a build/guile/gates.log
           exit "$status"
       - name: Guile ABI and runtime witnesses

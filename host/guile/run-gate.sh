@@ -38,6 +38,7 @@ case "$gate" in
     profiles=kernel
     seconds=120
     ;;
+  guilesourceload) driver=host/guile/source-loader-test.ss; seconds=600 ;;
   guileunbound) driver=host/guile/unbound.ss ;;
 esac
 for profile in $profiles; do

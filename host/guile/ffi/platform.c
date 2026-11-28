@@ -1,7 +1,7 @@
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #else
-#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 #endif
 
 #include <errno.h>
@@ -9,6 +9,13 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <sys/random.h>
+#else
+#include <unistd.h>
+#endif
+
+#include "blake3/blake3.h"
 
 void
 jolt_guile_fence_release(void)
@@ -41,5 +48,37 @@ jolt_guile_stat_mtime(const char *path, int64_t *out_sec, int64_t *out_nsec)
     *out_sec = (int64_t)st.st_mtim.tv_sec;
     *out_nsec = (int64_t)st.st_mtim.tv_nsec;
 #endif
+    return 0;
+}
+
+size_t
+jolt_guile_sizeof_int32(void)
+{
+    return sizeof(int32_t);
+}
+
+void
+jolt_guile_blake3(const uint8_t *input, size_t len, uint8_t digest[32])
+{
+    blake3_hasher hasher;
+    blake3_hasher_init(&hasher);
+    blake3_hasher_update(&hasher, input, len);
+    blake3_hasher_finalize(&hasher, digest, 32);
+}
+
+int
+jolt_guile_random(uint8_t *output, size_t len)
+{
+    while (len > 0) {
+        size_t chunk = len > 256 ? 256 : len;
+        if (getentropy(output, chunk) != 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        output += chunk;
+        len -= chunk;
+    }
     return 0;
 }

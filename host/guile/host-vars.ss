@@ -25,6 +25,10 @@
   (let ((now (gettimeofday)))
     (+ (* 1000 (car now)) (quotient (cdr now) 1000))))
 (def-var! "clojure.core" "current-time-ms" guile-epoch-ms)
+(register-class-statics! "System"
+  (list (cons "currentTimeMillis" guile-epoch-ms)
+        ;; Match System/exit: the caller closes resources before exiting.
+        (cons "exit" (lambda (status) (primitive-exit (jolt-int-cast status))))))
 
 ;; The monotonic nanosecond clock `time` expands to (System/nanoTime on the
 ;; JVM; host-static-methods.ss on Chez). real-time is Gambit's monotonic clock

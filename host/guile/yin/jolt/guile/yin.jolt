@@ -1,0 +1,24 @@
+(ns jolt.guile.yin
+  (:require [jolt.ffi :as ffi]
+            [yin.repl.main :as main]
+            [yin.repl.store :as store]
+            [yin.vm :as vm]
+            [yin.vm.module :as module]))
+
+(defn- activate-ffi [registry]
+  (module/register-host-module
+    registry 'jolt.ffi
+    {'sizeof ffi/sizeof}
+    {'sizeof (vm/primitive-profile 'sizeof :pure [1] #{} :none)}))
+
+(defn- open-store [spec _opts]
+  (when-not (= :mem spec)
+    (throw (ex-info "Only the mem index store is available on the guile target"
+                    {:kind :unsupported-store :spec spec})))
+  {:index-store (store/open spec)
+   :engine-inputs {:host-modules {'jolt.ffi activate-ffi}}})
+
+(defn -main [& args]
+  (main/main! (cons "--no-state" args)
+              {:composition-spec? (constantly true)
+               :open open-store}))

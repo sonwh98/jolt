@@ -1,0 +1,30 @@
+(ns dao.posix.file
+  "The Guile source session supports memory stores."
+  (:require [jolt.scheme :as scheme]))
+
+(defn- unavailable [& _]
+  (throw (ex-info "File stores are unavailable on the guile target"
+                  {:kind :unsupported-store})))
+
+(def ^:private file-kind (scheme/proc "guile-yin-file-kind"))
+(defn classify
+  ([path] (file-kind path false))
+  ([path follow?] (file-kind path follow?)))
+
+(def open unavailable)
+(def length unavailable)
+(def read-s32be unavailable)
+(def read-bytes unavailable)
+(def truncate! unavailable)
+(def append-frame! unavailable)
+(def sync! unavailable)
+(def lock-file! unavailable)
+(def close! unavailable)
+(def realpath unavailable)
+(def rename! unavailable)
+(def sync-dir! unavailable)
+(def read-bounded unavailable)
+(def read-all unavailable)
+(def write-new-synced! unavailable)
+(def write-new-private! unavailable)
+(def fidentity unavailable)

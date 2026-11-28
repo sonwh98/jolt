@@ -2481,3 +2481,25 @@ define GUILE-RUN-GATE
 	  $(GUILE-SKIP); \
 	fi
 endef
+
+.PHONY: guileplatform guileyinrepl
+guileplatform:
+	@if [ -x "$(GUILE_GUILE)" ]; then \
+	  $(GUILE-CHECK-INTERP); \
+	  $(MAKE) "$(GUILE_PLATFORM_LIB)"; \
+	else \
+	  $(GUILE-SKIP); \
+	fi
+
+guileyinrepl:
+	@if [ -x "$(GUILE_GUILE)" ]; then \
+	  $(GUILE-CHECK-INTERP); \
+	  $(MAKE) "$(GUILE_PLATFORM_LIB)" || exit $$?; \
+	  test -f "$(DATOMWORLD_ROOT)/src/cljc/yin/repl/main.cljc" || { \
+	    echo "$@: DATOMWORLD_ROOT must point to a paired Datomworld checkout" >&2; exit 1; }; \
+	  mkdir -p build/guile/$@ && scratch=$$(mktemp -d build/guile/$@/run.XXXXXX) || exit $$?; \
+	  echo "$@: output in $$scratch"; \
+	  sh test/guile/yin-repl-session.sh "$(DATOMWORLD_ROOT)" "$$scratch"; \
+	else \
+	  $(GUILE-SKIP); \
+	fi

@@ -14,9 +14,11 @@
 ;; Position of hex digit j within the 8-4-4-4-12 layout: one extra character for
 ;; each hyphen already passed (they sit after hex digits 8, 12, 16 and 20).
 (define (uuid-hex-pos j)
-  (fx+ j
-       (if (fx>=? j 8) 1 0) (if (fx>=? j 12) 1 0)
-       (if (fx>=? j 16) 1 0) (if (fx>=? j 20) 1 0)))
+  (fx+ j (cond ((fx>=? j 20) 4)
+               ((fx>=? j 16) 3)
+               ((fx>=? j 12) 2)
+               ((fx>=? j 8) 1)
+               (else 0))))
 ;; v4 from 16 bytes of OS entropy (jolt-random-bytes), NOT from the seeded PRNG:
 ;; v4 UUIDs get used as session ids and reset tokens, where a guessable value is a
 ;; forgeable one. RFC 4122 then overwrites 6 of the 128 bits — version 4 in the

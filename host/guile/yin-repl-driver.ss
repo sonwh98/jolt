@@ -113,3 +113,6 @@
         (throw-jvm 'IllegalStateException
                    (format #f "OS entropy unavailable: ~a" (strerror errno)))))
     bytes))
+
+;; Yin uses clojure.core/random-uuid to mint session and stream identities.
+(set! jolt-random-bytes guile-yin-random-bytes)

@@ -412,7 +412,7 @@
                     (let-values (((lo k) (rdr-hex->int s (+ j 2) 4)))
                       (if (and (fx>=? lo #xDC00) (fx<=? lo #xDFFF))
                           (loop k (cons (integer->char
-                                         (fx+ #x10000 (fx* (fx- cp #xD800) 1024) (fx- lo #xDC00))) acc))
+                                         (fx+ (fx+ #x10000 (fx* (fx- cp #xD800) 1024)) (fx- lo #xDC00))) acc))
                           (rdr-error s i "Invalid character constant: \\u escape not followed by low surrogate"))))
                    ((and (fx>=? cp #xD800) (fx<=? cp #xDFFF))
                     (rdr-error s i "Invalid character constant: lone surrogate \\u escape"))

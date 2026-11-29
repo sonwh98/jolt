@@ -741,7 +741,7 @@
                        (vector-set! new-sizes j (fx+ size0 (fx* j step)))
                        (loop (fx+ j 1))))
                    (vector-set! new-sizes (fx- new-len 1)
-                                (fx+ size0 (fx* (fx- new-len 2) step)
+                                (fx+ (fx+ size0 (fx* (fx- new-len 2) step))
                                      (rrb-subtree-count (vector-ref new-children (fx- new-len 1))
                                                         (fx- level pv-bits))))
                    (make-rrbnode new-sizes new-children)))))))))

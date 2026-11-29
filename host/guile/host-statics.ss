@@ -25,7 +25,7 @@
   (and (hashtable-ref class-statics-tbl name #f) #t))
 (define current-directory getcwd)
 (define (subvector-move! from start end to offset)
-  (vector-copy! to offset (vector-copy from start end)))
+  (sa-vector-copy-range! to offset from start end))
 (define (subu8vector-move! from start end to offset)
   (r6bv:bytevector-copy! from start to offset (- end start)))
 (define (joltffi-public-blocking-raise)

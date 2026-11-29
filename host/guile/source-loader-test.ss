@@ -74,6 +74,12 @@
 (source-check "Yin renders quoted module names without a Java writer" "'jolt.ffi"
   (lambda ()
     (jolt-eval-string "(require 'dao.pretty) (dao.pretty/pp-str '(quote jolt.ffi))")))
+(source-check "object arraycopy preserves overlapping ranges" "[1 2 3 3 5]"
+  (lambda ()
+    (ce "(let [a (object-array [1 2 3 4 5])]
+           (System/arraycopy a 0 a 1 3)
+           (System/arraycopy a 1 a 0 3)
+           (vec a))")))
 (let ((wake (with-input-from-string "one line\n" guile-yin-wake))
       (lines '()))
   (dynamic-wind

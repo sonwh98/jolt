@@ -596,7 +596,7 @@
                               (vector-set! plan i sz)
                               (loop (fx+ i 1) (fx+ c sz)))
                             c)))
-         (optimal (fxquotient (fx+ child-count pv-width -1) pv-width))
+         (optimal (fxquotient (fx+ child-count (fx- pv-width 1)) pv-width))
          (target (fx+ optimal 2)))
     (if (fx>=? target n) #f (rrb-distribute plan target n))))
 

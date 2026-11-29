@@ -27,6 +27,7 @@
 
 (define (source-yin-roots join overlay repo app)
   (list (list (join overlay repo) ".jolt")
+        (list (join "host/yin" repo) ".jolt")
         (list (join "src/jolt" app) ".jolt" ".cljc" ".clj")
         (list (join "src/cljc" app) ".cljc" ".clj")
         (list (join "src/clj" app) ".clj")

@@ -14,6 +14,7 @@
 
 (guile-install-source-loader!
   '(("test/guile/fixtures/source-load" ".jolt" ".cljc")
+    ("host/yin" ".jolt")
     ("stdlib" ".jolt" ".cljc" ".clj"))
   '("clojure.core"))
 (source-check "booted namespace" "nil" (lambda () (ce "(require 'clojure.core)")))
@@ -68,6 +69,11 @@
 (source-check "session UUID uses version 4 and the RFC variant" "true"
   (lambda ()
     (ce "(boolean (re-matches #\"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\" (str (random-uuid))))")))
+(source-check "terminal output is unquoted" "yin> \n"
+  (lambda () (jolt-eval-string "(with-out-str (println \"yin> \"))")))
+(source-check "Yin renders quoted module names without a Java writer" "'jolt.ffi"
+  (lambda ()
+    (jolt-eval-string "(require 'dao.pretty) (dao.pretty/pp-str '(quote jolt.ffi))")))
 (let ((wake (with-input-from-string "one line\n" guile-yin-wake))
       (lines '()))
   (dynamic-wind

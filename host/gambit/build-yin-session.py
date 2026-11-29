@@ -36,7 +36,7 @@ def source_tree(root):
 def session_key(kernel, runtime, datomworld):
     # These are the loader's complete candidate roots, including shadowed
     # sources. Hash names as well as bytes so insertion/removal changes the key.
-    roots = [runtime / "host/gambit/yin", *(datomworld / "src" / name
+    roots = [runtime / "host/gambit/yin", runtime / "host/yin", *(datomworld / "src" / name
              for name in ("jolt", "cljc", "clj")), runtime / "stdlib", runtime / "jolt-core",
              REPO / "jolt-core"]
     paths = [kernel, REPO / "Makefile", *HOST.glob("yin-*.ss"), HOST / "source-loader.ss",

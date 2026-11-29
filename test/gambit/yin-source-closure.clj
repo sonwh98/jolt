@@ -12,7 +12,8 @@
             [(str root "/src/clj") [".clj"]]
             ["stdlib" [".jolt" ".cljc" ".clj"]]
             ["jolt-core" [".cljc" ".clj"]]]
-             gambit? (cons ["host/gambit/yin" [".jolt"]])))
+             gambit? (concat [["host/gambit/yin" [".jolt"]]
+                              ["host/yin" [".jolt"]]])))
 (def booted (cond-> {'clojure.core [nil nil]}
               gambit? (assoc 'jolt.ffi [nil nil])))
 (defn source [n]

@@ -426,8 +426,11 @@
 
 (define (jolt-object-content x) (format #f "~s" x))
 (define (jolt-pr-readable?)
-  (let ((cell (var-cell-lookup "clojure.core" "*print-readably*")))
-    (or (not cell) (jolt-truthy? (jolt-var-get cell)))))
+  (let ((override (virtual-register jolt-vreg-print-readably)))
+    (if (eq? override 0)
+        (let ((cell (var-cell-lookup "clojure.core" "*print-readably*")))
+          (or (not cell) (jolt-truthy? (jolt-var-get cell))))
+        (jolt-truthy? override))))
 (define (jolt-bigint-print? value)
   (and (exact-integer? value)
        (or (< value -9223372036854775808) (> value 9223372036854775807))))

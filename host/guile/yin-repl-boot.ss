@@ -10,6 +10,8 @@
 (primitive-load (canonicalize-path "host/guile/boot.ss"))
 (load "host/guile/source-loader.ss")
 (load "host/guile/yin-repl-driver.ss")
+(load "host/guile/yin-file.ss")
+(load "host/guile/yin-udp.ss")
 
 (define (guile-yin-report key . args)
   (format (current-error-port) "yin.repl startup failed: ")
@@ -21,20 +23,22 @@
         (print-exception (current-error-port) #f key args)))
   (exit 1))
 
-(catch #t
-  (lambda ()
-    (define repo (getcwd))
-    (define root (canonicalize-path (cadr (command-line))))
-    (define load-ns
-      (guile-install-source-loader!
-        (source-yin-roots (lambda (dir base) (string-append base "/" dir))
-                          "host/guile/yin" repo root)
-        '("clojure.core")))
-    (format (current-error-port) "jolt-target: ~a\n"
-            (keyword-t-name ((var-deref "jolt.backend-scheme.session" "target"))))
-    (force-output (current-error-port))
-    (chdir root)
-    (load-ns "jolt.guile.yin" #f)
-    (def-var! "yin.repl" "host-text" (string-append "Host: jolt / Guile " (version)))
-    (apply jolt-invoke (var-deref "jolt.guile.yin" "-main") (cddr (command-line))))
-  guile-yin-report)
+(define (guile-yin-launch entry extra-roots)
+  (catch #t
+    (lambda ()
+      (define repo (getcwd))
+      (define root (canonicalize-path (cadr (command-line))))
+      (define load-ns
+        (guile-install-source-loader!
+          (append extra-roots
+            (source-yin-roots (lambda (dir base) (string-append base "/" dir))
+                            "host/guile/yin" repo root))
+          '("clojure.core")))
+      (format (current-error-port) "jolt-target: ~a\n"
+              (keyword-t-name ((var-deref "jolt.backend-scheme.session" "target"))))
+      (force-output (current-error-port))
+      (chdir root)
+      (load-ns entry #f)
+      (def-var! "yin.repl" "host-text" (string-append "Host: jolt / Guile " (version)))
+      (apply jolt-invoke (var-deref entry "-main") (cddr (command-line))))
+    guile-yin-report))

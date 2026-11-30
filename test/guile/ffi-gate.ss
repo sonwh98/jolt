@@ -66,6 +66,10 @@
          "jolt.ffi: null C function pointer")
 (refusal "variadic signature" "(ffi/cfn \"printf\" [:string :&] :int)"
          "jolt.ffi/foreign-fn: variadic and by-value signatures are unsupported on the guile target")
+(check "adapter variadic backstop"
+       (guard (e (#t (jolt-throwable-message (jolt-unwrap-throw e))))
+         (jolt-ffi-native-error-procedure (__varargs) "printf" (string) int))
+       "jolt.ffi/foreign-fn: variadic and by-value signatures are unsupported on the guile target")
 (refusal "layout" "(ffi/layout [:struct [[:x :int32]]])"
          "jolt.ffi/layout: ffi-layout aggregates using ftype are unsupported on the guile target")
 (refusal "by-value procedure signature"

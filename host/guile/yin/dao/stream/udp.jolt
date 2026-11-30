@@ -1,0 +1,130 @@
+(ns dao.stream.udp
+  "The jolt native datagram host seam and UDP value channel facade
+   (docs/design/dao.stream.datagram.md §§3-7; J7 architecture findings).
+
+   Exposes the shared value channel API from `dao.stream.udp.common`,
+   `UdpHandle`, `make-attacher`, and the production native datagram `bind!`."
+  (:require
+    [dao.host.bytes :as bytes]
+    [dao.stream :as stream]
+    [dao.stream.datagram :as datagram]
+    [dao.stream.udp.common :as common]
+    [jolt.scheme :as scheme]))
+
+
+;; =============================================================================
+;; Re-export common value-channel surface
+;; =============================================================================
+
+(def transport-type common/transport-type)
+(def max-datagram common/max-datagram)
+(def default-max-message-bytes common/default-max-message-bytes)
+(def default-max-partial-messages common/default-max-partial-messages)
+(def default-step-budget common/default-step-budget)
+
+(def descriptor? common/descriptor?)
+(def address-key common/address-key)
+(def make-port common/make-port)
+(def send-value! common/send-value!)
+(def send-to! common/send-to!)
+(def receive! common/receive!)
+(def projection common/projection)
+(def step! common/step!)
+(def reading-cursor common/reading-cursor)
+
+(defn port-step!
+  ([port] (common/port-step! port))
+  ([port budget] (common/port-step! port budget)))
+
+
+(defn diagnostics
+  "Access the instance-owned diagnostics of a datagram seam."
+  [seam]
+  (when-let [d (:diagnostics seam)]
+    (if (fn? d) (d) @d)))
+
+
+(deftype UdpHandle
+  [port host dest-port descriptor]
+
+  stream/IDaoStreamDescriptor
+
+  (descriptor
+    [_]
+    {:dao.stream/outcome :dao.stream/ok
+     :dao.stream/descriptor descriptor
+     :dao.stream/identity (:dao.stream/identity descriptor)})
+
+
+  stream/IDaoStreamWriter
+
+  (append!
+    [_ v]
+    (common/send-value! port host dest-port v)))
+
+
+(defn make-attacher
+  [config]
+  (common/make-attacher ->UdpHandle config))
+
+
+(def ^:private socket-open (scheme/proc "guile-yin-udp-open"))
+(def ^:private socket-close (scheme/proc "guile-yin-udp-close"))
+(def ^:private socket-host (scheme/proc "guile-yin-udp-host"))
+(def ^:private socket-port (scheme/proc "guile-yin-udp-port"))
+(def ^:private socket-send (scheme/proc "guile-yin-udp-send"))
+(def ^:private socket-receive (scheme/proc "guile-yin-udp-receive"))
+
+(defn- deposit! [deposit event]
+  (try (stream/append! deposit event)
+       (catch Throwable _ nil)))
+
+(defn bind!
+  [{:keys [identity deposit bind-host bind-port max-bytes]
+    :or {bind-host "127.0.0.1" bind-port 0}}]
+  (let [limit (or max-bytes datagram/default-max-bytes)
+        opened (try (socket-open bind-host bind-port limit)
+                    (catch Throwable e (ex-message e)))]
+    (if (string? opened)
+      (do
+        (deposit! deposit (datagram/bind-failed-event identity opened))
+        {:send! (fn [_ _ _]
+                  {:dao.stream/outcome :dao.stream/transport-error
+                   :dao.stream.datagram/reason opened})
+         :close! (fn [] nil)
+         :step! (fn [] {:progressed? false})
+         :diagnostics (fn [] [{:kind :bind-failed :reason opened}])})
+      (let [closed? (atom false)
+            close! (fn []
+                     (when (compare-and-set! closed? false true)
+                       (socket-close opened)
+                       (deposit! deposit (datagram/closed-event identity))))
+            send! (fn [host port payload]
+                    (if @closed?
+                      {:dao.stream/outcome :dao.stream/closed}
+                      (try
+                        (socket-send opened host port payload)
+                        {:dao.stream/outcome :dao.stream/ok}
+                        (catch Throwable e
+                          (let [reason (ex-message e)]
+                            (deposit! deposit (datagram/send-failed-event identity reason))
+                            {:dao.stream/outcome :dao.stream/transport-error
+                             :dao.stream.datagram/reason reason})))))
+            diagnostics (atom [])
+            step! (fn []
+                    (try
+                      (loop [n 0]
+                        (if (or @closed? (= n 64))
+                          {:progressed? (pos? n)}
+                          (if-let [[host port payload] (socket-receive opened)]
+                            (do
+                              (when payload
+                                (deposit! deposit
+                                          (datagram/datagram-event identity host port payload)))
+                              (recur (inc n)))
+                            {:progressed? (pos? n)})))
+                      (catch Throwable e
+                        (reset! diagnostics [{:kind :receive-error :reason (ex-message e)}])
+                        {:progressed? false})))]
+        (deposit! deposit (datagram/bound-event identity (socket-host opened) (socket-port opened)))
+        {:send! send! :close! close! :step! step! :diagnostics diagnostics}))))

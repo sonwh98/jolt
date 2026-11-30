@@ -1,30 +1,69 @@
 (ns dao.posix.file
-  "The Guile source session supports memory stores."
+  "Guile file seams for the shared Jing log and Yin metadata."
   (:require [jolt.scheme :as scheme]))
 
-(defn- unavailable [& _]
-  (throw (ex-info "File stores are unavailable on the guile target"
-                  {:kind :unsupported-store})))
+(def ^:private open-log (scheme/proc "guile-yin-open-log"))
+(def ^:private log-length (scheme/proc "guile-yin-log-length"))
+(def ^:private read-int (scheme/proc "guile-yin-log-read-s32be"))
+(def ^:private read-log (scheme/proc "guile-yin-log-read"))
+(def ^:private truncate-log (scheme/proc "guile-yin-log-truncate"))
+(def ^:private append-log (scheme/proc "guile-yin-log-append"))
+(def ^:private sync-log (scheme/proc "guile-yin-log-sync"))
+(def ^:private close-log (scheme/proc "guile-yin-log-close"))
+(def ^:private lock-file (scheme/proc "guile-yin-lock-file"))
+(def ^:private unlock-file (scheme/proc "guile-yin-unlock-file"))
+(def ^:private read-file (scheme/proc "guile-yin-read-file"))
+(def ^:private write-new (scheme/proc "guile-yin-write-new"))
 
-(def ^:private file-kind (scheme/proc "guile-yin-file-kind"))
-(defn classify
-  ([path] (file-kind path false))
-  ([path follow?] (file-kind path follow?)))
+(defn open [path]
+  {:log (open-log path) :path path :closed (atom false) :failed (atom nil)})
 
-(def open unavailable)
-(def length unavailable)
-(def read-s32be unavailable)
-(def read-bytes unavailable)
-(def truncate! unavailable)
-(def append-frame! unavailable)
-(def sync! unavailable)
-(def lock-file! unavailable)
-(def close! unavailable)
-(def realpath unavailable)
-(def rename! unavailable)
-(def sync-dir! unavailable)
-(def read-bounded unavailable)
-(def read-all unavailable)
-(def write-new-synced! unavailable)
-(def write-new-private! unavailable)
-(def fidentity unavailable)
+(defn length [file] (log-length (:log file)))
+(defn read-s32be [file offset] (read-int (:log file) offset))
+(defn read-bytes [file offset size] (read-log (:log file) offset size))
+(defn truncate! [file size] (truncate-log (:log file) size))
+
+(defn- write-log! [file op f]
+  (when-some [failed @(:failed file)]
+    (throw (ex-info (str "Content log refuses further writes after " failed
+                         " failed; close and reopen the file to recover")
+                    {:path (:path file) :operation failed
+                     :dao.posix.file/fail-closed true})))
+  (try (f (:log file))
+       (catch Throwable e
+         (compare-and-set! (:failed file) nil op)
+         (throw e))))
+
+(defn append-frame! [file frame]
+  (write-log! file :append #(append-log % frame)))
+
+(defn sync! [file]
+  (write-log! file :fsync sync-log))
+
+(defn lock-file! [path]
+  (let [fd (lock-file path)]
+    (if (= :held fd)
+      :held
+      {:fd fd :path path :closed (atom false)})))
+
+(defn close! [file]
+  (when (compare-and-set! (:closed file) false true)
+    (if-some [fd (:fd file)]
+      (unlock-file fd)
+      (close-log (:log file)))))
+
+(def classify (scheme/proc "guile-yin-classify"))
+(def realpath (scheme/proc "guile-yin-realpath"))
+(def rename! (scheme/proc "guile-yin-rename-file"))
+(def sync-dir! (scheme/proc "guile-yin-sync-dir"))
+
+(defn read-bounded [path limit]
+  (when-not (and (integer? limit) (<= 0 limit 2147483646))
+    (throw (ex-info (str "read-bounded limit out of range: " limit)
+                    {:path path :limit limit})))
+  (read-file path limit))
+(defn read-all [path] (read-file path nil))
+(defn write-new-synced! [path bytes] (write-new path bytes false))
+(defn write-new-private! [path bytes] (write-new path bytes true))
+
+(def fidentity (scheme/proc "guile-yin-file-identity"))

@@ -2527,3 +2527,17 @@ guileffi:
 	else \
 	  $(GUILE-SKIP); \
 	fi
+
+.PHONY: guiledht guiledht-durable
+guiledht guiledht-durable:
+	@if [ -x "$(GUILE_GUILE)" ]; then \
+	  $(GUILE-CHECK-INTERP); \
+	  $(MAKE) "$(GUILE_PLATFORM_LIB)" "$(GUILE_CALLBACK_LIB)" || exit $$?; \
+	  test -f "$(DATOMWORLD_ROOT)/src/cljc/yin/repl/main.cljc" || { \
+	    echo "$@: DATOMWORLD_ROOT must point to a paired Datomworld checkout" >&2; exit 1; }; \
+	  mkdir -p build/guile/$@ && scratch=$$(mktemp -d build/guile/$@/run.XXXXXX) || exit $$?; \
+	  echo "$@: output in $$scratch"; \
+	  PYTHONDONTWRITEBYTECODE=1 python3 test/guile/yin-dht.py "$@" "$(GUILE_GUILE)" "$(DATOMWORLD_ROOT)" "$$scratch"; \
+	else \
+	  $(GUILE-SKIP); \
+	fi

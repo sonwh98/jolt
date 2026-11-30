@@ -1,0 +1,161 @@
+(ns p5b.durable
+  (:require [dao.host.bytes :as bytes]
+            [dao.host.hash :as hash]
+            [dao.host.sign :as sign]
+            [dao.host.text :as durable-test-text]
+            [dao.jing :as jing]
+            [dao.posix.file :as durable-test-file]
+            [dao.space.store.fs :as fs]
+            [jolt.guile.yin :refer [composition]]
+            [jolt.scheme :as durable-test-scheme]
+            [yin.repl.main :as main]
+            [yin.vm :as vm]
+            [yin.vm.linker.head :as head]
+            [yin.vm.linker.sign :as link-sign]
+            [yin.vm.module :as module]))
+
+(defn- hex [s]
+  (bytes/from-vector
+    (mapv #(Integer/parseInt (apply str %) 16) (partition 2 s))))
+
+(defn- check-crypto []
+  (let [seed-hex "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+        key-hex "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        seed (hex seed-hex)
+        key (hex key-hex)
+        sig (hex (str "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+                      "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"))
+        empty (bytes/alloc 0)
+        abc (durable-test-text/utf8-encode "abc")
+        pair (sign/keypair-from-seed seed)
+        name-envelope {:yin.module/asserted-by (link-sign/principal key-hex)
+                       :yin.module/name 'p5b.signed}
+        proof (:yin.module/signature (link-sign/sign-envelope seed-hex name-envelope))
+        trace (head/trace {:seed seed-hex :public key-hex} (jing/segment-key 42) 1)]
+    (if (and (bytes/equal? (hash/sha256-bytes abc)
+                          (hex "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+             (bytes/equal? seed (:seed pair))
+             (bytes/equal? key (:public pair))
+             (bytes/equal? sig (sign/sign (:seed pair) empty))
+             (sign/verify (:public pair) empty sig)
+             (not (sign/verify (:public pair) abc sig))
+             (link-sign/verify-envelope key-hex (jing/canonical-bytes name-envelope) proof)
+             (not (link-sign/verify-envelope key-hex
+                    (jing/canonical-bytes (assoc name-envelope :yin.module/name 'p5b.changed))
+                    proof))
+             (head/verify trace)
+             (not (head/verify (assoc-in trace [:yin.head/envelope :yin.head/seq] 2))))
+      :write-new-crypto-ok
+      :write-new-crypto-failed)))
+
+(declare check-precommit check-realpath)
+(def ^:private durable-witness-trigger
+  ((durable-test-scheme/proc "guile-test-getenv") "JOLT_YIN_DURABLE_WITNESS" false))
+(def ^:private durable-trigger-exists? (durable-test-scheme/proc "file-exists?"))
+(def ^:private durable-test-scratch
+  ((durable-test-scheme/proc "guile-test-getenv") "JOLT_YIN_DURABLE_SCRATCH" false))
+(def ^:private durable-test-store
+  ((durable-test-scheme/proc "guile-test-getenv") "JOLT_YIN_DURABLE_STORE" false))
+(def ^:private durable-test-alias
+  ((durable-test-scheme/proc "guile-test-getenv") "JOLT_YIN_DURABLE_ALIAS" false))
+(def ^:private durable-witness-written? (atom false))
+(def ^:private durable-test-opened (atom nil))
+(def ^:private durable-test-value {:p2 "durable-guile" :count 7331})
+
+(defn- durable-test-write-new []
+  ;; The key-file seam must never truncate an existing entry: the first
+  ;; O_EXCL create writes, the second answers :exists, the bytes survive,
+  ;; and the HEAD-temp seam still reports the exclusive-create failure.
+  (if-not durable-test-scratch
+    :write-new-skipped
+    (let [path (str durable-test-scratch "/exclusive-key")
+          key-bytes (durable-test-text/utf8-encode "p2-key")]
+      (try
+        (let [first (durable-test-file/write-new-private! path key-bytes)
+              second (durable-test-file/write-new-private! path
+                       (durable-test-text/utf8-encode "x"))
+              kept (durable-test-file/read-all path)
+              public-threw?
+              (try (durable-test-file/write-new-synced! path
+                     (durable-test-text/utf8-encode "y"))
+                   false
+                   (catch Throwable _ true))]
+          (if (and (nil? first)
+                   (= :exists second)
+                   (= (vec key-bytes) (vec kept))
+                   public-threw?)
+            :write-new-ok
+            [:write-new-failed first second (vec kept) public-threw?]))
+        (catch Throwable e
+          [:write-new-error (str e)])))))
+
+(defn- durable-test-alias-lock []
+  ;; The writer already owns <store>/lock. The symlinked spelling must be
+  ;; refused before this process opens a second descriptor for that inode:
+  ;; closing one would release the lock the writer holds. The refusal comes
+  ;; from the device/inode hold table, not from a lexical path key.
+  (if-not (and durable-test-store durable-test-alias)
+    :alias-lock-skipped
+    (let [held (durable-test-file/lock-file!
+                 (str durable-test-alias "/lock"))]
+      (if (= :held held) :alias-lock-ok [:alias-lock-failed held]))))
+
+(defn- durable-test-run [operation]
+  (let [opened @durable-test-opened
+        handle (:index-store opened)
+        address (jing/segment-key durable-test-value)]
+    (case operation
+      :crypto (check-crypto)
+      :precommit (check-precommit)
+      :realpath (check-realpath)
+      :put (when (= :missing (jing/get handle address :missing))
+             (jing/materialize! handle durable-test-value))
+      :get (jing/get handle address :missing)
+      :write-new (durable-test-write-new)
+      :alias-lock (durable-test-alias-lock)
+      :recovered (get-in opened [:recovery :manifest]))))
+
+(defn- activate-durable-test [registry]
+  (module/register-host-module
+    registry 'p2.probe
+    {'run durable-test-run}
+    {'run (vm/primitive-profile 'run :pure [1] #{} :none)}))
+
+(defn- durable-test-open [spec opts]
+  (let [opened ((:open composition) spec opts)]
+    (reset! durable-test-opened opened)
+    (assoc-in opened [:engine-inputs :host-modules 'p2.probe] activate-durable-test)))
+
+(defn- durable-test-step [session now]
+  (let [[next lines events] ((:step composition) session now)]
+    ;; Replicate the witness before the fixture's REPL commands publish their
+    ;; own code indexes. The actual composition and UDP owner do the transport.
+    (if (and durable-witness-trigger
+             (not @durable-witness-written?)
+             (durable-trigger-exists? durable-witness-trigger))
+      (let [address (durable-test-run :put)]
+        (reset! durable-witness-written? true)
+        [next (conj lines (str "p2 durable witness " address)) events])
+      [next lines events])))
+
+(defn -main [& args]
+  (main/main! args (assoc composition :open durable-test-open :step durable-test-step)))
+
+(defn- check-precommit []
+  (let [before (fs/read-file-text durable-test-store "HEAD")]
+    (try
+      (fs/atomic-replace! durable-test-store "HEAD" "unpublished"
+                          {:before-rename (fn [_] (throw (ex-info "before HEAD publication" {})))})
+      :write-new-precommit-failed
+      (catch Throwable e
+        (if (and (some? before)
+                 (= before (fs/read-file-text durable-test-store "HEAD"))
+                 (= "before HEAD publication" (ex-message (ex-cause e))))
+          :write-new-precommit-ok
+          :write-new-precommit-failed)))))
+
+(defn- check-realpath []
+  (if (= (durable-test-file/realpath durable-test-store)
+         (durable-test-file/realpath durable-test-alias))
+    :alias-lock-realpath-ok
+    :alias-lock-realpath-failed))

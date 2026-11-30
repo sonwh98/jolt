@@ -113,3 +113,13 @@ jolt_guile_fcntl_int(int fd, int command, int value)
         return -1;
     }
 }
+
+int
+jolt_guile_lock_file(int fd)
+{
+    struct flock lock = {0};
+
+    lock.l_type = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    return fcntl(fd, F_SETLK, &lock);
+}

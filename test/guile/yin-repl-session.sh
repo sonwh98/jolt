@@ -27,7 +27,7 @@ with subprocess.Popen(sys.argv[1:], start_new_session=True) as child:
 }
 for session in transcript eof; do mkdir -p "$scratch/$session-cache"; done
 
-if run_session transcript >"$scratch/transcript.log" 2>&1 <<'FORMS'
+if run_session transcript >"$scratch/transcript.log" 2>&1 <<FORMS
 (+ 1 2)
 ((fn [x] (* x x)) 7)
 (def p4-score 100)
@@ -39,10 +39,17 @@ if run_session transcript >"$scratch/transcript.log" 2>&1 <<'FORMS'
 (jolt.ffi/alignof :pointer)
 (jolt.ffi/sizeof :char)
 (jolt.ffi/stack-args-correct?)
-(use-store "file:phase-4-unused")
+(use-store "file:$scratch/file-store")
 (+ p4-score 1)
 (reset)
-(use-store "file:phase-5a-unused")
+(use-store "file:$scratch/file-store")
+(use-store "file:$scratch/file-store")
+(def p5b-score 42)
+(reset)
+(use-store :mem)
+(use-store "file:$scratch/file-store")
+(use-store "dht:$scratch/dht-store")
+(use-store "dht:$scratch/dht-store")
 (+ 40 2)
 (quit)
 FORMS
@@ -70,11 +77,18 @@ awk '
   /^yin> Error: cannot switch index store while the session holds evaluated state; run [(]reset[)] first$/ && step == 11 { step++; next }
   /^yin> 101$/ && step == 12 { step++; next }
   /^yin> SemanticVM reset$/ && step == 13 { step++; next }
-  /^yin> Error: Only the mem index store is available on the guile target$/ && step == 14 { step++; next }
-  /^yin> 42$/ && step == 15 { step++; next }
-  /^yin> Bye$/ && step == 16 { step++; next }
+  /^yin> Switched index store to file:.*\/file-store [(]empty code index[)]$/ && step == 14 { step++; next }
+  /^yin> Error: .*file-store is locked by another process/ && step == 15 { step++; next }
+  /^yin> (42|\047p5b-score)$/ && step == 16 { step++; next }
+  /^yin> SemanticVM reset$/ && step == 17 { step++; next }
+  /^yin> Switched index store to mem [(]code index cleared[)]$/ && step == 18 { step++; next }
+  /^yin> Switched index store to file:.*\/file-store [(]recovered HEAD :segment\/blake3-/ && step == 19 { step++; next }
+  /^yin> Switched index store to dht:.*\/dht-store [(]empty code index[)]$/ && step == 20 { step++; next }
+  /^yin> Error: .*dht-store is locked by another process/ && step == 21 { step++; next }
+  /^yin> 42$/ && step == 22 { step++; next }
+  /^yin> Bye$/ && step == 23 { step++; next }
   /^yin>/ { unexpected = 1 }
-  END { exit !(identities == 1 && step == 17 && !unexpected) }
+  END { exit !(identities == 1 && step == 24 && !unexpected) }
 ' "$scratch/transcript.log"
 
 if run_session eof </dev/null >"$scratch/eof.log" 2>&1; then

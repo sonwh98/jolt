@@ -36,7 +36,7 @@
      (sa-foreign-procedure-native-error name arguments result))
     ((_ convention name arguments result)
      (throw-jvm 'UnsupportedOperationException
-       "jolt.ffi/foreign-fn: variadic signatures are unsupported on the guile target"))))
+       "jolt.ffi/foreign-fn: variadic and by-value signatures are unsupported on the guile target"))))
 
 (define (jolt-ffi-string->c x)
   (cond ((jolt-nil? x) #f)

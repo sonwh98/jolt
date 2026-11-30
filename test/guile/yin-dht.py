@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Exercise the Guile Yin composition with separately owned durable stores."""
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import sys
+import time
+
+# Both host gates use the same prompt framing and subprocess cleanup.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gambit"))
+import importlib
+
+common = importlib.import_module("yin-dht-durable")
+common.TIMEOUT = 7200
+ADDRESS = common.ADDRESS
+VALUE = r'\{:p2 "durable-guile", :count 7331\}'
+
+
+class Session(common.Session):
+    def identity(self):
+        if not re.search(r"^jolt-target: guile$", self.err.read_text(), re.M):
+            raise RuntimeError(f"{self.name}: wrong launcher identity; see {self.err}")
+
+    def reply(self, pattern):
+        replies = re.compile(common.REPLIES.pattern.replace(common.VALUE, VALUE), re.M)
+        while time.monotonic() < self.deadline:
+            observed = replies.findall(self.output())
+            if len(observed) > self.offset:
+                value = observed[self.offset]
+                self.offset += 1
+                if re.fullmatch(pattern, value):
+                    return value
+                raise RuntimeError(f"{self.name}: expected {pattern!r}, got {value!r}")
+            if self.process.poll() is not None:
+                break
+            time.sleep(0.1)
+        raise RuntimeError(f"{self.name}: missing {pattern!r}; see {self.out} and {self.err}")
+
+
+def file_store(launch, run):
+    directory = run / "store"
+    state = run / "state"
+    scratch = run / "file-checks"
+    scratch.mkdir()
+    alias = run / "store-alias"
+    alias.symlink_to(directory, target_is_directory=True)
+    selected = f"file:{directory}"
+    env = {"JOLT_YIN_DURABLE_SCRATCH": str(scratch),
+           "JOLT_YIN_DURABLE_STORE": str(directory),
+           "JOLT_YIN_DURABLE_ALIAS": str(alias)}
+    with launch("file-owner", ["--dir", str(state), "--index-store", selected], env) as owner:
+        owner.require_probe()
+        owner.identity()
+        address = owner.probe("put", ADDRESS)
+        owner.probe("get", VALUE)
+        owner.probe("write-new", ":write-new-ok")
+        assert stat.S_IMODE((scratch / "exclusive-key").stat().st_mode) == 0o600
+        owner.probe("realpath", ":alias-lock-realpath-ok")
+        owner.probe("alias-lock", ":alias-lock-ok")
+        owner.send("(def p2-file-witness 7331)\n")
+        owner.reply(r"(?:'p2-file-witness|7331)")
+        head = (directory / "HEAD").read_bytes()
+        owner.probe("precommit", ":write-new-precommit-ok")
+        assert (directory / "HEAD").read_bytes() == head
+        with launch("file-rival", ["--no-state", "--index-store", f"file:{alias}"]) as rival:
+            rival.status(1)
+            rival.identity()
+            assert "is locked by another process" in rival.output() + rival.err.read_text()
+            assert (directory / "HEAD").read_bytes() == head
+        owner.quit()
+    head = common.read_head(directory)
+    assert selected in (state / "state.edn").read_text()
+    content = directory / "content.jing"
+    valid_log = content.read_bytes()
+    with content.open("ab") as log:
+        log.write(b"\x00\x00")
+    with launch("file-restart", ["--dir", str(state)]) as reader:
+        reader.require_probe()
+        reader.identity()
+        reader.await_output(r"^state: resumed from ")
+        reader.probe("recovered", re.escape(head))
+        reader.probe("get", VALUE)
+        reader.quit()
+    assert content.read_bytes().startswith(valid_log)
+    print(f"guiledht-durable: file bytes {address}, HEAD {head}, state resume, alias lock, rival refusal, and prepublication failure", flush=True)
+
+
+def dht_store(launch, run, restart):
+    source_port, peer_port = common.reserve_ports()
+    source_store, peer_store = run / "source", run / "peer"
+    peer_options = ["--no-state", "--index-store", f"dht:{peer_store}"]
+    state = run / "dht-state"
+    source_options = ["--dir", str(state), "--index-store", f"dht:{source_store}"]
+    ready = run / "witness.ready"
+
+    def networking(local, remote):
+        return ["--dht-port", str(local), "--dht-peer", f"127.0.0.1:{remote}", "--dht-publish"]
+
+    with ExitStack() as cleanup:
+        peer = cleanup.enter_context(launch("peer", peer_options + networking(peer_port, source_port)))
+        source = cleanup.enter_context(launch("source", source_options + networking(source_port, peer_port),
+                                              {"JOLT_YIN_DURABLE_WITNESS": str(ready)}))
+        for owner in (source, peer):
+            owner.await_output(r"^(?:yin> )*dht: node .* listening on ")
+            owner.identity()
+        ready.touch()
+        # No input should be needed while the owner services the UDP ring.
+        address = source.await_output(rf"^(?:yin> )*p2 durable witness ({ADDRESS})$")[1]
+        digest = bytes.fromhex(address.rsplit("-", 1)[1])
+        peer_log = peer_store / "content.jing"
+        while digest not in peer_log.read_bytes():
+            if peer.process.poll() is not None or time.monotonic() >= peer.deadline:
+                raise RuntimeError(f"missing idle replication; see {peer.out} and {peer.err}")
+            time.sleep(0.1)
+        for owner in (source, peer):
+            owner.require_probe()
+            owner.probe("get", VALUE)
+        source.probe("crypto", ":write-new-crypto-ok")
+        source.send("(def p2-dht-witness 7331)\n")
+        source.reply(r"(?:'p2-dht-witness|7331)")
+        source.quit()
+        peer.quit()
+    if restart:
+        head = common.read_head(source_store)
+        assert f"dht:{source_store}" in (state / "state.edn").read_text()
+        for name, options in [("source", source_options + networking(source_port, peer_port)),
+                              ("peer", peer_options)]:
+            with launch(f"{name}-restart", options) as reader:
+                reader.require_probe()
+                reader.identity()
+                reader.probe("get", VALUE)
+                if name == "source":
+                    reader.probe("recovered", re.escape(head))
+                reader.quit()
+        print(f"guiledht-durable: DHT bytes {address} on two fresh processes, source HEAD {head}", flush=True)
+    else:
+        print(f"guiledht: two UDP peers replicated {address} while idle, Jolt SHA-256 and Ed25519 KATs passed", flush=True)
+
+
+def main(mode, guile, datomworld, scratch):
+    run = Path(scratch).resolve()
+    command = [guile, "--no-auto-compile", "-s", "test/guile/yin-dht-main.ss", datomworld]
+    deadline = time.monotonic() + 7200
+
+    def timeout(*_):
+        raise TimeoutError(f"{mode}: watchdog expired after 7200s; see {run}")
+
+    signal.signal(signal.SIGALRM, timeout)
+    signal.alarm(7200)
+
+    def launch(name, options, extra=None):
+        cache = run / f"{name}-cache"
+        cache.mkdir()
+        env = dict(os.environ, GUILE_LOAD_COMPILED_PATH="", XDG_CACHE_HOME=str(cache))
+        env.update(extra or {})
+        session = Session(run, name, command, common.REPO, env, options)
+        session.deadline = deadline
+        return session
+
+    durable = mode == "guiledht-durable"
+    if durable:
+        file_store(launch, run)
+    dht_store(launch, run, durable)
+    print(f"{mode}: PASS", flush=True)
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

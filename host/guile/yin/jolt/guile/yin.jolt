@@ -1,7 +1,7 @@
 (ns jolt.guile.yin
   (:require [jolt.ffi :as ffi]
             [yin.repl.main :as main]
-            [yin.repl.store :as store]
+            [yin.shell.main :as shell]
             [yin.vm :as vm]
             [yin.vm.module :as module]))
 
@@ -15,14 +15,12 @@
      'alignof (vm/primitive-profile 'alignof :pure [1] #{} :none)
      'stack-args-correct? (vm/primitive-profile 'stack-args-correct? :pure [0] #{} :none)}))
 
-(defn- open-store [spec _opts]
-  (when-not (= :mem spec)
-    (throw (ex-info "Only the mem index store is available on the guile target"
-                    {:kind :unsupported-store :spec spec})))
-  {:index-store (store/open spec)
-   :engine-inputs {:host-modules {'jolt.ffi activate-ffi}}})
+(defn- open-store [spec opts]
+  (update-in ((:open shell/composition) spec opts)
+             [:engine-inputs :host-modules]
+             assoc 'jolt.ffi activate-ffi))
+
+(def composition (assoc shell/composition :open open-store))
 
 (defn -main [& args]
-  (main/main! (cons "--no-state" args)
-              {:composition-spec? (constantly true)
-               :open open-store}))
+  (main/main! args composition))

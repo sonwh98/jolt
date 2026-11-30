@@ -75,6 +75,7 @@
       (%jolt-load-chez "post-prelude.ss")
       (%jolt-load-guile "host-vars.ss")
       (%jolt-load-guile "host-ffi.ss")
+      (%jolt-load-guile "crypto.ss")
       (when (string=? %jolt-profile "repl")
         (degrade-core-vars! '("re-pattern" "re-matches" "re-find" "re-seq" "re-matcher" "re-groups")
                             "regex is unavailable in the repl profile"))

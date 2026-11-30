@@ -749,7 +749,7 @@
         ;; The procedure's parameters, one per Chez argument: an aggregate
         ;; result's destination comes first.
         arity (+ (count argtypes) (if ret-aggregate? 1 0))
-        target
+        callback
         (if-not converted-position?
           (emit (:fn node))
           (ffi-callable-wrapper emit (:fn node) argtypes rettype aggregates ret-aggregate?))
@@ -766,7 +766,8 @@
         ;; carries it: a backtrace or a stack sample taken on the library's
         ;; thread then reads jolt-ffi-collect-safe-entry where it would read an
         ;; anonymous frame.
-        target (if (:collect-safe node) (ffi-collect-safe-entry target arity) target)
+        target (if (and (:collect-safe node) (not= :guile (target)))
+                 (ffi-collect-safe-entry callback arity) callback)
         register (str "(jolt-ffi-register-callable! ("
                       (if (:collect-safe node) "sa-foreign-callable-collect-safe " "sa-foreign-callable ")
                       target
@@ -795,8 +796,9 @@
     :ffi-fn (emit-ffi-fn node)
     :ffi-callable
     (cond
-      (= :guile (target))
-      "(throw-jvm 'UnsupportedOperationException \"jolt.ffi/foreign-callable: user FFI is unsupported on the guile target\")"
+      (and (= :guile (target))
+           (or (some ffi-by-value? (:argtypes node)) (ffi-by-value? (:rettype node))))
+      "(throw-jvm 'UnsupportedOperationException \"jolt.ffi/foreign-callable: by-value signatures are unsupported on the guile target\")"
       (= :gambit (target))
       ;; gambit has no ffi tier, and its eval knows no define-ftype, so a
       ;; by-value callable there would die on an unbound name rather than on

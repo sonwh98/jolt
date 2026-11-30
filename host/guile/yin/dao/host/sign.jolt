@@ -1,8 +1,27 @@
 (ns dao.host.sign
-  (:require [jolt.scheme :as scheme]))
+  (:require [dao.host.bytes :as bytes]
+            [jolt.scheme :as scheme]))
 
-(def ^:private refuse-blocking (scheme/proc "guile-yin-unsupported-crypto"))
+(def ^:private public-key (scheme/proc "guile-ed25519-public-key"))
+(def ^:private sign-bytes (scheme/proc "guile-ed25519-sign"))
+(def ^:private verify-bytes (scheme/proc "guile-ed25519-verify"))
 
-(defn keypair-from-seed [_seed] (refuse-blocking))
-(defn sign [_seed _message] (refuse-blocking))
-(defn verify [_key _message _signature] (refuse-blocking))
+(defn- check-bytes! [entry arg bs width]
+  (when-not (and (bytes/bytes? bs) (or (nil? width) (= width (alength bs))))
+    (throw (ex-info (str "dao.host refused: " entry " unsupported-value (" arg ")")
+                    {:dao.host/refusal :unsupported-value :dao.host/entry entry}))))
+
+(defn keypair-from-seed [seed]
+  (check-bytes! 'keypair-from-seed :seed seed 32)
+  {:seed (bytes/slice seed 0 32) :public (public-key seed)})
+
+(defn sign [seed message]
+  (check-bytes! 'sign :seed seed 32)
+  (check-bytes! 'sign :message message nil)
+  (sign-bytes seed message))
+
+(defn verify [key message signature]
+  (check-bytes! 'verify :public-key key 32)
+  (check-bytes! 'verify :message message nil)
+  (check-bytes! 'verify :signature signature 64)
+  (verify-bytes key message signature))

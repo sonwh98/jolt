@@ -189,7 +189,7 @@ CI-GATES := submodules values recordinline corpus nsaudit unit documented grenad
   certify gambitcheck gambitkernel gambitgencheck gambitseedcheck gambitboot gambiteval gambitunbound gambitvars gambitstatics gambittwins gambitprofile grenadinecheck fibers fiberspoll gosm asynctimer ticks interruptnest monitorescape windescape threadsafety maskedacquire ioerrno cas flow
 # The Android shard pool has no provisioned Guile.
 ifeq ($(JOLT-BIONIC),)
-CI-GATES += guilegencheck guileseedcheck guilecheck guilekernel guileeval guileboot guilevars guilestatics guiletwins guileprofile guileunbound guilesourceload
+CI-GATES += guilegencheck guileseedcheck guilecheck guilekernel guileeval guileboot guilevars guilestatics guiletwins guileprofile guileunbound guilesourceload guileffi
 endif
 TEST-GATES := submodules selfhost ci
 
@@ -1912,6 +1912,16 @@ GUILE-SKIP = if [ -n "$$JOLT_REQUIRE_GUILE" ]; then \
 	  echo "$@: guile not installed (GUILE_PREFIX=$(GUILE_PREFIX)) — skipped"; \
 	fi
 
+GUILE_CALLBACK_LIB := $(subst platform,callback,$(GUILE_PLATFORM_LIB))
+GUILE_PKG_CONFIG ?= pkg-config
+$(GUILE_CALLBACK_LIB): host/guile/ffi/callback.c
+	@mkdir -p build/guile
+	@set -eu; out=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$out"' EXIT; \
+	  export PKG_CONFIG_PATH="$(GUILE_PREFIX)/lib/pkgconfig$${PKG_CONFIG_PATH:+:$$PKG_CONFIG_PATH}"; \
+	  flags=$$($(GUILE_PKG_CONFIG) --cflags --libs guile-3.0 libffi); \
+	  set -x; $(CC) $(GUILE_CC_FLAGS) $(GUILE_LD_FLAGS) $< $$flags -o "$$out"; \
+	  mv -f "$$out" "$@"
+
 GUILE-BLAKE3 := $(addprefix host/guile/ffi/blake3/,blake3.c blake3_dispatch.c blake3_portable.c)
 GUILE-BLAKE3-FLAGS := -Wno-unused-function -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512 -DBLAKE3_USE_NEON=0
 $(GUILE_PLATFORM_LIB): host/guile/ffi/platform.c $(GUILE-BLAKE3) $(wildcard host/guile/ffi/blake3/*.h)
@@ -2475,7 +2485,7 @@ $(GUILE-RUNTIME-GATES):
 define GUILE-RUN-GATE
 	@if [ -x "$(GUILE_GUILE)" ]; then \
 	  $(GUILE-CHECK-INTERP); \
-	  $(MAKE) "$(GUILE_PLATFORM_LIB)" || exit $$?; \
+	  $(MAKE) "$(GUILE_PLATFORM_LIB)" "$(GUILE_CALLBACK_LIB)" || exit $$?; \
 	  sh host/guile/run-gate.sh "$@" "$(GUILE_GUILE)"; \
 	else \
 	  $(GUILE-SKIP); \
@@ -2486,7 +2496,7 @@ endef
 guileplatform:
 	@if [ -x "$(GUILE_GUILE)" ]; then \
 	  $(GUILE-CHECK-INTERP); \
-	  $(MAKE) "$(GUILE_PLATFORM_LIB)"; \
+	  $(MAKE) "$(GUILE_PLATFORM_LIB)" "$(GUILE_CALLBACK_LIB)"; \
 	else \
 	  $(GUILE-SKIP); \
 	fi
@@ -2494,12 +2504,26 @@ guileplatform:
 guileyinrepl:
 	@if [ -x "$(GUILE_GUILE)" ]; then \
 	  $(GUILE-CHECK-INTERP); \
-	  $(MAKE) "$(GUILE_PLATFORM_LIB)" || exit $$?; \
+	  $(MAKE) "$(GUILE_PLATFORM_LIB)" "$(GUILE_CALLBACK_LIB)" || exit $$?; \
 	  test -f "$(DATOMWORLD_ROOT)/src/cljc/yin/repl/main.cljc" || { \
 	    echo "$@: DATOMWORLD_ROOT must point to a paired Datomworld checkout" >&2; exit 1; }; \
 	  mkdir -p build/guile/$@ && scratch=$$(mktemp -d build/guile/$@/run.XXXXXX) || exit $$?; \
 	  echo "$@: output in $$scratch"; \
 	  sh test/guile/yin-repl-session.sh "$(DATOMWORLD_ROOT)" "$$scratch"; \
+	else \
+	  $(GUILE-SKIP); \
+	fi
+
+.PHONY: guileffi
+guileffi:
+	@if [ -x "$(GUILE_GUILE)" ]; then \
+	  $(GUILE-CHECK-INTERP); \
+	  $(MAKE) "$(GUILE_PLATFORM_LIB)" "$(GUILE_CALLBACK_LIB)" || exit $$?; \
+	  mkdir -p build/guile/$@ && scratch=$$(mktemp -d "$(CURDIR)/build/guile/$@/run.XXXXXX") || exit $$?; \
+	  echo "$@: output in $$scratch"; \
+	  if sh test/guile/ffi-gate.sh "$(GUILE_GUILE)" "$$scratch" "$(CC)" >"$$scratch/gate.log" 2>&1; then \
+	    cat "$$scratch/gate.log"; \
+	  else cat "$$scratch/gate.log" >&2; exit 1; fi; \
 	else \
 	  $(GUILE-SKIP); \
 	fi

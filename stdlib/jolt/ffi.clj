@@ -1970,9 +1970,13 @@
 (defn errno
   "The calling thread's errno, read through the platform's thread-local
   accessor. Read it immediately after the failing foreign call — any
-  intervening call into the runtime can overwrite the slot."
+  intervening call into the runtime can overwrite the slot. On Guile, use
+  :capture-native-error on the foreign binding."
   []
-  (jolt.ffi/__read ((force errno-loc)) :int 0))
+  #?(:guile
+     (throw (ex-info "jolt.ffi/errno: Guile requires :capture-native-error at the call boundary" {}))
+     :default
+     (jolt.ffi/__read ((force errno-loc)) :int 0)))
 
 (defn errno-message
   "strerror's description of errno code e; with no argument, of the current

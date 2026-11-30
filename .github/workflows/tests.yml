@@ -240,14 +240,14 @@ jobs:
           echo "GUILE_PREFIX=$RUNNER_TEMP/guile" >> "$GITHUB_ENV"
           echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
           echo "GUILE_EXTENSIONS_PATH=$(brew --prefix openssl@3)/lib" >> "$GITHUB_ENV"
-      - name: Guile Phase 3 gates
+      - name: Guile runtime gates
         shell: bash
         run: |
           mkdir -p build/guile
           status=0
           make CHEZ="$JOLT_CHEZ" GUILE_PREFIX="$GUILE_PREFIX" \
             adaptercheck guilegencheck guileseedcheck guilecheck guilekernel guileeval \
-            guileboot guilevars guilestatics guiletwins guileprofile guileunbound guilesourceload 2>&1 | tee build/guile/gates.log || status=$?
+            guileboot guilevars guilestatics guiletwins guileprofile guileunbound guilesourceload guileffi 2>&1 | tee build/guile/gates.log || status=$?
           echo "### gates exit=$status" | tee -a build/guile/gates.log
           exit "$status"
       - name: Guile ABI and runtime witnesses

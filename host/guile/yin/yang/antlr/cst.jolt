@@ -5,7 +5,7 @@
 (defn available? [] false)
 
 (defn- unavailable []
-  (throw (ex-info "unavailable-parser: Guile has no qualified blocking FFI"
+  (throw (ex-info "unavailable-parser: native ANTLR parser is unqualified on the guile target"
                   {:diagnostic :unavailable-parser})))
 
 (defn rule-names [] (unavailable))

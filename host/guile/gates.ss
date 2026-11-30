@@ -125,23 +125,17 @@
             (source "#?(:guile 42 :default 0)" "42")
             (source "(let [make (fn [x] (^:once fn* [] x)) f (make 42)] (f))"
                     "42" "jolt-once-tag" "vector-ref" "vector-set!")
-            (source "(try ((jolt.ffi/__cfn \"jolt_gate_unavailable\" [] :int32))
-                          (catch Exception e (ex-message e)))"
-                    "\"jolt.guile: user FFI is unsupported on the guile target\""
-                    "(sa-foreign-procedure a" "(sa-foreign-procedure  \"jolt_gate_unavailable\"")
-            (source "(try ((jolt.ffi/__cfn \"jolt_gate_unavailable\" [] :int32 :blocking))
-                          (catch Exception e (ex-message e)))"
-                    "\"jolt.guile: user FFI is unsupported on the guile target\""
-                    "(sa-foreign-procedure-blocking a" "(sa-foreign-procedure-blocking  \"jolt_gate_unavailable\"")
-            (source "(try ((jolt.ffi/__cfn \"jolt_gate_unavailable\" [] :int32
-                                           {:blocking true :capture-native-error true}))
-                          (catch Exception e (ex-message e)))"
-                    "\"jolt.guile: user FFI is unsupported on the guile target\""
-                    "(jolt-ffi-native-error-procedure (__collect_safe) a"
-                    "(jolt-ffi-native-error-procedure (__collect_safe) \"jolt_gate_unavailable\"")
+            (source "((jolt.ffi/__cfn \"abs\" [:int32] :int32) -21)"
+                    "21" "(sa-foreign-procedure a" "(sa-foreign-procedure  \"abs\"")
+            (source "((jolt.ffi/__cfn \"abs\" [:int32] :int32 :blocking) -22)"
+                    "22" "(sa-foreign-procedure-blocking a" "(sa-foreign-procedure-blocking  \"abs\"")
+            (source "(first ((jolt.ffi/__cfn \"abs\" [:int32] :int32
+                                           {:blocking true :capture-native-error true}) -23))"
+                    "23" "(jolt-ffi-native-error-procedure (__collect_safe) a"
+                    "(jolt-ffi-native-error-procedure (__collect_safe) \"abs\"")
             (source "(try ((jolt.ffi/__cfn-pointer [] :int32) 0)
                           (catch Exception e (ex-message e)))"
-                    "\"jolt.ffi/pointer-fn: user FFI is unsupported on the guile target\""
+                    "\"jolt.ffi: null C function pointer\""
                     "(sa-foreign-procedure" "(jolt-ffi-function-pointer function-pointer)")
             (source "(try (jolt.ffi/__cfn \"jolt_gate_unavailable\" [:int32 :&] :int32)
                           (catch Exception e (ex-message e)))"
@@ -151,10 +145,10 @@
                           (catch Exception e (ex-message e)))"
                     "\"jolt.ffi/layout: ffi-layout aggregates using ftype are unsupported on the guile target\""
                     "(throw-jvm")
-            (source "(try (jolt.ffi/__ccallable (fn [x] x) [:int32] :int32)
-                          (catch Exception e (ex-message e)))"
-                    "\"jolt.ffi/foreign-callable: user FFI is unsupported on the guile target\""
-                    "(throw-jvm")
+            (source "(let [address (jolt.ffi/__ccallable (fn [x] (inc x)) [:int32] :int32)]
+                          (try ((jolt.ffi/__cfn-pointer [:int32] :int32) address 41)
+                               (finally (jolt.ffi/free-callable address))))"
+                    "42" "(sa-foreign-callable " "(jolt-ffi-register-callable!")
             ((var-deref "jolt.backend-scheme" "set-var-cache!") #t)
             (source "(defprotocol GateShape (gate-perimeter [shape]))" "#'user/gate-perimeter"
                     "jolt-pic-site-make" "jolt-pic-site-ref" "jolt-pic-site-set!"

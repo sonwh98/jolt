@@ -283,8 +283,16 @@
     ;; where the callee's va_list reads it. Bound fixed-arity, Apple arm64
     ;; answers success with the out-parameter untouched, since variadic
     ;; arguments travel on the stack there.
-    (ffi/defcfn c-ioctl "ioctl" [:int :ulong :varargs :pointer] :int {:capture-native-error true})
-    (ffi/defcfn c-fcntl "fcntl" [:int :int :varargs :int] :int {:capture-native-error true})
+    #?(:guile
+       (do
+         (ffi/defcfn c-ioctl "jolt_guile_ioctl_int_pointer" [:int :ulong :pointer] :int
+           {:capture-native-error true})
+         (ffi/defcfn c-fcntl "jolt_guile_fcntl_int" [:int :int :int] :int
+           {:capture-native-error true}))
+       :default
+       (do
+         (ffi/defcfn c-ioctl "ioctl" [:int :ulong :varargs :pointer] :int {:capture-native-error true})
+         (ffi/defcfn c-fcntl "fcntl" [:int :int :varargs :int] :int {:capture-native-error true})))
     (ffi/defcfn c-gai-strerror "gai_strerror" [:int] :pointer)
     (ffi/defcfn c-getifaddrs  "getifaddrs"  [:pointer] :int)
     (ffi/defcfn c-freeifaddrs "freeifaddrs" [:pointer] :void)))

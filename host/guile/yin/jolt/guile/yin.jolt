@@ -8,8 +8,12 @@
 (defn- activate-ffi [registry]
   (module/register-host-module
     registry 'jolt.ffi
-    {'sizeof ffi/sizeof}
-    {'sizeof (vm/primitive-profile 'sizeof :pure [1] #{} :none)}))
+    {'sizeof ffi/sizeof
+     'alignof ffi/alignof
+     'stack-args-correct? ffi/stack-args-correct?}
+    {'sizeof (vm/primitive-profile 'sizeof :pure [1] #{} :none)
+     'alignof (vm/primitive-profile 'alignof :pure [1] #{} :none)
+     'stack-args-correct? (vm/primitive-profile 'stack-args-correct? :pure [0] #{} :none)}))
 
 (defn- open-store [spec _opts]
   (when-not (= :mem spec)

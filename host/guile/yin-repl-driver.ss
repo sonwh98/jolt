@@ -82,10 +82,6 @@
             (else "other"))
           "absent"))))
 
-(define (guile-yin-unsupported-crypto . args)
-  (throw-jvm 'UnsupportedOperationException
-             "SHA-256 and signed names are unavailable in the Guile Yin session"))
-
 (define %guile-yin-blake3
   (foreign-library-function %jolt-platform-lib "jolt_guile_blake3"
                             #:return-type ffi:void
@@ -103,6 +99,7 @@
   (let ((digest (make-u8vector 32 0)))
     (%guile-yin-blake3 (ffi:bytevector->pointer bytes) (bytevector-length bytes)
                        (ffi:bytevector->pointer digest))
+    (keep-live bytes)
     digest))
 
 (define (guile-yin-random-bytes size)

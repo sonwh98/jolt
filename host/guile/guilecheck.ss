@@ -507,13 +507,19 @@
     (check-raise-message "sa-make-boot-file refusal" (lambda () (sa-make-boot-file "a" '())) "unsupported")
     (check-raise-message "sa-fasl-write refusal" (lambda () (sa-fasl-write 1 (current-output-port))) "unsupported")
     (check-raise-message "sa-fasl-read refusal" (lambda () (sa-fasl-read (current-input-port))) "unsupported")
-    (check-raise-message "sa-foreign-alloc refusal" (lambda () (sa-foreign-alloc 8)) "unsupported")
-    (check-raise-message "sa-foreign-procedure expanded call refusal"
-                         (lambda () ((sa-foreign-procedure "abs" (int) int) -1))
-                         "unsupported")
-    (check-raise-message "sa-foreign-callable syntax refusal"
-                         (lambda () (sa-foreign-callable (lambda (x) x) (int) int))
-                         "unsupported")
+    (let ((address (sa-foreign-alloc 8)))
+      (sa-foreign-zero! address 8)
+      (check "sa-foreign-alloc and zero" (sa-foreign-ref 'integer-64 address 0) 0)
+      (sa-foreign-free address))
+    (check "sa-foreign-procedure fixed call"
+      ((sa-foreign-procedure "abs" (int) int) -1) 1)
+    (check "sa-foreign-callable entry"
+      (let* ((callable (sa-foreign-callable (lambda (x) (+ x 1)) (int) int))
+             (address (sa-foreign-callable-entry-point callable))
+             (answer ((sa-foreign-procedure address (int) int) 1)))
+        (%guile-free-callable address)
+        answer)
+      2)
     (check-raise-message "sa-fiber-spawn refusal" (lambda () (sa-fiber-spawn (lambda () 1))) "unsupported")
     (check "sa-term-open degraded false" (sa-term-open) #f)
     (check-raise-message "sa-term-raw! refusal" (lambda () (sa-term-raw!)) "unsupported")

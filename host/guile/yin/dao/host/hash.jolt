@@ -1,10 +1,9 @@
 (ns dao.host.hash
-  "Guile supplies BLAKE3 in process for Yin's content addresses.
-   SHA-256 is unavailable in this session."
+  "Guile supplies portable BLAKE3 and OpenSSL EVP SHA-256."
   (:require [dao.host.bytes :as bytes]
             [jolt.scheme :as scheme]))
 
-(def ^:private refuse-blocking (scheme/proc "guile-yin-unsupported-crypto"))
+(def ^:private sha256 (scheme/proc "guile-sha256"))
 
 (def ^:private blake3 (scheme/proc "guile-yin-blake3"))
 
@@ -20,4 +19,4 @@
 
 (defn sha256-bytes [bs]
   (check-bytes! 'sha256-bytes bs)
-  (refuse-blocking))
+  (sha256 bs))

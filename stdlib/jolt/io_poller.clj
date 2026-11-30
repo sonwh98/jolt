@@ -87,7 +87,8 @@
 (def ^:private SO-ERROR (if macos? 0x1007 4))
 
 ;; -- syscalls -----------------------------------------------------------------
-(ffi/defcfn c-fcntl "fcntl" [:int :int :varargs :int] :int)
+#?(:guile (ffi/defcfn c-fcntl "jolt_guile_fcntl_int" [:int :int :int] :int)
+   :default (ffi/defcfn c-fcntl "fcntl" [:int :int :varargs :int] :int))
 (ffi/defcfn c-close "close" [:int] :int)
 (ffi/defcfn c-write "write" [:int :pointer :size_t] :ssize_t)
 (ffi/defcfn c-getsockopt "getsockopt" [:int :int :int :pointer :pointer] :int)

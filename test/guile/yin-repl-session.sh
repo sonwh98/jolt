@@ -36,9 +36,14 @@ if run_session transcript >"$scratch/transcript.log" 2>&1 <<'FORMS'
 (lang :yang/python)
 (require 'jolt.ffi)
 (jolt.ffi/sizeof :int32)
+(jolt.ffi/alignof :pointer)
+(jolt.ffi/sizeof :char)
+(jolt.ffi/stack-args-correct?)
 (use-store "file:phase-4-unused")
 (+ p4-score 1)
 (reset)
+(use-store "file:phase-5a-unused")
+(+ 40 2)
 (quit)
 FORMS
 then
@@ -59,12 +64,17 @@ awk '
   /^yin> Error: unavailable-parser: Yin REPL language :yang\/python/ && step == 5 { step++; next }
   /^yin> \047jolt[.]ffi$/ && step == 6 { step++; next }
   /^yin> 4$/ && step == 7 { step++; next }
-  /^yin> Error: cannot switch index store while the session holds evaluated state; run [(]reset[)] first$/ && step == 8 { step++; next }
-  /^yin> 101$/ && step == 9 { step++; next }
-  /^yin> SemanticVM reset$/ && step == 10 { step++; next }
-  /^yin> Bye$/ && step == 11 { step++; next }
+  /^yin> 8$/ && step == 8 { step++; next }
+  /^yin> Error: Guile FFI type char is unsupported$/ && step == 9 { step++; next }
+  /^yin> Error: jolt[.]ffi\/stack-args-correct[?]: unsupported on the guile target$/ && step == 10 { step++; next }
+  /^yin> Error: cannot switch index store while the session holds evaluated state; run [(]reset[)] first$/ && step == 11 { step++; next }
+  /^yin> 101$/ && step == 12 { step++; next }
+  /^yin> SemanticVM reset$/ && step == 13 { step++; next }
+  /^yin> Error: Only the mem index store is available on the guile target$/ && step == 14 { step++; next }
+  /^yin> 42$/ && step == 15 { step++; next }
+  /^yin> Bye$/ && step == 16 { step++; next }
   /^yin>/ { unexpected = 1 }
-  END { exit !(identities == 1 && step == 12 && !unexpected) }
+  END { exit !(identities == 1 && step == 17 && !unexpected) }
 ' "$scratch/transcript.log"
 
 if run_session eof </dev/null >"$scratch/eof.log" 2>&1; then

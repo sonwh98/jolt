@@ -28,7 +28,12 @@
         ((file-exists? (car cs)) (car cs))
         (else (loop (cdr cs)))))))
 
-(define %jolt-platform-lib (load-foreign-library (%find-platform-lib)))
+(define %jolt-platform-path (%find-platform-lib))
+(define %jolt-platform-lib (load-foreign-library %jolt-platform-path))
+(define %guile-callback-path
+  (string-append (dirname %jolt-platform-path) "/libjolt-guile-callback" %jolt-platform-ext))
+(when (file-exists? %guile-callback-path)
+  (load-extension %guile-callback-path "jolt_guile_init_callbacks"))
 
 (define %jolt-fence-release
   (foreign-library-function %jolt-platform-lib "jolt_guile_fence_release"
@@ -399,66 +404,257 @@
 (define (sa-procedure-info _x) #f)
 (define (sa-procedure-code-name _p) #f)
 
-;; ---- capability-ffi (paired lock/unlock no-ops + honest refusals) ----------
+;; ---- capability-ffi ------------------------------------------------------
 (define (sa-lock-object _x) (void))
 (define (sa-unlock-object _x) (void))
 
-(define (sa-foreign-alloc _n)
-  (error 'sa-foreign-alloc "jolt.guile: user FFI is unsupported on the guile target"))
-(define (sa-foreign-free _p)
-  (error 'sa-foreign-free "jolt.guile: user FFI is unsupported on the guile target"))
-(define (sa-foreign-ref _type _addr _off)
-  (error 'sa-foreign-ref "jolt.guile: user FFI is unsupported on the guile target"))
-(define (sa-foreign-set! _type _addr _off _v)
-  (error 'sa-foreign-set! "jolt.guile: user FFI is unsupported on the guile target"))
-(define (sa-foreign-bytes-ref! _addr _bv _n)
-  (error 'sa-foreign-bytes-ref! "jolt.guile: user FFI is unsupported on the guile target"))
-(define (sa-foreign-bytes-set! _addr _bv _n)
-  (error 'sa-foreign-bytes-set! "jolt.guile: user FFI is unsupported on the guile target"))
-(define (sa-foreign-zero! _addr _n)
-  (error 'sa-foreign-zero! "jolt.guile: user FFI is unsupported on the guile target"))
-(define (sa-foreign-sizeof _type)
-  (error 'sa-foreign-sizeof "jolt.guile: user FFI is unsupported on the guile target"))
-(define (sa-load-shared-object _name)
-  (error 'sa-load-shared-object "jolt.guile: user FFI is unsupported on the guile target"))
-(define (sa-foreign-entry? _name) #f)
-(define (sa-foreign-entry-address _name)
-  (error 'sa-foreign-entry-address "jolt.guile: user FFI is unsupported on the guile target"))
-(define (sa-foreign-callable-entry-point _co)
-  (error 'sa-foreign-callable-entry-point "jolt.guile: user FFI is unsupported on the guile target"))
-(define (sa-foreign-procedure-runtime _name _args _res _blocking?)
-  (error 'sa-foreign-procedure-runtime "jolt.guile: user FFI is unsupported on the guile target"))
+(define %guile-ffi-library-mutex (make-mutex))
+(define %guile-ffi-libraries '())
+
+(define (sa-load-shared-object path)
+  (or (with-mutex %guile-ffi-library-mutex (assoc-ref %guile-ffi-libraries path))
+      (let ((library (load-foreign-library path)))
+        (with-mutex %guile-ffi-library-mutex
+          (or (assoc-ref %guile-ffi-libraries path)
+              (begin
+                (set! %guile-ffi-libraries
+                      (append %guile-ffi-libraries (list (cons path library))))
+                library))))))
+
+(define (%guile-ffi-symbol library name)
+  (false-if-exception (foreign-library-pointer library name)))
+
+(define (%guile-ffi-definers name)
+  (let ((libraries (with-mutex %guile-ffi-library-mutex %guile-ffi-libraries)))
+    (fold-right
+      (lambda (entry rest)
+        (let ((pointer (%guile-ffi-symbol (cdr entry) name)))
+          (if pointer (cons (cons (car entry) pointer) rest) rest)))
+      '() libraries)))
+
+(define (%guile-ffi-loaded-symbol name)
+  (let ((entries (%guile-ffi-definers name)))
+    (and (pair? entries) (cdar entries))))
+
+(define (sa-foreign-entry? name)
+  (and (or (%guile-ffi-loaded-symbol name)
+           (%guile-ffi-symbol %jolt-platform-lib name)
+           (%guile-ffi-symbol %guile-ffi-process name))
+       #t))
+
+(define (sa-foreign-entry-address name)
+  (ffi:pointer-address (%guile-ffi-address name)))
+
+(define %guile-ffi-types
+  `((int . ,ffi:int) (unsigned-int . ,ffi:unsigned-int)
+    (integer-8 . ,ffi:int8) (unsigned-8 . ,ffi:uint8)
+    (integer-16 . ,ffi:int16) (unsigned-16 . ,ffi:uint16)
+    (integer-32 . ,ffi:int32) (unsigned-32 . ,ffi:uint32)
+    (integer-64 . ,ffi:int64) (unsigned-64 . ,ffi:uint64)
+    (long . ,ffi:long) (unsigned-long . ,ffi:unsigned-long)
+    (size_t . ,ffi:size_t) (ssize_t . ,ffi:ssize_t)
+    (iptr . ,ffi:intptr_t) (uptr . ,ffi:uintptr_t)
+    (double . ,ffi:double) (float . ,ffi:float) (void . ,ffi:void)
+    (void* . *) (u8* . *) (string . *)))
+
+(define (%guile-ffi-type type)
+  (or (assq-ref %guile-ffi-types type)
+      (throw-jvm 'UnsupportedOperationException
+        (format #f "Guile FFI type ~a is unsupported" type))))
+
+(define %guile-ffi-process (load-foreign-library #f))
+
+(define (%guile-ffi-address name)
+  (or (%guile-ffi-loaded-symbol name)
+      (%guile-ffi-symbol %jolt-platform-lib name)
+      (catch #t
+        (lambda () (foreign-library-pointer %guile-ffi-process name))
+        (lambda (key . args)
+          (r6base:error 'sa-foreign-entry-address
+            (format #f "Guile FFI cannot resolve ~s: ~s ~s" name key args))))))
+
+(define (%guile-libc name result args)
+  (foreign-library-function %guile-ffi-process name
+                            #:return-type result #:arg-types args))
+
+(define %guile-ffi-malloc (%guile-libc "malloc" '* (list ffi:size_t)))
+(define %guile-ffi-free (%guile-libc "free" ffi:void '(*)))
+(define %guile-ffi-move (%guile-libc "memmove" '* (list '* '* ffi:size_t)))
+(define %guile-ffi-fill (%guile-libc "memset" '* (list '* ffi:int ffi:size_t)))
+
+(define (sa-foreign-alloc n)
+  (let ((pointer (%guile-ffi-malloc (if (zero? n) 1 n))))
+    (when (ffi:null-pointer? pointer)
+      (error 'sa-foreign-alloc "foreign allocation failed" n))
+    (ffi:pointer-address pointer)))
+
+(define (sa-foreign-free addr)
+  (%guile-ffi-free (ffi:make-pointer addr)))
+
+(define (sa-foreign-sizeof type)
+  (ffi:sizeof (%guile-ffi-type type)))
+
+(define (sa-foreign-ref type addr offset)
+  (%guile-ffi-out type
+    (car (ffi:parse-c-struct (ffi:make-pointer (+ addr offset))
+                            (list (%guile-ffi-type type))))))
+
+(define (sa-foreign-set! type addr offset value)
+  (let* ((native-type (%guile-ffi-type type))
+         (source (ffi:make-c-struct (list native-type)
+                                    (list (%guile-ffi-in type value)))))
+    (%guile-ffi-move (ffi:make-pointer (+ addr offset)) source (ffi:sizeof native-type))
+    (void)))
+
+(define (keep-live object)
+  ;; Pass the owner to Guile's C API after the native call. An address alone
+  ;; is invisible to the collector.
+  (ffi:scm->pointer object)
+  (void))
+
+(define (sa-foreign-bytes-ref! addr bv n)
+  (unless (<= 0 n (r6bv:bytevector-length bv))
+    (error 'sa-foreign-bytes-ref! "byte count outside destination" n))
+  (unless (zero? n)
+    (%guile-ffi-move (ffi:bytevector->pointer bv) (ffi:make-pointer addr) n))
+  (keep-live bv))
+
+(define (sa-foreign-bytes-set! addr bv n)
+  (unless (<= 0 n (r6bv:bytevector-length bv))
+    (error 'sa-foreign-bytes-set! "byte count outside source" n))
+  (unless (zero? n)
+    (%guile-ffi-move (ffi:make-pointer addr) (ffi:bytevector->pointer bv) n))
+  (keep-live bv))
+
+(define (sa-foreign-zero! addr n)
+  (unless (zero? n) (%guile-ffi-fill (ffi:make-pointer addr) 0 n))
+  (void))
+
+(define (%guile-ffi-in type arg)
+  (case type
+    ((void*) (if (ffi:pointer? arg) arg (ffi:make-pointer arg)))
+    ((u8*) (if arg (ffi:bytevector->pointer arg) ffi:%null-pointer))
+    ((string) (if arg (ffi:string->pointer arg "UTF-8") ffi:%null-pointer))
+    (else arg)))
+
+(define (%guile-ffi-out type value)
+  (case type
+    ((void*) (ffi:pointer-address value))
+    ((string) (and (not (ffi:null-pointer? value))
+                   (ffi:pointer->string value -1 "UTF-8")))
+    (else value)))
+
+(define (%guile-ffi-procedure name args res capture?)
+  (let* ((result (%guile-ffi-type res))
+         (types (map %guile-ffi-type args))
+         (address (cond ((string? name) (%guile-ffi-address name))
+                        ((ffi:pointer? name) name)
+                        (else (ffi:make-pointer name))))
+         (call (if (ffi:null-pointer? address)
+                   (error 'sa-foreign-procedure "null Guile FFI entry address" name)
+                   (ffi:pointer->procedure result address types #:return-errno? capture?))))
+    (lambda values-to-pass
+      (let ((native (map %guile-ffi-in args values-to-pass)))
+        (if capture?
+            (let-values (((value errno) (apply call native)))
+              (let ((converted (%guile-ffi-out res value)))
+                (keep-live native)
+                (keep-live values-to-pass)
+                (values converted errno)))
+            (let ((converted (%guile-ffi-out res (apply call native))))
+              (keep-live native)
+              (keep-live values-to-pass)
+              converted))))))
+
+;; Guile's ordinary call lets the other threads and the collector proceed (W5).
+(define (sa-foreign-procedure-runtime name args res _blocking?)
+  (%guile-ffi-procedure name args res #f))
 
 (define-syntax sa-foreign-procedure
   (syntax-rules ()
-    ((_ name args res)
-     (lambda _
-       (error 'sa-foreign-procedure "jolt.guile: user FFI is unsupported on the guile target" name)))))
+    ((_ name args res) (%guile-ffi-procedure name 'args 'res #f))))
 
 (define-syntax sa-foreign-procedure-native-error
   (syntax-rules ()
-    ((_ name args res)
-     (lambda _
-       (error 'sa-foreign-procedure-native-error
-              "jolt.guile: user FFI is unsupported on the guile target" name)))))
+    ((_ name args res) (%guile-ffi-procedure name 'args 'res #t))))
 
 (define-syntax sa-foreign-procedure-blocking
   (syntax-rules ()
-    ((_ name args res)
-     (lambda _
-       (error 'sa-foreign-procedure-blocking
-              "jolt.guile: user FFI is unsupported on the guile target" name)))))
+    ((_ name args res) (%guile-ffi-procedure name 'args 'res #f))))
+
+;; The owner detaches and drains native callers before releasing the address.
+;; Active counts detect in-use release, including self-free.
+(define %guile-callables (make-hash-table))
+(define %guile-callable-mutex (make-mutex))
+
+(define (sa-foreign-callable-entry-point callable)
+  (with-mutex %guile-callable-mutex
+    (let ((pointer (vector-ref callable 0)))
+      (unless pointer
+        (throw-jvm 'IllegalStateException "jolt.ffi/foreign-callable: callable was released"))
+      (let ((address (ffi:pointer-address pointer)))
+        (hashv-set! %guile-callables address callable)
+        address))))
+
+(define (jolt-ffi-register-callable! callable)
+  (sa-foreign-callable-entry-point callable))
+
+(define (%guile-free-callable address)
+  (let ((release
+          (with-mutex %guile-callable-mutex
+            (let ((entry (hashv-ref %guile-callables address)))
+              (and entry
+                   (begin
+                     (when (positive? (vector-ref entry 2))
+                       (throw-jvm 'IllegalStateException "jolt.ffi/free-callable: callable is in use"))
+                     (let ((release (vector-ref entry 1)))
+                       (hashv-remove! %guile-callables address)
+                       (vector-set! entry 0 #f)
+                       (vector-set! entry 1 #f)
+                       release)))))))
+    (when release (release))
+    jolt-nil))
+
+(define (%guile-callback-body callable procedure args res)
+  (lambda incoming
+    (dynamic-wind
+      (lambda ()
+        (with-mutex %guile-callable-mutex
+          (vector-set! callable 2 (+ 1 (vector-ref callable 2)))))
+      (lambda ()
+        (%guile-ffi-in res
+          (apply procedure (map %guile-ffi-out args incoming))))
+      (lambda ()
+        (with-mutex %guile-callable-mutex
+          (vector-set! callable 2 (- (vector-ref callable 2) 1)))))))
+
+(define (%guile-make-callable procedure args res attached?)
+  (let* ((callable (vector #f #f 0))
+         (body (%guile-callback-body callable procedure args res)))
+    (when (or (eq? res 'string)
+              (and attached? (not (and (equal? args '(integer-32))
+                                       (eq? res 'integer-32)))))
+      (throw-jvm 'UnsupportedOperationException
+        "jolt.ffi/foreign-callable: signature is unsupported on the guile target"))
+    (when (and attached? (not (defined? '%guile-make-attached-callback)))
+      (throw-jvm 'UnsupportedOperationException
+        "jolt.ffi/foreign-callable: collect-safe helper is unavailable on the guile target"))
+    (if attached?
+        (let* ((handle (%guile-make-attached-callback body))
+               (cleanup (lambda () (%guile-free-attached-callback (cdr handle)))))
+          (vector-set! callable 0 (car handle))
+          (vector-set! callable 1 cleanup))
+        (vector-set! callable 0
+          (ffi:procedure->pointer (%guile-ffi-type res) body (map %guile-ffi-type args))))
+    callable))
 
 (define-syntax sa-foreign-callable
   (syntax-rules ()
-    ((_ proc args res)
-     (error 'sa-foreign-callable "jolt.guile: user FFI is unsupported on the guile target"))))
+    ((_ proc args res) (%guile-make-callable proc 'args 'res #f))))
 
 (define-syntax sa-foreign-callable-collect-safe
   (syntax-rules ()
-    ((_ proc args res)
-     (error 'sa-foreign-callable-collect-safe
-            "jolt.guile: user FFI is unsupported on the guile target"))))
+    ((_ proc args res) (%guile-make-callable proc 'args 'res #t))))
 
 ;; ---- capability-continuations (one-shot escape via prompt) -----------------
 (define (sa-call-with-escape-continuation proc)

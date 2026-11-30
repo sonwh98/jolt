@@ -5,6 +5,8 @@
 #endif
 
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -81,4 +83,33 @@ jolt_guile_random(uint8_t *output, size_t len)
         len -= chunk;
     }
     return 0;
+}
+
+int
+jolt_guile_ioctl_int_pointer(int fd, unsigned long request, int *value)
+{
+    switch (request) {
+    case FIONBIO:
+    case FIONREAD:
+        return ioctl(fd, request, value);
+    default:
+        errno = EINVAL;
+        return -1;
+    }
+}
+
+int
+jolt_guile_fcntl_int(int fd, int command, int value)
+{
+    switch (command) {
+    case F_GETFD:
+    case F_GETFL:
+        return fcntl(fd, command);
+    case F_SETFD:
+    case F_SETFL:
+        return fcntl(fd, command, value);
+    default:
+        errno = EINVAL;
+        return -1;
+    }
 }

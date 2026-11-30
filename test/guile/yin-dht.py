@@ -40,6 +40,24 @@ class Session(common.Session):
         raise RuntimeError(f"{self.name}: missing {pattern!r}; see {self.out} and {self.err}")
 
 
+def settled_head(owner, directory):
+    """A def's code-index publication drains on a LATER owner round, so the
+    HEAD read immediately after the reply races it (the Gambit gate re-reads
+    HEAD after shutdown for the same reason). Drive blank-line ticks — one
+    deposited line is one owner round — until two reads agree; that stable
+    manifest is the snapshot every later HEAD check compares against."""
+    deadline = time.monotonic() + 120
+    previous = None
+    while time.monotonic() < deadline:
+        head = (directory / "HEAD").read_bytes() if (directory / "HEAD").is_file() else None
+        if head is not None and head == previous:
+            return head
+        previous = head
+        owner.pump()
+        time.sleep(0.5)
+    raise RuntimeError(f"HEAD under {directory} never settled; see {owner.out}")
+
+
 def file_store(launch, run):
     directory = run / "store"
     state = run / "state"
@@ -62,7 +80,7 @@ def file_store(launch, run):
         owner.probe("alias-lock", ":alias-lock-ok")
         owner.send("(def p2-file-witness 7331)\n")
         owner.reply(r"(?:'p2-file-witness|7331)")
-        head = (directory / "HEAD").read_bytes()
+        head = settled_head(owner, directory)
         owner.probe("precommit", ":write-new-precommit-ok")
         owner.probe("stale-temp", ":write-new-stale-temp-ok")
         assert (directory / "HEAD").read_bytes() == head
@@ -117,20 +135,24 @@ def dht_store(launch, run, restart):
         source.await_output(rf"^dht: names published here are signed by principal ed25519:{public} ")
         source.await_output(r"^(?:yin> )*dht: this host has no WebSocket listener: no head board, no token$")
         ready.touch()
-        # No input should be needed while the owner services the UDP ring.
-        address = source.await_output(rf"^(?:yin> )*p2 durable witness ({ADDRESS})$")[1]
-        digest = bytes.fromhex(address.rsplit("-", 1)[1])
-        peer_log = peer_store / "content.jing"
-        while digest not in peer_log.read_bytes():
-            if peer.process.poll() is not None or time.monotonic() >= peer.deadline:
-                raise RuntimeError(f"missing idle replication; see {peer.out} and {peer.err}")
-            time.sleep(0.1)
+        # Owners step the transport on deposited input; an idle REPL timer
+        # does not reliably drive the exchange (the Gambit gate learned this
+        # and ticks both nodes with blank lines — a blank line is one owner
+        # round and publishes nothing). Tick until the witness fires and the
+        # peer's content log carries the replicated digest.
+        address = source.await_output_pumping(
+            rf"^(?:yin> )*p2 durable witness ({ADDRESS})$", source)[1]
+        peer.await_durable_blob(peer_store, address, source, peer)
         for owner in (source, peer):
             owner.require_probe()
             owner.probe("get", VALUE)
         source.probe("crypto", ":write-new-crypto-ok")
         source.send("(def p2-dht-witness 7331)\n")
         source.reply(r"(?:'p2-dht-witness|7331)")
+        # The def's code index drains on the next owner round; drive it (and
+        # the peer's half of any acknowledgment) with ticks so the HEAD the
+        # restart phase recovers is already on disk before the nodes exit.
+        source.await_output_pumping(r"^(?:yin> )*dht: published :segment/blake3-", source, peer)
         source.quit()
         peer.quit()
     if restart:

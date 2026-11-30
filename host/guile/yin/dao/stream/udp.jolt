@@ -102,7 +102,7 @@
          :diagnostics (fn [] [{:kind :bind-failed :reason opened}])})
       (let [closed? (atom false)
             close! (fn []
-                     (when (compare-and-set? closed? false true)
+                     (when (compare-and-set! closed? false true)
                        (socket-close opened)
                        (deposit! deposit "closed" (datagram/closed-event identity))))
             send! (fn [host port payload]

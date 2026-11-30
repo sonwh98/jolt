@@ -16,11 +16,14 @@
      'stack-args-correct? (vm/primitive-profile 'stack-args-correct? :pure [0] #{} :none)}))
 
 (defn- open-store [spec opts]
-  (update-in ((:open shell/composition) spec opts)
+  (update-in ((:open shell/composition) spec (assoc opts :ws {}))
              [:engine-inputs :host-modules]
              assoc 'jolt.ffi activate-ffi))
 
-(def composition (assoc shell/composition :open open-store))
+(def composition
+  (assoc shell/composition
+         :composition-spec? (constantly true)
+         :open open-store))
 
 (defn -main [& args]
   (main/main! args composition))

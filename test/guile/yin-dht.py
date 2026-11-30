@@ -97,6 +97,12 @@ def dht_store(launch, run, restart):
     state = run / "dht-state"
     source_options = ["--dir", str(state), "--index-store", f"dht:{source_store}"]
     ready = run / "witness.ready"
+    key = run / "publisher.key"
+    seed = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+    public = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    with os.fdopen(os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+        file.write(f'{{:version 1 :algorithm :ed25519 :seed "{seed}" :public "{public}"}}')
+    source_options += ["--dht-key", str(key)]
 
     def networking(local, remote):
         return ["--dht-port", str(local), "--dht-peer", f"127.0.0.1:{remote}", "--dht-publish"]
@@ -108,6 +114,8 @@ def dht_store(launch, run, restart):
         for owner in (source, peer):
             owner.await_output(r"^(?:yin> )*dht: node .* listening on ")
             owner.identity()
+        source.await_output(rf"^dht: names published here are signed by principal ed25519:{public} ")
+        source.await_output(r"^(?:yin> )*dht: this host has no WebSocket listener: no head board, no token$")
         ready.touch()
         # No input should be needed while the owner services the UDP ring.
         address = source.await_output(rf"^(?:yin> )*p2 durable witness ({ADDRESS})$")[1]

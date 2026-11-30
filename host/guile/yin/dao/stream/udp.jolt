@@ -74,10 +74,15 @@
 (def ^:private socket-port (scheme/proc "guile-yin-udp-port"))
 (def ^:private socket-send (scheme/proc "guile-yin-udp-send"))
 (def ^:private socket-receive (scheme/proc "guile-yin-udp-receive"))
+;; TEMPORARY dht-trace diagnostics for the replication stall — protocol-level
+;; events the seam cannot see (deposits, drops, step liveness). Revert this
+;; whole commit once the capture is read.
+(def ^:private trace (scheme/proc "guile-yin-dht-trace"))
 
-(defn- deposit! [deposit event]
+(defn- deposit! [deposit label event]
   (try (stream/append! deposit event)
-       (catch Throwable _ nil)))
+       (catch Throwable e
+         (trace (str "deposit refused " label ": " (ex-message e))))))
 
 (defn bind!
   [{:keys [identity deposit bind-host bind-port max-bytes]
@@ -87,7 +92,8 @@
                     (catch Throwable e (ex-message e)))]
     (if (string? opened)
       (do
-        (deposit! deposit (datagram/bind-failed-event identity opened))
+        (trace (str "bind refused " identity ": " opened))
+        (deposit! deposit "bind-failed" (datagram/bind-failed-event identity opened))
         {:send! (fn [_ _ _]
                   {:dao.stream/outcome :dao.stream/transport-error
                    :dao.stream.datagram/reason opened})
@@ -96,35 +102,52 @@
          :diagnostics (fn [] [{:kind :bind-failed :reason opened}])})
       (let [closed? (atom false)
             close! (fn []
-                     (when (compare-and-set! closed? false true)
+                     (when (compare-and-set? closed? false true)
                        (socket-close opened)
-                       (deposit! deposit (datagram/closed-event identity))))
+                       (deposit! deposit "closed" (datagram/closed-event identity))))
             send! (fn [host port payload]
                     (if @closed?
-                      {:dao.stream/outcome :dao.stream/closed}
+                      (do
+                        (trace (str "send refused " host ":" port ": closed"))
+                        {:dao.stream/outcome :dao.stream/closed})
                       (try
                         (socket-send opened host port payload)
                         {:dao.stream/outcome :dao.stream/ok}
                         (catch Throwable e
                           (let [reason (ex-message e)]
-                            (deposit! deposit (datagram/send-failed-event identity reason))
+                            (deposit! deposit "send-failed"
+                                      (datagram/send-failed-event identity reason))
                             {:dao.stream/outcome :dao.stream/transport-error
                              :dao.stream.datagram/reason reason})))))
             diagnostics (atom [])
+            ticks (atom 0)
             step! (fn []
                     (try
+                      (swap! ticks inc)
+                      (when (or (= @ticks 1) (zero? (rem @ticks 100)))
+                        (trace (str "step " identity " tick " @ticks)))
                       (loop [n 0]
                         (if (or @closed? (= n 64))
                           {:progressed? (pos? n)}
                           (if-let [[host port payload] (socket-receive opened)]
                             (do
-                              (when payload
-                                (deposit! deposit
-                                          (datagram/datagram-event identity host port payload)))
+                              (if payload
+                                (do
+                                  (trace (str "datagram " identity " <- " host ":" port
+                                              " len " (alength payload)))
+                                  (deposit! deposit "datagram"
+                                            (datagram/datagram-event identity host port payload)))
+                                (trace (str "datagram dropped " identity " <- " host ":" port
+                                            " (oversized)")))
                               (recur (inc n)))
                             {:progressed? (pos? n)})))
                       (catch Throwable e
+                        (trace (str "step refused " identity ": " (ex-message e)))
                         (reset! diagnostics [{:kind :receive-error :reason (ex-message e)}])
                         {:progressed? false})))]
-        (deposit! deposit (datagram/bound-event identity (socket-host opened) (socket-port opened)))
+        (trace (str "bind " identity " on " (socket-host opened) ":"
+                    (socket-port opened) " limit " limit))
+        (deposit! deposit "bound" (datagram/bound-event identity
+                                                        (socket-host opened)
+                                                        (socket-port opened)))
         {:send! send! :close! close! :step! step! :diagnostics diagnostics}))))

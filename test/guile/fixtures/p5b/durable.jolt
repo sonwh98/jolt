@@ -48,7 +48,7 @@
       :write-new-crypto-ok
       :write-new-crypto-failed)))
 
-(declare check-precommit check-realpath)
+(declare check-precommit check-realpath check-stale-temp)
 (def ^:private durable-witness-trigger
   ((durable-test-scheme/proc "guile-test-getenv") "JOLT_YIN_DURABLE_WITNESS" false))
 (def ^:private durable-trigger-exists? (durable-test-scheme/proc "file-exists?"))
@@ -107,10 +107,16 @@
     (case operation
       :crypto (check-crypto)
       :precommit (check-precommit)
+      :stale-temp (check-stale-temp)
       :realpath (check-realpath)
       :put (when (= :missing (jing/get handle address :missing))
              (jing/materialize! handle durable-test-value))
-      :get (jing/get handle address :missing)
+      :get (let [stored ((:get-bytes-fn handle) address :missing)]
+             (cond
+               (= :missing stored) :missing
+               (bytes/equal? stored (jing/segment-bytes address durable-test-value))
+               (jing/get handle address :missing)
+               :else (throw (ex-info "Durable value bytes differ" {:address address}))))
       :write-new (durable-test-write-new)
       :alias-lock (durable-test-alias-lock)
       :recovered (get-in opened [:recovery :manifest]))))
@@ -159,3 +165,20 @@
          (durable-test-file/realpath durable-test-alias))
     :alias-lock-realpath-ok
     :alias-lock-realpath-failed))
+
+(defn- check-stale-temp []
+  (let [head (fs/read-file-text durable-test-store "HEAD")
+        temp "HEAD.tmp-guile-stale"
+        path (str durable-test-store "/" temp)
+        stale "stale temporary file"]
+    (durable-test-file/write-new-synced! path (durable-test-text/utf8-encode stale))
+    (try
+      (with-redefs [clojure.core/random-uuid (constantly "guile-stale")]
+        (fs/atomic-replace! durable-test-store "HEAD" "unpublished"))
+      :write-new-stale-temp-failed
+      (catch Throwable e
+        (if (and (re-find #"cannot replace .*HEAD" (ex-message e))
+                 (= head (fs/read-file-text durable-test-store "HEAD"))
+                 (= stale (fs/read-file-text durable-test-store temp)))
+          :write-new-stale-temp-ok
+          :write-new-stale-temp-failed)))))

@@ -64,6 +64,7 @@ def file_store(launch, run):
         owner.reply(r"(?:'p2-file-witness|7331)")
         head = (directory / "HEAD").read_bytes()
         owner.probe("precommit", ":write-new-precommit-ok")
+        owner.probe("stale-temp", ":write-new-stale-temp-ok")
         assert (directory / "HEAD").read_bytes() == head
         with launch("file-rival", ["--no-state", "--index-store", f"file:{alias}"]) as rival:
             rival.status(1)
@@ -78,13 +79,14 @@ def file_store(launch, run):
     with content.open("ab") as log:
         log.write(b"\x00\x00")
     with launch("file-restart", ["--dir", str(state)]) as reader:
+        reader.await_output(r"^yin> ")
+        assert content.read_bytes() == valid_log
         reader.require_probe()
         reader.identity()
         reader.await_output(r"^state: resumed from ")
         reader.probe("recovered", re.escape(head))
         reader.probe("get", VALUE)
         reader.quit()
-    assert content.read_bytes().startswith(valid_log)
     print(f"guiledht-durable: file bytes {address}, HEAD {head}, state resume, alias lock, rival refusal, and prepublication failure", flush=True)
 
 

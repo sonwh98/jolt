@@ -90,13 +90,18 @@ awk '
   /^yin> Switched index store to dht:.*\/dht-store [(]empty code index[)]$/ && step == 20 { step++; next }
   /^yin> Error: .*dht-store is locked by another process/ && step == 21 { step++; next }
   /^yin> (41|\047p5b-dht-score)$/ && step == 22 { step++; next }
-  /^yin> SemanticVM reset$/ && step == 23 { step++; next }
-  /^yin> Switched index store to mem [(]code index cleared[)]$/ && step == 24 { step++; next }
-  /^yin> Switched index store to dht:.*\/dht-store [(]recovered HEAD :segment\/blake3-/ && step == 25 { step++; next }
-  /^yin> 42$/ && step == 26 { step++; next }
-  /^yin> Bye$/ && step == 27 { step++; next }
+  # A def publishes its code index on the NEXT owner round, which prints the
+  # solo-publication report as the line of that round; the reply of the same
+  # round (reset, Bye) then follows without a second prompt.
+  /^yin> dht: published :segment\/blake3-[0-9a-f]{64} [(][0-9]+ blobs[)], NOT acknowledged: solo: no --dht-peer is configured, so nothing was sent; the index is in .*\/dht-store only; [0-9]+ of [0-9]+ blobs not sent; not retrying [(]every remaining failure is final[)]; the local copy is durable$/ && step == 23 { step++; next }
+  /^(yin> )?SemanticVM reset$/ && step == 24 { step++; next }
+  /^yin> Switched index store to mem [(]code index cleared[)]$/ && step == 25 { step++; next }
+  /^yin> Switched index store to dht:.*\/dht-store [(]recovered HEAD :segment\/blake3-/ && step == 26 { step++; next }
+  /^yin> 42$/ && step == 27 { step++; next }
+  /^yin> dht: published :segment\/blake3-[0-9a-f]{64} [(][0-9]+ blobs[)], NOT acknowledged: solo: no --dht-peer is configured, so nothing was sent; the index is in .*\/dht-store only; [0-9]+ of [0-9]+ blobs not sent; not retrying [(]every remaining failure is final[)]; the local copy is durable$/ && step == 28 { step++; next }
+  /^(yin> )?Bye$/ && step == 29 { step++; next }
   /^yin>/ { unexpected = 1 }
-  END { exit !(identities == 1 && step == 28 && !unexpected) }
+  END { exit !(identities == 1 && step == 30 && !unexpected) }
 ' "$scratch/transcript.log"
 
 if run_session eof </dev/null >"$scratch/eof.log" 2>&1; then

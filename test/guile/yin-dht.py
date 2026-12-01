@@ -80,10 +80,12 @@ def file_store(launch, run):
         owner.probe("alias-lock", ":alias-lock-ok")
         owner.send("(def p2-file-witness 7331)\n")
         owner.reply(r"(?:'p2-file-witness|7331)")
-        head = settled_head(owner, directory)
+        settled_head(owner, directory)
+        # Each probe compares HEAD inside its own attempted write. Evaluating
+        # the probe can then publish a legitimate new code-index manifest.
         owner.probe("precommit", ":write-new-precommit-ok")
         owner.probe("stale-temp", ":write-new-stale-temp-ok")
-        assert (directory / "HEAD").read_bytes() == head
+        head = settled_head(owner, directory)
         with launch("file-rival", ["--no-state", "--index-store", f"file:{alias}"]) as rival:
             rival.status(1)
             rival.identity()

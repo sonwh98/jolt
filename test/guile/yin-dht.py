@@ -160,13 +160,17 @@ def dht_store(launch, run, restart):
     if restart:
         head = common.read_head(source_store)
         assert f"dht:{source_store}" in (state / "state.edn").read_text()
-        for name, options in [("source", source_options + networking(source_port, peer_port)),
-                              ("peer", peer_options)]:
-            with launch(f"{name}-restart", options) as reader:
+        # Both writers have exited. The independent stores can restart
+        # together, saving a cold source load within the gate watchdog.
+        with ExitStack() as cleanup:
+            source_reader = cleanup.enter_context(launch(
+                "source-restart", source_options + networking(source_port, peer_port)))
+            peer_reader = cleanup.enter_context(launch("peer-restart", peer_options))
+            for reader in (source_reader, peer_reader):
                 reader.require_probe()
                 reader.identity()
                 reader.probe("get", VALUE)
-                if name == "source":
+                if reader is source_reader:
                     reader.probe("recovered", re.escape(head))
                 reader.quit()
         print(f"guiledht-durable: DHT bytes {address} on two fresh processes, source HEAD {head}", flush=True)

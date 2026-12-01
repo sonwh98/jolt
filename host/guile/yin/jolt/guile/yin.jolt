@@ -17,12 +17,15 @@
 
 (def ^:private dht-deadlines
   ;; The query clock includes both owner rounds and the interpreted wire
-  ;; processing. A Guile loopback cookie exchange takes about 0.9 s even
-  ;; with both nodes stepped directly. Leave time for owner polling and
-  ;; for three attempts within a read or write's deadline.
-  {:dao.jing.dht/query-ticks 3000
-   :dao.jing.dht/get-ticks 15000
-   :dao.jing.dht/ack-ticks 15000})
+  ;; processing. A single Guile loopback cookie exchange takes ~0.9 s when
+  ;; idle, and a full step-budget burst (16 datagrams) or an in-thread REPL
+  ;; evaluation (e.g. crypto KATs, def compilation) can pause owner polling
+  ;; for several seconds. Keep query-ticks above burst + eval latency so
+  ;; valid :need-cookie and :store replies are not dropped, with room for
+  ;; three attempts before get/ack deadlines expire.
+  {:dao.jing.dht/query-ticks 20000
+   :dao.jing.dht/get-ticks 60000
+   :dao.jing.dht/ack-ticks 60000})
 
 (defn- open-store [spec opts]
   (let [opened (update-in ((:open shell/composition) spec (assoc opts :ws {}))

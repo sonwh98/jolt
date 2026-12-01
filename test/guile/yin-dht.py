@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the Guile Yin composition with separately owned durable stores."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -198,10 +199,16 @@ def main(mode, guile, datomworld, scratch):
         session.deadline = deadline
         return session
 
-    durable = mode == "guiledht-durable"
-    if durable:
-        file_store(launch, run)
-    dht_store(launch, run, durable)
+    if mode == "guiledht-durable":
+        # The file and DHT scenarios use disjoint stores and owners. Overlap
+        # their cold loads while each scenario still checks its own shutdown
+        # before restarting, under the same gate deadline.
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            file_result = executor.submit(file_store, launch, run)
+            dht_store(launch, run, restart=True)
+            file_result.result()
+    else:
+        dht_store(launch, run, restart=False)
     print(f"{mode}: PASS", flush=True)
 
 

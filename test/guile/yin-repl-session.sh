@@ -66,6 +66,8 @@ fi
 
 awk '
   /^jolt-target: guile$/ { identities++; next }
+  # On a clean checkout, Datomworld bootstraps Jolt with a separate Chez smoke test.
+  /^jolt-target: chez [(]child identity verified[)]$/ && !identities { next }
   /^jolt-target: / { unexpected = 1 }
   /^yin> 3$/ && step == 0 { step++; next }
   /^yin> 49$/ && step == 1 { step++; next }
@@ -93,12 +95,13 @@ awk '
   # A def publishes its code index on the NEXT owner round, which prints the
   # solo-publication report as the line of that round; the reply of the same
   # round (reset, Bye) then follows without a second prompt.
-  /^yin> dht: published :segment\/blake3-[0-9a-f]{64} [(][0-9]+ blobs[)], NOT acknowledged: solo: no --dht-peer is configured, so nothing was sent; the index is in .*\/dht-store only; [0-9]+ of [0-9]+ blobs not sent; not retrying [(]every remaining failure is final[)]; the local copy is durable$/ && step == 23 { step++; next }
+  # Check the address length separately for awk versions without intervals.
+  /^yin> dht: published :segment\/blake3-[0-9a-f]+ [(][0-9]+ blobs[)], NOT acknowledged: solo: no --dht-peer is configured, so nothing was sent; the index is in .*\/dht-store only; [0-9]+ of [0-9]+ blobs not sent; not retrying [(]every remaining failure is final[)]; the local copy is durable$/ && length($4) == 80 && step == 23 { step++; next }
   /^(yin> )?SemanticVM reset$/ && step == 24 { step++; next }
   /^yin> Switched index store to mem [(]code index cleared[)]$/ && step == 25 { step++; next }
   /^yin> Switched index store to dht:.*\/dht-store [(]recovered HEAD :segment\/blake3-/ && step == 26 { step++; next }
   /^yin> 42$/ && step == 27 { step++; next }
-  /^yin> dht: published :segment\/blake3-[0-9a-f]{64} [(][0-9]+ blobs[)], NOT acknowledged: solo: no --dht-peer is configured, so nothing was sent; the index is in .*\/dht-store only; [0-9]+ of [0-9]+ blobs not sent; not retrying [(]every remaining failure is final[)]; the local copy is durable$/ && step == 28 { step++; next }
+  /^yin> dht: published :segment\/blake3-[0-9a-f]+ [(][0-9]+ blobs[)], NOT acknowledged: solo: no --dht-peer is configured, so nothing was sent; the index is in .*\/dht-store only; [0-9]+ of [0-9]+ blobs not sent; not retrying [(]every remaining failure is final[)]; the local copy is durable$/ && length($4) == 80 && step == 28 { step++; next }
   /^(yin> )?Bye$/ && step == 29 { step++; next }
   /^yin>/ { unexpected = 1 }
   END { exit !(identities == 1 && step == 30 && !unexpected) }
@@ -112,6 +115,7 @@ else
 fi
 awk '
   /^jolt-target: guile$/ { identities++; next }
+  /^jolt-target: chez [(]child identity verified[)]$/ && !identities { next }
   /^jolt-target: / { unexpected = 1 }
   /^yin> Bye$/ { replies++; next }
   /^yin>/ { unexpected = 1 }

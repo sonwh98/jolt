@@ -5,7 +5,6 @@ from contextlib import ExitStack
 import os
 from pathlib import Path
 import re
-import signal
 import stat
 import sys
 import time
@@ -21,9 +20,16 @@ VALUE = r'\{:p2 "durable-guile", :count 7331\}'
 
 
 class Session(common.Session):
+    def __init__(self, *args, **kwargs):
+        self.started = time.monotonic()
+        super().__init__(*args, **kwargs)
+
     def identity(self):
         if not re.search(r"^jolt-target: guile$", self.err.read_text(), re.M):
             raise RuntimeError(f"{self.name}: wrong launcher identity; see {self.err}")
+
+    def report_ready(self):
+        print(f"{self.name}: ready after {time.monotonic() - self.started:.1f}s", flush=True)
 
     def reply(self, pattern):
         replies = re.compile(common.REPLIES.pattern.replace(common.VALUE, VALUE), re.M)
@@ -73,6 +79,7 @@ def file_store(launch, run):
     with launch("file-owner", ["--dir", str(state), "--index-store", selected], env) as owner:
         owner.require_probe()
         owner.identity()
+        owner.report_ready()
         address = owner.probe("put", ADDRESS)
         owner.probe("get", VALUE)
         owner.probe("write-new", ":write-new-ok")
@@ -90,6 +97,7 @@ def file_store(launch, run):
         with launch("file-rival", ["--no-state", "--index-store", f"file:{alias}"]) as rival:
             rival.status(1)
             rival.identity()
+            print(f"{rival.name}: refused after {time.monotonic() - rival.started:.1f}s", flush=True)
             assert "is locked by another process" in rival.output() + rival.err.read_text()
             assert (directory / "HEAD").read_bytes() == head
         owner.quit()
@@ -101,6 +109,7 @@ def file_store(launch, run):
         log.write(b"\x00\x00")
     with launch("file-restart", ["--dir", str(state)]) as reader:
         reader.await_output(r"^yin> ")
+        reader.report_ready()
         assert content.read_bytes() == valid_log
         reader.require_probe()
         reader.identity()
@@ -135,6 +144,7 @@ def dht_store(launch, run, restart):
         for owner in (source, peer):
             owner.await_output(r"^(?:yin> )*dht: node .* listening on ")
             owner.identity()
+            owner.report_ready()
         source.await_output(rf"^dht: names published here are signed by principal ed25519:{public} ")
         source.await_output(r"^(?:yin> )*dht: this host has no WebSocket listener: no head board, no token$")
         ready.touch()
@@ -168,6 +178,8 @@ def dht_store(launch, run, restart):
                 "source-restart", source_options + networking(source_port, peer_port)))
             peer_reader = cleanup.enter_context(launch("peer-restart", peer_options))
             for reader in (source_reader, peer_reader):
+                reader.await_output(r"^(?:yin> )")
+                reader.report_ready()
                 reader.require_probe()
                 reader.identity()
                 reader.probe("get", VALUE)
@@ -182,27 +194,19 @@ def dht_store(launch, run, restart):
 def main(mode, guile, datomworld, scratch):
     run = Path(scratch).resolve()
     command = [guile, "--no-auto-compile", "-s", "test/guile/yin-dht-main.ss", datomworld]
-    deadline = time.monotonic() + 7200
-
-    def timeout(*_):
-        raise TimeoutError(f"{mode}: watchdog expired after 7200s; see {run}")
-
-    signal.signal(signal.SIGALRM, timeout)
-    signal.alarm(7200)
 
     def launch(name, options, extra=None):
         cache = run / f"{name}-cache"
         cache.mkdir()
         env = dict(os.environ, GUILE_LOAD_COMPILED_PATH="", XDG_CACHE_HOME=str(cache))
         env.update(extra or {})
-        session = Session(run, name, command, common.REPO, env, options)
-        session.deadline = deadline
-        return session
+        return Session(run, name, command, common.REPO, env, options)
 
     if mode == "guiledht-durable":
         # The file and DHT scenarios use disjoint stores and owners. Overlap
         # their cold loads while each scenario still checks its own shutdown
-        # before restarting, under the same gate deadline.
+        # before restarting. Each process has its own deadline from launch,
+        # so a restart gets the same cold-load allowance as the first owner.
         with ThreadPoolExecutor(max_workers=1) as executor:
             file_result = executor.submit(file_store, launch, run)
             dht_store(launch, run, restart=True)

@@ -163,6 +163,17 @@ diffs the reply bytes and rejects a compiled cache entry that disagrees with
 the source reference. Set `DATOMWORLD_ROOT` for a checkout other than
 `../datomworld`.
 
+## Yin on Guile
+
+Use the paired Datomworld checkout's `bb yin-repl --backend jolt-guile`
+launcher with mise's Guile 3.0.11. It loads the Yin namespaces from source.
+The Guile gates cover the local Clojure session, `mem`, durable
+`file:<dir>` and `dht:<dir>` stores, UDP replication and a qualified
+native FFI subset. The session refuses Python source selection, and the
+Guile host adapter has no WebSocket listener. See the
+[six-backend parity matrix](host/guile/PARITY.md) for gate evidence and
+qualification limits.
+
 ## Documentation
 
 Full documentation is at [jolt-lang.github.io](https://jolt-lang.github.io):

@@ -67,11 +67,15 @@
 ;; one that does (register-class-arm-checked!), which also covers its
 ;; value-host-tags half since that reuses the predicate, and the runtime's own
 ;; arms are held to it by class-arms-claiming-fast-types below.
+;; The scalars (but keywords and symbols), collections and seqs among them are
+;; also never handed to a library's instance check (records-interop.ss
+;; library-instance-exempt?).
+(define (class-fast-value? x)
+  (or (jolt-nil? x) (boolean? x) (number? x) (string? x) (keyword? x)
+      (symbol-t? x) (char? x) (pvec? x) (pmap? x) (pset? x) (cseq? x)
+      (empty-list-t? x) (jolt-lazyseq? x)))
 (define (class-fast-name x)
-  (cond ((or (jolt-nil? x) (boolean? x) (number? x) (string? x) (keyword? x)
-             (symbol-t? x) (char? x) (pvec? x) (pmap? x) (pset? x) (cseq? x)
-             (empty-list-t? x) (jolt-lazyseq? x))
-         (jolt-class-base x))
+  (cond ((class-fast-value? x) (jolt-class-base x))
         ((jrec? x) (jrec-tag x))
         ((and (jreify? x) (not (jreify-delegate x)))
          (or (reify-class-name x) "clojure.lang.IObj$reify__0"))
@@ -102,7 +106,8 @@
           (probe-if-available (lambda () (jolt-ref-new 0)))
           (probe-if-available (lambda () (make-jvol 0)))
           (probe-if-available (lambda () (jolt-var "clojure.core" "*ns*")))
-          (ref-kind-extra-probes)))
+          (ref-kind-extra-probes)
+          (instance-kind-extra-probes)))
 
 ;; ---- seq flavor -> JVM class --------------------------------------------------
 ;; The one place the sk-* tags a cseq cell carries (seq.ss) become clojure.lang.*
@@ -391,8 +396,9 @@
     ((jrec-retired? x) (jolt-retired-class-token (jrec-desc x)))
     ((and (procedure? x) (procedure-class-token-hook x)))
     (else
+     ;; by the name's identity (class-model.ss jolt-class-for/eq)
      (let ((n (jolt-class-name x)))
-       (if (jolt-nil? n) jolt-nil (jolt-class-for n))))))
+       (if (jolt-nil? n) jolt-nil (jolt-class-for/eq n))))))
 
 (def-var! "clojure.core" "class" jolt-class)
 
@@ -457,6 +463,13 @@
 (define class-hint-table (make-hashtable string-hash string=?))
 (for-each (lambda (p) (hashtable-set! class-hint-table (car p) (cdr p))) class-token-alist)
 (for-each (lambda (p) (hashtable-set! class-hint-table (cdr p) (cdr p))) class-token-alist)
+;; A static-only class the graph does not model but whose JDK signatures the
+;; runtime registers (records-interop.ss): an import of it interns a var, so the
+;; analyzer types a short-name static call through this table (hints.clj
+;; tag-class), and without the entry (Objects/checkIndex 5000000000 n) missed
+;; the long overload and wrapped to an int.
+(hashtable-set! class-hint-table "Objects" "java.util.Objects")
+(hashtable-set! class-hint-table "java.util.Objects" "java.util.Objects")
 (define (resolve-class-hint name) (hashtable-ref class-hint-table name #f))
 (def-var! "jolt.host" "resolve-class-hint" resolve-class-hint)
 

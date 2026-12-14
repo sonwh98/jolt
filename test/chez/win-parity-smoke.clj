@@ -337,6 +337,129 @@
   (java.nio.file.Files/delete dst)
   (java.nio.file.Files/delete d))
 
+;; --- user.home is the profile folder, as the JVM reports it --------------------
+;; The JVM asks Windows for the profile directory and reads neither HOME nor
+;; USERPROFILE. jolt answered HOME, so a desktop shell (no HOME) got "" and
+;; MSYS2's bash got its own C:\msys64\home\<name>. .NET's UserProfile folder is
+;; the same known folder, asked through a different door.
+(when windows?
+  (let [want (str/trim (:out (sh/sh "powershell" "-NoProfile" "-Command"
+                                    "[Environment]::GetFolderPath('UserProfile')")))]
+    (check "user.home is the profile folder" (System/getProperty "user.home") want)
+    (check "fs/home is the profile folder" (str (fs/home)) want)
+    ;; jolt's own caches (~/.m2, the gitlibs, ~/.jolt) hang from HOME when it is
+    ;; set and from the profile when it is not, as in a desktop shell. They read
+    ;; HOME alone, so each project grew its own ./.m2 and ./.jolt.
+    (require 'jolt.deps)
+    (let [base (or (not-empty (System/getenv "HOME")) want)]
+      (check "the deps home is HOME, else the profile"
+             ((:home-dir ((resolve 'jolt.deps/required-host)))) base)
+      (check "the gitlibs live under it"
+             (str/starts-with? ((resolve 'jolt.deps.git/gitlibs-dir)) base) true))))
+
+;; --- a path longer than MAX_PATH ----------------------------------------------
+;; Win32 refuses a path of 260 characters or more unless it is spelled \\?\...,
+;; and the JDK spells it that way for every call it makes. jolt handed paths over
+;; as they were, so past about 250 characters every file operation failed:
+;; mkdir, open, stat, listing, and delete-tree, which left the tree behind. The
+;; path here is over 300 characters on any host.
+(let [deep (apply under "long" (map #(str "segment-of-thirty-characters-" %) (range 9)))
+      f    (str deep "/file.txt")
+      g    (str deep "/moved.txt")]
+  (check "a long path is long" (> (count f) 300) true)
+  (check "create-dirs makes a long path" (do (fs/create-dirs deep) (fs/directory? deep)) true)
+  (check "spit and slurp a long path" (do (spit f "long") (slurp f)) "long")
+  (check "a long file's size" (fs/size f) 4)
+  (check "a long directory lists" (mapv #(str (fs/file-name %)) (fs/list-dir deep)) ["file.txt"])
+  (check "a long file copies" (do (fs/copy f (str f ".copy")) (slurp (str f ".copy"))) "long")
+  (check "a long file moves" (do (fs/move f g) [(fs/exists? f) (slurp g)]) [false "long"])
+  (check "a long file's last-modified time" (pos? (fs/file-time->millis (fs/last-modified-time g))) true)
+  ;; File.setWritable reads the mode back through Chez's stat (_wstat64)
+  (check "a long file's writable bit" (let [jf (io/file g)]
+                                        [(.setWritable jf false) (.canWrite jf)
+                                         (.setWritable jf true) (.canWrite jf)])
+         [true false true true])
+  ;; Asked with no buffer, GetFullPathNameW answers a size near the string's own
+  ;; length, not the full form's: one with "." or ".." or a doubled separator in
+  ;; it, collapsing to a shorter full form, was passed without \\?\ and failed.
+  ;; (x exists for POSIX, which resolves .. on the disk.)
+  (fs/create-dirs (str deep "/x"))
+  (doseq [[label p] [["a long path's .." (str deep "/x/../moved.txt")]
+                     ["a long path's ." (str deep "/././././moved.txt")]
+                     ["a long path's doubled separator" (str/replace g "/segment" "//segment")]]]
+    (check (str label ": slurp") (slurp p) "long")
+    (check (str label ": spit") (do (spit p "long") (slurp g)) "long")
+    (check (str label ": exists") (fs/exists? p) true)
+    (check (str label ": size") (fs/size p) 4))
+  ;; GetFullPathNameW makes //?/C:/x \\?\C:\x, which was then taken for a UNC path
+  (when windows?
+    (let [p (str "//?/" (str/replace (str (fs/absolutize g)) "\\" "/"))]
+      (check "a long //?/ path: slurp" (slurp p) "long")
+      (check "a long //?/ path: size" (fs/size p) 4)))
+  (check "a long tree deletes" (do (fs/delete-tree (under "long")) (gone? (under "long"))) true))
+
+;; --- jolt-3ufbu: ProcessHandle.parent / info / descendants on every host -----
+;; Windows answered an empty parent, empty info fields and no descendants. The
+;; JVM fills parent, startInstant, totalCpuDuration, command and user there
+;; (DOMAIN\name), and no arguments, so arguments and commandLine are empty.
+(let [me (ProcessHandle/current)
+      info (.info me)
+      opt (fn [o] (.orElse o nil))
+      start (opt (.startInstant info))
+      now (java.time.Instant/now)]
+  ;; Windows: a process started from outside Windows (under Wine, from a Linux
+  ;; shell) has parent pid 0, so the parent may be empty there. The child rows
+  ;; below check the parent of a process this one started.
+  (check "current: parent present and alive"
+         (let [pp (opt (.parent me))] (if (and windows? (nil? pp)) true (some-> pp .isAlive)))
+         true)
+  (check "current: startInstant before now and within a day"
+         (and (some? start) (not (.isAfter start now))
+              (< (.toMillis (java.time.Duration/between start now)) 86400000))
+         true)
+  (check "current: totalCpuDuration present" (instance? java.time.Duration (opt (.totalCpuDuration info))) true)
+  (check "current: user present" (boolean (seq (opt (.user info)))) true)
+  (check "current: command is an absolute path"
+         (boolean (some->> (opt (.command info)) (re-find (if windows? #"^[A-Za-z]:\\" #"^/"))))
+         true)
+  (check "current: arguments read only off Windows"
+         [(.isPresent (.arguments info)) (.isPresent (.commandLine info))]
+         (if windows? [false false] [true true])))
+
+;; a child that waits on its stdin until it is killed
+(let [p (.start (ProcessBuilder. (if windows? ["cmd"] ["cat"])))]
+  (try
+    (Thread/sleep 200)
+    (let [h (.toHandle p)
+          info (.info h)
+          me (ProcessHandle/current)]
+      (check "child: parent is this process" (some-> (.orElse (.parent h) nil) .pid) (.pid me))
+      (check "child: among this process's descendants"
+             (boolean (some #(= (.pid h) (.pid %)) (seq (.descendants me)))) true)
+      ;; the OS answers the resolved executable: on Android and busybox
+      ;; systems cat is a link to a multicall binary (toybox, coreutils), so
+      ;; off Windows compare with the canonical path of the cat on PATH
+      (check "child: command names its executable"
+             (if windows?
+               (boolean (some->> (.orElse (.command info) nil) str/lower-case (re-find #"cmd\.exe$")))
+               (= (.orElse (.command info) nil)
+                  (some (fn [d] (let [f (io/file d "cat")]
+                                  (when (.canExecute f) (.getCanonicalPath f))))
+                        (str/split (System/getenv "PATH") #":"))))
+             true)
+      (check "child: started within 10s of now"
+             (some-> (.orElse (.startInstant info) nil)
+                     (java.time.Duration/between (java.time.Instant/now)) .toMillis Math/abs (< 10000))
+             true))
+    (finally (.destroyForcibly p) (.waitFor p))))
+
+(let [p (.start (ProcessBuilder. (if windows? ["cmd" "/c" "exit" "0"] ["true"])))
+      _ (.waitFor p)
+      h (.toHandle p)]
+  (check "a reaped child: empty info and parent"
+         [(.isPresent (.startInstant (.info h))) (.isPresent (.command (.info h))) (.isPresent (.parent h))]
+         [false false false]))
+
 ;; --- the tree the loader and the checks above used deletes cleanly -------------
 (let [src (under "src")]
   (fs/create-dirs src)

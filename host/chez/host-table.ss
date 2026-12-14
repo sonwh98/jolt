@@ -527,10 +527,34 @@
   (lambda (tree cmp k) (bt-locate cmp tree k (l i) (make-map-entry (bt-key l i) (bt-val l i)) jolt-nil)))
 (def-var! "jolt.host" "rbt-contains?"
   (lambda (tree cmp k) (bt-locate cmp tree k (l i) #t #f)))
+;; PersistentTreeMap.add: a NEW key reaching its leaf under the default
+;; comparator (cmp nil) must be nil, a Number or Comparable, or it is refused
+;; there, before anything compares it: (sorted-set #{}) throws though a lone key
+;; is never compared. A key that met a stored one was compared on the way down,
+;; and an incomparable one was refused by that compare already.
+(define (bt-default-key-check! cmp k)
+  (when (and (jolt-nil? cmp) (not (bt-default-comparable? k)))
+    (throw-jvm (quote ClassCastException)
+               (string-append "Default comparator requires nil, Number, or Comparable: "
+                              (jolt-str k)))))
+(define (bt-default-comparable? k)
+  (or (jolt-nil? k) (fixnum? k) (string? k) (keyword-t? k) (flonum? k) (symbol-t? k)
+      (char? k) (boolean? k) (pvec? k) (jolt-number? k)
+      ;; only a definite no refuses: a value whose class jolt cannot name, or
+      ;; names but the class graph has no ancestry for, passes; a modelled class
+      ;; passes when it reaches Comparable or Number (an AtomicLong is a Number)
+      (let ((cn (jolt-class-name k)))
+        (or (not (string? cn))
+            (jch-isa? cn "java.lang.Comparable")
+            (jch-isa? cn "java.lang.Number")
+            (not (or (jch-known-exact? cn) (pair? (jch-closure cn))))))))
 (define (bt-assoc tree cmp k v)
   (if (jolt-nil? tree)
-      (let ((l (bt-alloc #t 1))) (vector-set! l 1 k) (vector-set! l 2 v) l)
+      (begin
+        (bt-default-key-check! cmp k)
+        (let ((l (bt-alloc #t 1))) (vector-set! l 1 k) (vector-set! l 2 v) l))
       (let-values (((r old) (bt-ins cmp tree k v 3)))
+        (when (eq? old bt-absent) (bt-default-key-check! cmp k))
         (cond ((not (eq? old bt-absent)) (cons 'rbt-present (or r tree)))
               ((pair? r)
                (let ((t (bt-alloc #f 2)))
@@ -698,6 +722,9 @@
                                 (if (negative? c) (values #f dups) (check (fx+ i 1) (or dups (zero? c)))))))))
             (unless sorted (bt-sort-flat! f m cmp))
             (let ((d (if (or dups (not sorted)) (bt-dedup-flat! f m cmp) m)))
+              ;; the keys a bulk load stores never meet bt-assoc's check
+              (when (jolt-nil? tree)
+                (do ((i 0 (fx+ i 1))) ((fx=? i d)) (bt-default-key-check! cmp (vector-ref f (fx+ i i)))))
               (if (jolt-nil? tree)
                   (make-map-entry (bt-bulk f d) d)
                   (let-values (((t n changed) (bt-merge-load tree cmp f d)))
@@ -1008,8 +1035,12 @@
 (set! jolt-assoc1 (lambda (coll k v)
   (if (htable-sorted-map? coll) (meta-carry coll (sc-call coll kw-op-assoc1 k v)) (%h-assoc1 coll k v))))
 (define %h-dissoc jolt-dissoc)
-(set! jolt-dissoc (lambda (coll . ks)
-  (if (htable-sorted-map? coll) (meta-carry coll (sc-call coll kw-op-dissoc (apply jolt-vector ks))) (apply %h-dissoc coll ks))))
+(define (h-sorted-dissoc coll ks)
+  (meta-carry coll
+    (if (null? (cdr ks))
+        (sc-call coll kw-op-dissoc1 (car ks))
+        (sc-call coll kw-op-dissoc (apply jolt-vector ks)))))
+(set! jolt-dissoc (dissoc-override htable-sorted-map? h-sorted-dissoc %h-dissoc))
 (define %h-dissoc2 jolt-dissoc2)
 (set! jolt-dissoc2 (lambda (coll k)
   (if (htable-sorted-map? coll) (meta-carry coll (sc-call coll kw-op-dissoc1 k)) (%h-dissoc2 coll k))))
@@ -1241,15 +1272,21 @@
 ;; sorted-map prints "{k v, k v}" (", " between pairs) like the pmap arm.
 ;; *print-level* and *print-length* apply as to the hash collections (the JVM
 ;; prints both through print-sequential): a level past the limit is "#", and at
-;; most *print-length* elements are rendered before "...".
+;; most *print-length* elements are rendered before "...". Under
+;; *print-namespace-maps*, keys that share one namespace lift it, #:a{:b 1}, as
+;; print-map's lift-ns does for every map (pr-seq-shared-ns, printing.ss).
 (define (sorted-map-render sc render)
   (if (jolt-print-hash?) "#"
       (with-deeper-print
-        (string-append "{"
-          (jolt-str-join-comma
-            (jolt-limited-seq-strs (jolt-seq (sc-call sc kw-op-seq))
-              (lambda (e) (string-append (render (jolt-nth e 0)) " " (render (jolt-nth e 1))))))
-          "}"))))
+        (let* ((s (jolt-seq (sc-call sc kw-op-seq)))
+               (ns (pr-seq-shared-ns s)))
+          (string-append (if ns (string-append "#:" ns "{") "{")
+            (jolt-str-join-comma
+              (jolt-limited-seq-strs s
+                (lambda (e)
+                  (let ((k (jolt-nth e 0)))
+                    (string-append (render (if ns (pr-strip-ns k) k)) " " (render (jolt-nth e 1)))))))
+            "}")))))
 (define (sorted-set-render sc render)
   (if (jolt-print-hash?) "#"
       (with-deeper-print
@@ -1262,7 +1299,10 @@
 ;; sorted colls render in :seq order via the calling printer (str vs readable).
 (register-pr-readable-arm! htable-sorted? (lambda (x) (sorted-render x jolt-pr-readable)))
 (register-pr-str-arm! htable-sorted? (lambda (x) (sorted-render x jolt-pr-str)))
-(register-str-render! htable-sorted? (lambda (x) (sorted-render x jolt-str-render-one)))
+;; str of a collection is its readable form, as (str ["a"]) is "[\"a\"]" (the
+;; JVM's toString of a collection is RT.printString): the strings inside keep
+;; their quotes.
+(register-str-render! htable-sorted? (lambda (x) (sorted-render x jolt-pr-readable)))
 
 ;; --- protocol dispatch over builtins (extend-protocol Map/Set on sorted) ------
 ;; value-host-tags (records.ss) drives extend-protocol on host values; a

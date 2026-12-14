@@ -550,12 +550,18 @@
         (zip-throw "java.nio.file.ProviderNotFoundException"
                    (string-append "Provider \"" (if (string? scheme) scheme (jolt-str-render-one uri))
                                   "\" not found")))))
+;; newFileSystem(Path ...): the zip filesystem's, once zipfs.ss is loaded; no
+;; provider here opens a file as a filesystem.
+(define nio-new-file-system-from-path
+  (lambda (p . env) (zip-throw "java.nio.file.ProviderNotFoundException" "Provider not found")))
 (let ((paths-statics (list (cons "get" npath-get)))
       (path-statics  (list (cons "of" npath-get)))
       (fs-statics    (list (cons "getDefault" (lambda () default-nio-filesystem))
                            (cons "newFileSystem"
                                  (lambda (uri . env)
-                                   (apply (nio-provider-new-file-system (nio-uri-provider uri)) uri env)))
+                                   (if (nio-path? uri)
+                                       (apply nio-new-file-system-from-path uri env)
+                                       (apply (nio-provider-new-file-system (nio-uri-provider uri)) uri env))))
                            (cons "getFileSystem"
                                  (lambda (uri) ((nio-provider-get-file-system (nio-uri-provider uri)) uri))))))
   (register-class-statics! "Paths" paths-statics)
@@ -664,11 +670,16 @@
 ;; readAllBytes, readString, a reader's first line -- is java.io.IOException
 ;; "Is a directory", read(2)'s EISDIR, with no path in it. Chez reports that
 ;; read as its own i/o error, so the directory never reaches it: its port raises
-;; the JVM's exception instead.
+;; the JVM's exception instead. A channel on the directory starts at position 0
+;; and keeps whatever position it is set to, as lseek on a directory descriptor
+;; does, since no read ever moves it.
 (define (nio-directory-input-port)
-  (make-custom-binary-input-port "directory"
-    (lambda (bv start count) (throw-jvm 'java.io.IOException "Is a directory"))
-    #f #f #f))
+  (let ((pos 0))
+    (make-custom-binary-input-port "directory"
+      (lambda (bv start count) (throw-jvm 'java.io.IOException "Is a directory"))
+      (lambda () pos)
+      (lambda (p) (set! pos p))
+      #f)))
 (define (nio-open-input-port fp . shown)
   (let ((m (if (pair? shown) (car shown) fp)))
     (if (file-directory? fp)
@@ -719,14 +730,21 @@
          (loop (+ i 1) (+ i 1) (cons (substring s start i) acc)))
         (else (loop (+ i 1) start acc))))))
 
+;; Files.write's Iterable<CharSequence>: each line and the line separator ("\n"
+;; on every platform, known-divergences.edn), built in one pass.
+(define (nio-lines-text data)
+  (call-with-string-output-port
+    (lambda (out)
+      (let loop ((s (jolt-seq data)))
+        (unless (jolt-nil? s)
+          (put-string out (jolt-str-render-one (jolt-first s)))
+          (put-char out #\newline)
+          (loop (jolt-next s)))))))
 (define (nio-output-data->bv data)
   (cond
     ((jolt-array? data) (na-bytearray->bv data))
     ((string? data) (string->utf8 data))
-    (else                                    ; Iterable<CharSequence>: line + separator each
-     (let ((body (fold-left (lambda (acc ln) (string-append acc (jolt-str-render-one ln) "\n"))
-                            "" (seq->list (jolt-seq data)))))
-       (string->utf8 body)))))
+    (else (string->utf8 (nio-lines-text data)))))
 
 (define nio-ENOTEMPTY (if (eq? (sa-os-family) 'macos) 66 39))
 ;; A failed unlink/rmdir named the JDK's way (UnixFileSystemProvider.implDelete):
@@ -748,8 +766,8 @@
 
 ;; delete-file and delete-directory answer #f on failure rather than raising,
 ;; so the answer is checked here and the errno read straight after it.
-(define c-unlink (and (not (nio-windows?)) (jolt-foreign-proc-safe "unlink" '(string) 'int)))
-(define c-rmdir  (and (not (nio-windows?)) (jolt-foreign-proc-safe "rmdir" '(string) 'int)))
+(define c-unlink (and (not (nio-windows?)) (jolt-foreign-proc-collect-safe "unlink" '(cstring) 'int)))
+(define c-rmdir  (and (not (nio-windows?)) (jolt-foreign-proc-collect-safe "rmdir" '(cstring) 'int)))
 (define (nio-delete1 fp missing-ok? . shown)
   (let ((m (if (pair? shown) (car shown) fp)))
     ;; libc's own call where it is bound: Chez's answers #f having built its
@@ -1237,10 +1255,10 @@
 ;; symlinks + hard links + chmod, via libc (jolt-foreign-proc-safe resolves the
 ;; already-loaded process symbol; a literal foreign-procedure would be a fasl
 ;; relocation that aborts the boot where the symbol is absent).
-(define c-symlink  (jolt-foreign-proc-safe "symlink"  '(string string) 'int))
-(define c-link     (jolt-foreign-proc-safe "link"     '(string string) 'int))
-(define c-readlink (jolt-foreign-proc-safe "readlink" '(string u8* unsigned-long) 'long))
-(define c-chmod    (jolt-foreign-proc-safe "chmod"    '(string int) 'int))
+(define c-symlink  (jolt-foreign-proc-collect-safe "symlink"  '(cstring cstring) 'int))
+(define c-link     (jolt-foreign-proc-collect-safe "link"     '(cstring cstring) 'int))
+(define c-readlink (jolt-foreign-proc-collect-safe "readlink" '(cstring buf unsigned-long) 'long))
+(define c-chmod    (jolt-foreign-proc-collect-safe "chmod"    '(cstring int) 'int))
 ;; The JDK's Windows filesystem provider has no PosixFileAttributeView, so
 ;; getPosixFilePermissions / setPosixFilePermissions raise
 ;; UnsupportedOperationException there, and so does a create given a
@@ -1268,7 +1286,7 @@
   (let ((a (win32-file-attributes fp))
         (create (win32-create-file-w)) (close (win32-close-handle)) (ioctl (win32-device-io-control-out)))
     (and a (not (= 0 (bitwise-and a win32-FILE-ATTRIBUTE-REPARSE-POINT))) create close ioctl
-         (let ((h (win32-with-wstr fp
+         (let ((h (win32-with-path-wstr fp
                     (lambda (w) (create w 0 win32-FILE-SHARE-ALL 0 win32-OPEN-EXISTING
                                         (bitwise-ior win32-FILE-FLAG-BACKUP-SEMANTICS
                                                      win32-FILE-FLAG-OPEN-REPARSE-POINT)
@@ -1348,7 +1366,8 @@
 ;; SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, dropped and retried when the
 ;; system answers ERROR_INVALID_PARAMETER (one too old to know it), as the JDK's
 ;; native CreateSymbolicLink does. A drive-relative target ("C:x") is refused, as
-;; there.
+;; there. Only the link is a path Win32 opens: the target is stored as written,
+;; and read back the same way, so it is passed as it is.
 (define-win32-proc win32-create-symbolic-link-w
   "kernel32.dll" "CreateSymbolicLinkW" (void* void* unsigned-32) unsigned-8)
 (define (nio-win32-create-symlink! l target shown)
@@ -1365,7 +1384,7 @@
            (resolved (if (or drive? rooted? (not (string? parent))) t (string-append parent "\\" t)))
            (flags (if (file-directory? resolved) 1 0))
            (call (lambda (fl)
-                   (win32-with-wstr l
+                   (win32-with-path-wstr l
                      (lambda (wl)
                        (win32-with-wstr t
                          (lambda (wt)
@@ -1434,6 +1453,13 @@
         (cons "SYNC"              (make-oopt 'sync))
         (cons "DSYNC"             (make-oopt 'dsync))))
 (register-enum-class! "java.nio.file.attribute.PosixFilePermission" pfp-constants)
+;; java.net.StandardProtocolFamily, which ServerSocketChannel/open and
+;; SocketChannel/open take (jolt.socket). Declared here rather than in jolt.socket
+;; because an enum is a host model; jolt.socket reads a constant by its name.
+(register-enum-class! "java.net.StandardProtocolFamily"
+  (list (cons "INET"  (make-jhost "protocol-family" 'inet))
+        (cons "INET6" (make-jhost "protocol-family" 'inet6))
+        (cons "UNIX"  (make-jhost "protocol-family" 'unix))))
 
 ;; copy / move honor REPLACE_EXISTING; write honors APPEND. newOutputStream's
 ;; options need a fuller mapping because CREATE_NEW is an atomic filesystem
@@ -1483,7 +1509,13 @@
 
 ;; SYNC / DSYNC: every write reaches the device before it returns, as the JDK
 ;; opens with O_SYNC / O_DSYNC — here an unbuffered port whose writes fsync.
-(define c-fsync (jolt-foreign-proc-safe "fsync" '(int) 'int))
+;; Collect-safe: an fsync can take hundreds of milliseconds, and a thread in a
+;; plain foreign call stays active for the stop-the-world collector, so a collect
+;; asked for anywhere else waited for the fsync to return -- every thread stalled
+;; behind it, the offloaded force's helper (fc-force-offloaded) included. It takes
+;; only a descriptor, so nothing can move under it while the thread is out, and
+;; the macro hands io-call+errno fsync's own errno.
+(define c-fsync (jolt-foreign-proc-collect-safe "fsync" '(int) 'int))
 (define (nio-sync-port port fp opt)
   (let ((fd (and c-fsync (guard (_ (#t #f)) (port-file-descriptor port)))))
     (unless fd
@@ -1691,7 +1723,15 @@
     (jolt-throw (jolt-host-throwable "java.lang.UnsupportedOperationException"
       (string-append who " is not supported on this host: unverified struct stat layout for "
                      (sa-host-tag))))))
-(define c-stat (jolt-foreign-proc-safe "stat" '(string u8*) 'int))
+;; stat$INODE64 first, as statfs does below. On x86-64 macOS the plain "stat"
+;; symbol is the legacy 32-bit-inode struct (st_mode@8, st_ino a 32-bit field at
+;; 4), which no row above describes, so the root probe verified nothing and every
+;; reader refused (#1990). The $INODE64 entry fills the struct the
+;; darwin row was measured from. arm64 macOS exports no $INODE64 (its plain
+;; symbol already is that struct) and Linux has none, so both fall through.
+;; lstat and fstat below take the same pair.
+(define c-stat (or (jolt-foreign-proc-collect-safe "stat$INODE64" '(cstring buf) 'int)
+                   (jolt-foreign-proc-collect-safe "stat" '(cstring buf) 'int)))
 (define (nio-stat-mode fp)
   (and c-stat
        (begin
@@ -1757,8 +1797,18 @@
 ;; PosixFilePermissions/asFileAttribute -> a FileAttribute the create ops apply
 ;; by chmod after making the entry.
 (define (file-attr? x) (and (jhost? x) (string=? (jhost-tag x) "file-attribute")))
+;; Its value is an unmodifiable copy of the set, as the JDK's anonymous
+;; FileAttribute holds.
 (register-class-statics! "java.nio.file.attribute.PosixFilePermissions"
-  (list (cons "asFileAttribute" (lambda (perms) (make-jhost "file-attribute" perms)))))
+  (list (cons "asFileAttribute"
+              (lambda (perms)
+                (let ((xs (seq->list (jolt-seq perms))))
+                  (when (memq jolt-nil xs) (throw-jvm 'NullPointerException jolt-nil))
+                  (make-jhost "file-attribute" (apply jolt-hash-set xs)))))))
+(register-host-methods! "file-attribute"
+  (list (cons "name" (lambda (self) "posix:permissions"))
+        (cons "value" (lambda (self) (jhost-state self)))))
+(hashtable-set! jhost-tag->fqn "file-attribute" "java.nio.file.attribute.FileAttribute")
 
 
 ;; java.util.regex.Pattern statics (incl. quote) are registered once in
@@ -1814,11 +1864,13 @@
 (define (nio-up p)                    ; parent directory, "/" above "/x", "" above a root
   (let ((q (nio-parent-of p)))
     (if (and (string=? q "") (fx>? (string-length p) 1) (char=? (string-ref p 0) #\/)) "/" q)))
+;; #t when it had to make parents, which Files.createDirectories answers with the
+;; absolute path, as the JDK's does once its single create has failed.
 (define (nio-create-directories! fp shown attrs)
   (let ((err (nio-try-mkdir fp attrs)))
     (cond
-      ((eqv? err 0) (nio-apply-attrs-umask! fp attrs))
-      ((eqv? err io-EEXIST) (unless (file-directory? fp) (nio-already-exists shown)))
+      ((eqv? err 0) (nio-apply-attrs-umask! fp attrs) #f)
+      ((eqv? err io-EEXIST) (unless (file-directory? fp) (nio-already-exists shown)) #f)
       (else
        (let ((top (let loop ((q (nio-up fp)))
                     (cond ((string=? q "")
@@ -1830,7 +1882,8 @@
                                         (else (nio-errno-throw q #f e)))))))))
          (for-each (lambda (d) (nio-mkdir-checked! d d attrs))
                    (let loop ((q fp) (acc '()))
-                     (if (or (string=? q top) (string=? q "")) acc (loop (nio-up q) (cons q acc))))))))))
+                     (if (or (string=? q top) (string=? q "")) acc (loop (nio-up q) (cons q acc)))))
+         #t)))))
 ;; is the dest present as a link (even broken) or a real file?
 (define (nio-dest-present? d) (or (file-exists? d) (nio-is-symlink? d)))
 
@@ -1851,7 +1904,7 @@
 (define nio-EXDEV 18)                       ; the same on macOS and Linux
 (define c-rename
   (and (not (eq? (sa-os-family) 'windows))
-       (jolt-foreign-proc-safe "rename" '(string string) 'int)))
+       (jolt-foreign-proc-collect-safe "rename" '(cstring cstring) 'int)))
 (define (nio-win-atomic-move! s d shown-s shown-d)
   (let loop ((delays fs-retry-delays-ms))
     (let ((err (win32-move-replacing! s d)))
@@ -1912,8 +1965,10 @@
                                  (unless (eqv? err 0) (nio-errno-throw (nio-shown p) #f err)))
                                (nio-apply-attrs-umask! fp attrs) (->path p))))
         (cons "createDirectories" (lambda (p . attrs)
-                                    (nio-create-directories! (nfp p) (nio-shown p) attrs)
-                                    (->path p)))
+                                    (let ((path (->path p)))
+                                      (if (nio-create-directories! (nfp p) (nio-shown p) attrs)
+                                          ((nio-path-op path "toAbsolutePath") path)
+                                          path))))
         (cons "move" (lambda (src dst . opts)
                        (let ((s (nfp src)) (d (nfp dst)))
                          (cond
@@ -1936,7 +1991,8 @@
   (set! files-accum-chunks (cons files-create+move files-accum-chunks)))
 
 ;; ---- nofollow timestamps (the link's own mtime, via lstat/lutimes) ----------
-(define c-lstat (jolt-foreign-proc-safe "lstat" '(string u8*) 'int))
+(define c-lstat (or (jolt-foreign-proc-collect-safe "lstat$INODE64" '(cstring buf) 'int)
+                    (jolt-foreign-proc-collect-safe "lstat" '(cstring buf) 'int)))
 (define (nio-stat-buf fp follow?)                ; struct stat of FP, or #f
   (let ((f (if follow? c-stat c-lstat)))
     (and f (nio-stat-layout)
@@ -1959,7 +2015,7 @@
 ;; time from struct stat on macOS, statx(2) on Linux, and GetFileAttributesEx's
 ;; FILETIMEs on Windows. A host or filesystem with no birth time answers the
 ;; mtime, which is the JDK's fallback too.
-(define c-statx (jolt-foreign-proc-safe "statx" '(int string int unsigned-32 u8*) 'int))
+(define c-statx (jolt-foreign-proc-collect-safe "statx" '(int cstring int unsigned-32 buf) 'int))
 (define (nio-statx-btime fp follow?)
   ;; statx(AT_FDCWD, fp, AT_SYMLINK_NOFOLLOW?, STATX_BTIME, buf): stx_mask@0
   ;; says whether the filesystem answered, stx_btime@80 is {s64 sec, u32 nsec}.
@@ -1994,7 +2050,7 @@
 ;; Windows through SetFileTime; Linux has no way to set it and the JDK ignores
 ;; the set there, so this answers #t without doing anything. Both answer whether
 ;; the time was set.
-(define c-setattrlist (jolt-foreign-proc-safe "setattrlist" '(string u8* u8* size_t unsigned-long) 'int))
+(define c-setattrlist (jolt-foreign-proc-collect-safe "setattrlist" '(cstring buf buf size_t unsigned-long) 'int))
 ;; Each setter takes epoch NANOSECONDS; io.ss set-file-times-ns! is the one
 ;; utimensat / SetFileTime call for the access and modification times.
 (define (nio-set-mtime! fp ns follow?) (set-file-times-ns! fp #f ns follow?))
@@ -2020,10 +2076,15 @@
   (set! files-accum-chunks (cons files-nofollow-time files-accum-chunks)))
 
 ;; java.nio.channels.FileChannel/open. babashka.fs/touch opens one to create a
-;; file (CREATE + WRITE) inside with-open; nothing reads or writes through it.
+;; file (CREATE + WRITE) inside with-open; others read and write through it.
 ;; The channel holds the file open for its lifetime, on a descriptor (POSIX) or a
 ;; HANDLE (Windows), which is what its locks are taken on.
-;; State: #(path native open? readable? writable? file-id mutex waits)
+;; State: #(path native open? readable? writable? file-id mutex waits port append?)
+;; PORT is #f until the first read, write or position, then the platform's port
+;; on NATIVE as the ops' port entry answers it, #(port size truncate! owns?):
+;; OWNS? when closing the port closes NATIVE, which from then on is the only
+;; way it is closed (a Chez fd port also closes itself when collected, so a
+;; second close of the bare descriptor could close a reused one).
 ;; WAITS are the lock() kernel waits in flight on helper threads, which a close
 ;; ends before it closes the descriptor they are waiting on.
 ;; NATIVE is the descriptor or HANDLE, an integer the platform's ops below know
@@ -2039,6 +2100,7 @@
 (define (fc-mutex self) (vector-ref (jhost-state self) 6))
 (define (fc-waits self) (vector-ref (jhost-state self) 7))
 (define (fc-waits-set! self w) (vector-set! (jhost-state self) 7 w))
+(define (fc-append? self) (vector-ref (jhost-state self) 9))
 (let ((fc-statics
        (list (cons "open" (lambda (path . opts)
                             (if (nio-path? path)
@@ -2109,7 +2171,7 @@
 (define nio-EISDIR 21)                      ; the same on macOS and Linux
 (define c-fc-open
   (and (not (nio-windows?))
-       (jolt-foreign-proc-safe (__varargs_after 2) "open" '(string int int) 'int)))
+       (jolt-foreign-proc-collect-safe (__varargs_after 2) "open" '(cstring int int) 'int)))
 (define (fc-posix-nofollow?) (let ((o (fc-posix-oflags))) (and o (> (vector-ref o 6) 0))))
 ;; UnixChannelFactory.open: the descriptor, or the JDK's exception for the errno.
 (define (fc-posix-open fp shown syms mode)
@@ -2181,7 +2243,7 @@
 ;; with the struct in foreign memory, where a collection cannot move it.
 (define c-fcntl-flock-wait
   (and (not (nio-windows?))
-       (jolt-foreign-proc-safe __collect_safe (__varargs_after 2) "fcntl" '(int int void*) 'int)))
+       (jolt-foreign-proc-collect-safe (__varargs_after 2) "fcntl" '(int int void*) 'int)))
 (define c-fcntl-flock
   (and (not (nio-windows?))
        (jolt-foreign-proc-safe (__varargs_after 2) "fcntl" '(int int u8*) 'int)))
@@ -2235,7 +2297,9 @@
 ;; change; the path where fstat isn't bound (glibc before 2.33), and the path
 ;; string where stat can't answer either. struct stat is stat's (nio-stat-layout).
 (define c-fc-fstat
-  (and (not (nio-windows?)) (jolt-foreign-proc-safe "fstat" '(int u8*) 'int)))
+  (and (not (nio-windows?))
+       (or (jolt-foreign-proc-safe "fstat$INODE64" '(int u8*) 'int)
+           (jolt-foreign-proc-safe "fstat" '(int u8*) 'int))))
 (define (fc-posix-file-id fd fp)
   (let ((buf (or (and c-fc-fstat (nio-stat-layout)
                       (let ((b (make-bytevector 256 0))) (and (= 0 (c-fc-fstat fd b)) b)))
@@ -2323,7 +2387,7 @@
          (access (bitwise-ior (if (on? 'read) win32-GENERIC-READ 0) (if write? win32-GENERIC-WRITE 0))))
     (unless (and create close)
       (throw-jvm 'UnsupportedOperationException "FileChannel needs CreateFileW"))
-    (let-values (((h err) (win32-with-wstr fp
+    (let-values (((h err) (win32-with-path-wstr fp
                             (lambda (w)
                               (fc-win32-call (lambda (h) (not (= h win32-INVALID-HANDLE-VALUE)))
                                 (lambda () (create w access win32-FILE-SHARE-ALL 0 disposition flags 0)))))))
@@ -2601,7 +2665,7 @@
       (when st
         (when (vector-ref st 2)
           (vector-set! st 2 #f)
-          (guard (_ (#t #f)) (fc-native-close! (vector-ref st 1))))
+          (guard (_ (#t #f)) (fc-state-close-native! st)))
         (loop)))))
 
 (define (nio-host-file-channel path . opts)
@@ -2619,7 +2683,8 @@
       (guard (e (#t (guard (_ (#t #f)) ((vector-ref ops 1) native)) (raise e)))
         (let* ((id ((vector-ref ops 4) native fp))
                (st (vector fp native #t (and (memq 'read syms) #t) (and (memq 'write syms) #t)
-                           id (make-mutex) '()))
+                           id (make-mutex) '() #f (and (memq 'append syms) #t)
+                           (and (not (nio-windows?)) (fc-posix-stream? native))))
                (ch (make-jhost "file-channel" st)))
           (fc-guardian ch st)
           ch)))))
@@ -2810,7 +2875,7 @@
                   (fl-invalidate! l))
                 (nio-file-locks-remove! l))
               (nio-file-locks-of self))
-    (fc-native-close! (fc-native-of self)))
+    (fc-state-close-native! (jhost-state self)))
   ;; with no wait in flight, the usual case, it is all one critical section
   (let ((waits (jolt-with-mutex (fc-mutex self)
                  (and (fc-open? self)
@@ -2827,18 +2892,492 @@
               ;; would queue behind it, the unlocks and the close included, so the
               ;; locks leave the table now and the HANDLE is closed, which drops
               ;; them in the kernel, by whichever stuck helper finishes last
-              (let ((left (length stuck)) (mu (make-mutex)) (native (fc-native-of self)))
+              (let ((left (length stuck)) (mu (make-mutex)) (st (jhost-state self)))
                 (for-each (lambda (l) (fl-invalidate! l) (nio-file-locks-remove! l))
                           (nio-file-locks-of self))
                 (for-each (lambda (op)
                             (jolt-offload-handoff! op
                               (lambda ()
                                 (when (jolt-with-mutex mu (set! left (- left 1)) (= left 0))
-                                  (fc-native-close! native)))))
+                                  (fc-state-close-native! st)))))
                           stuck)))))))
   jolt-nil)
+(define-win32-proc win32-flush-file-buffers "kernel32.dll" "FlushFileBuffers" (iptr) int)
+
+;; force the open descriptor, including when its pathname has been replaced.
+;; fsync also satisfies force(false), which permits writing metadata.
+;;
+;; ON A FIBER the fsync runs on a helper thread and the fiber parks for it
+;; (jolt-offload-start!, java/concurrency.ss). An fsync can take hundreds of
+;; milliseconds on a slow disk, and a fiber cannot leave its carrier, so made in
+;; place it stopped every fiber queued on that carrier for the length of the call
+;; (jolt-8dx). The op goes on the channel's waits list under its mutex, as a
+;; lock wait does, so a close that comes meanwhile ends or waits for it before
+;; it closes the descriptor, and the mutex is not held across the call. A thread
+;; keeps the inline call: it has its OS thread to block, and a helper would only
+;; add a fork. So does a host without the offload helper (a stock Chez), and
+;; Windows, where FlushFileBuffers keeps its own path.
+(define (fc-force self metadata?)
+  (fc-ensure-open! self)
+  (fc-begin! self)
+  (if (and (jolt-current-fiber) (not (nio-windows?)) c-fsync (jolt-offload-available?))
+      (fc-force-offloaded self)
+      (fc-force-inline self metadata?)))
+(define (fc-force-offloaded self)
+  (let ((op (jolt-with-mutex (fc-mutex self)
+              (fc-ensure-open! self)
+              (let* ((native (fc-native-of self))
+                     ;; the helper runs no jolt code: it answers a code, and the
+                     ;; waiter raises
+                     (op (jolt-offload-start!
+                           (lambda (op)
+                             (let retry ()
+                               (if (jolt-offload-cancelled? op)
+                                   'cancelled
+                                   (let-values (((r err) (io-call+errno (c-fsync native))))
+                                     (cond ((>= r 0) 'ok)
+                                           ((= err 4) (retry))     ; EINTR
+                                           (else err)))))))))
+                (fc-waits-set! self (cons op (fc-waits self)))
+                op))))
+    (define (forget!)
+      (jolt-with-mutex (fc-mutex self) (fc-waits-set! self (remq op (fc-waits self)))))
+    ;; Not interruptible, as the inline call is not: a box nobody sets. Any other
+    ;; way out of the wait (a fiber's interrupt payload, a kill) waits for the
+    ;; helper to finish rather than leaving it running against the descriptor.
+    (let ((how (guard (e (#t (jolt-offload-cancel! op) (forget!) (raise e)))
+                 (jolt-offload-await op (box #f)))))
+      (forget!)
+      (case how
+        ((abandoned) (throw-jvm 'java.nio.channels.AsynchronousCloseException jolt-nil))
+        (else
+         (let ((r (jolt-offload-result op)))
+           (cond ((eq? r 'ok) jolt-nil)
+                 ((eq? r 'cancelled) (throw-jvm 'java.nio.channels.AsynchronousCloseException jolt-nil))
+                 (else (throw-jvm 'IOException (fc-posix-error-message r))))))))))
+(define (fc-force-inline self metadata?)
+  (jolt-with-mutex (fc-mutex self)
+    (fc-ensure-open! self)
+    (let ((native (fc-native-of self)))
+      (if (nio-windows?)
+          (when (fc-writable? self)
+            (let ((flush (win32-flush-file-buffers)))
+              (unless flush (throw-jvm 'UnsupportedOperationException "FlushFileBuffers unavailable"))
+              (let-values (((r err) (fc-win32-call win32-ok? (lambda () (flush native)))))
+                (unless (win32-ok? r) (throw-jvm 'IOException (win32-error-message err))))))
+          (begin
+            (unless c-fsync (throw-jvm 'UnsupportedOperationException "fsync unavailable"))
+            (let retry ()
+              (let-values (((r err) (io-call+errno (c-fsync native))))
+                (cond ((>= r 0) (void))
+                      ((= err 4) (retry)) ; EINTR
+                      (else (throw-jvm 'IOException (fc-posix-error-message err))))))))))
+  jolt-nil)
+
+;; ---- reading and writing through a channel's port -------------------------------
+;; The I/O path of the channel FileChannel/open and Files/newByteChannel both
+;; answer (below). The caller
+;; has made the open and mode checks. SIZE-OF answers the file's length from
+;; the port; TRUNCATE! cuts it, given the port and a length.
+;; A writable heap ByteBuffer is read into, and written from, its own bytevector
+;; at its position, with no copy between; any other buffer goes through a byte
+;; array and the buffer's get / put.
+(define (nio-heap-bb? buffer) (and (bb? buffer) (bytevector? (bb-backing buffer))))
+(define (nio-port-read port buffer)
+  (let ((want (nb-remaining buffer)))
+    (cond
+      ((= want 0) 0)
+      ((and (nio-heap-bb? buffer) (not (nb-ro? buffer)))
+       (let ((n (get-bytevector-n! port (bb-backing buffer) (fx+ (bb-off buffer) (bb-pos buffer)) want)))
+         (if (eof-object? n)
+             -1
+             (begin (bb-pos! buffer (fx+ (bb-pos buffer) n)) n))))
+      (else
+       (let ((bv (get-bytevector-n port want)))
+         (if (eof-object? bv)
+             -1
+             (let ((n (bytevector-length bv)))
+               (nb-put buffer (na-byte-array bv) 0 n)
+               n)))))))
+;; APPEND? writes at the end of the file, wherever the position is.
+(define (nio-port-write port append? size-of buffer)
+  (let ((n (nb-remaining buffer)))
+    (when append? (set-port-position! port (size-of port)))
+    (if (nio-heap-bb? buffer)
+        (begin
+          (put-bytevector port (bb-backing buffer) (fx+ (bb-off buffer) (bb-pos buffer)) n)
+          (bb-pos! buffer (fx+ (bb-pos buffer) n)))
+        (let ((arr (na-byte-array (make-bytevector n))))
+          (nb-get buffer arr 0 n)
+          (put-bytevector port (na-bytearray->bv arr))))
+    (flush-output-port port)
+    n))
+(define (nio-port-position! port position)
+  (let ((position (jnum->exact position)))
+    (when (< position 0) (throw-jvm 'IllegalArgumentException jolt-nil))
+    (set-port-position! port position)))
+;; read(dst, position) / write(src, position): THUNK at POSITION, the channel's
+;; own position left where it was.
+(define (nio-port-at port position thunk)
+  (let ((position (jnum->exact position)))
+    (when (< position 0) (throw-jvm 'IllegalArgumentException "Negative position"))
+    (let ((here (port-position port)))
+      (set-port-position! port position)
+      (let ((r (guard (e (#t (set-port-position! port here) (raise e))) (thunk))))
+        (set-port-position! port here)
+        r))))
+(define (nio-port-truncate! port size-of truncate! size)
+  (let ((size (jnum->exact size)))
+    (when (< size 0) (throw-jvm 'IllegalArgumentException "Negative size"))
+    (when (< size (size-of port)) (truncate! port size))
+    (when (> (port-position port) size) (set-port-position! port size))))
+
+;; FileChannel's I/O. The port goes on the channel's descriptor or HANDLE at the
+;; first call that needs it (nio-native-port's ops entry), in the channel's
+;; mode; the descriptor already carries APPEND and SYNC / DSYNC, so only APPEND
+;; is passed on, which Windows' port needs to write at the end. A directory
+;; (a POSIX read-only channel may be one) gets nio-directory-input-port, whose
+;; reads are "Is a directory", and keeps its descriptor for the locks.
+;; Each call holds the channel's mutex, which orders it against close and the
+;; lock calls, as the JDK's position lock does. Blocking file I/O runs inline,
+;; as the byte channel's does; a stream's reads and writes don't use the port
+;; (fc-stream-io).
+(define (fc-port-of self)
+  (let ((st (jhost-state self)))
+    (or (vector-ref st 8)
+        (let* ((r? (fc-readable? self)) (w? (fc-writable? self))
+               (pv (if (and (not w?) (not (nio-windows?)) (file-directory? (fc-path self)))
+                       (vector (nio-directory-input-port) #f #f #f)
+                       (let ((v ((vector-ref (fc-ops) 8) (fc-native-of self)
+                                 (cond ((and r? w?) 'input/output) (w? 'output) (else 'input))
+                                 (if (fc-append? self) '(append) '())
+                                 (fc-path self))))
+                         (vector (vector-ref v 0) (vector-ref v 1) (vector-ref v 2) #t)))))
+          (vector-set! st 8 pv)
+          pv))))
+;; Closes the channel's descriptor: through its port once it has one that owns
+;; it, else directly.
+(define (fc-state-close-native! st)
+  (let ((pv (vector-ref st 8)))
+    (if (and pv (vector-ref pv 3))
+        (close-port (vector-ref pv 0))
+        (fc-native-close! (vector-ref st 1)))))
+(define (fc-stream? self) (vector-ref (jhost-state self) 10))
+
+;; FileChannelImpl is an AbstractInterruptibleChannel: each call that does I/O
+;; (read, write, position, size, truncate, force, the transfers) runs between
+;; begin and end, and an interrupt pending as it starts, or arriving while it
+;; waits, closes the channel; the call throws ClosedByInterruptException and the
+;; thread's interrupt status stays set, so every later call, on any thread, is
+;; ClosedChannelException. The checks the JDK makes before begin (closed, the
+;; open mode, the arguments) come first, so those failures leave the channel
+;; open. On a fiber the flag is the fiber's own (current-interrupt-box), so a
+;; virtual thread's interrupt closes it the same way. lock has its own exception
+;; for this (fc-lock); tryLock does not look.
+(define (fc-closed-by-interrupt! self)
+  (fc-close! self)
+  (throw-jvm 'java.nio.channels.ClosedByInterruptException jolt-nil))
+(define (fc-begin! self)
+  (when (jolt-interrupted? (current-interrupt-box)) (fc-closed-by-interrupt! self)))
+;; After the caller's checks and fc-begin!. A close that got in between is
+;; AsynchronousCloseException, as end() makes it when the channel closed under
+;; the call. Every call that comes here seeks, which a stream cannot: lseek's
+;; ESPIPE, as the JDK reports it.
+(define fc-ESPIPE 29)                     ; Linux and macOS
+(define (fc-with-port self proc)
+  (jolt-with-mutex (fc-mutex self)
+    (unless (fc-open? self)
+      (throw-jvm 'java.nio.channels.AsynchronousCloseException jolt-nil))
+    (when (fc-stream? self) (throw-jvm 'IOException (fc-posix-error-message fc-ESPIPE)))
+    (let ((pv (fc-port-of self)))
+      (proc (vector-ref pv 0) (vector-ref pv 1) (vector-ref pv 2)))))
+(define (fc-check-readable! self)
+  (fc-ensure-open! self)
+  (unless (fc-readable? self)
+    (throw-jvm 'java.nio.channels.NonReadableChannelException jolt-nil)))
+(define (fc-check-writable! self)
+  (fc-ensure-open! self)
+  (unless (fc-writable? self)
+    (throw-jvm 'java.nio.channels.NonWritableChannelException jolt-nil)))
+;; read(dst, position) and write(src, position) check the position before the
+;; channel is even open; position(long) after.
+(define (fc-check-at! position)
+  (when (< (jnum->exact position) 0) (throw-jvm 'IllegalArgumentException "Negative position")))
+
+;; ---- a channel on a FIFO or a socket ------------------------------------------
+;; Their reads and writes can wait for good (a FIFO nobody writes to), so they
+;; don't go through the port: each is read(2) or write(2) on the descriptor,
+;; made in place when poll says it will not wait and no other call is waiting on
+;; the channel, else on a helper thread (jolt-offload-start!) that the caller
+;; waits for, a fiber parking rather than holding its carrier. The wait is on
+;; the channel's list under its mutex, as a lock wait is, so a close ends it
+;; before it closes the descriptor; the caller then gets
+;; AsynchronousCloseException, or ClosedByInterruptException when it was its own
+;; interrupt that ended the wait (and closed the channel). On a host without
+;; the helper (a stock Chez, whose kernel has no signal to end the call) the wait
+;; is poll(2) and a sleep that grows to 50 ms, as fc-lock's is there, checking
+;; for an interrupt and a close between polls. A regular file only ever waits on
+;; the disk and keeps the port. So does a device, whose reads the port buffers (a
+;; syscall per /dev/urandom read cost 8x), at the price of a terminal read that
+;; only input ends; and so does every channel on Windows.
+(define c-fc-poll
+  (and (not (nio-windows?)) (jolt-foreign-proc-safe "poll" '(u8* unsigned-long int) 'int)))
+(define c-fc-read-now
+  (and (not (nio-windows?)) (jolt-foreign-proc-safe "read" '(int u8* size_t) 'ssize_t)))
+(define c-fc-write-now
+  (and (not (nio-windows?)) (jolt-foreign-proc-safe "write" '(int u8* size_t) 'ssize_t)))
+(define c-fc-read-wait
+  (and (not (nio-windows?)) (jolt-foreign-proc-blocking "read" '(int void* size_t) 'ssize_t)))
+(define c-fc-write-wait
+  (and (not (nio-windows?)) (jolt-foreign-proc-blocking "write" '(int void* size_t) 'ssize_t)))
+(define fc-POLLIN 1)                      ; <poll.h>, the same on Linux and macOS
+(define fc-POLLOUT 4)
+(define fc-stream-chunk 65536)
+;; a write that poll calls ready can still wait if it is longer than PIPE_BUF
+(define fc-stream-write-now-max 512)
+;; whether the descriptor is a FIFO or a socket
+(define (fc-posix-stream? fd)
+  (and c-fc-fstat (nio-stat-layout)
+       (let ((b (make-bytevector 256 0)))
+         (and (= 0 (c-fc-fstat fd b))
+              (let ((fmt (fxand (nio-layout-mode-ref (nio-stat-layout) b) #o170000)))
+                (and (or (fx= fmt #o010000) (fx= fmt #o140000))
+                     c-fc-poll c-fc-read-now c-fc-write-now c-fc-read-wait c-fc-write-wait
+                     #t))))))
+(define (fc-poll-ready? fd events)
+  (let ((pfd (make-bytevector 8 0)))
+    (bytevector-s32-native-set! pfd 0 fd)
+    (bytevector-s16-native-set! pfd 4 events)
+    (let retry ()
+      (let-values (((r err) (io-call+errno (c-fc-poll pfd 1 0))))
+        (cond ((> r 0) #t)
+              ((and (< r 0) (= err 4)) (retry))
+              (else #f))))))
+(define (fc-stream-fail err) (throw-jvm 'IOException (fc-posix-error-message err)))
+;; read(2) or write(2) of N bytes that poll said will not wait: the count
+(define (fc-stream-now fd read? bv n)
+  (let retry ()
+    (let-values (((r err) (if read?
+                              (io-call+errno (c-fc-read-now fd bv n))
+                              (io-call+errno (c-fc-write-now fd bv n)))))
+      (cond ((>= r 0) r)
+            ((= err 4) (retry))           ; EINTR
+            (else (fc-stream-fail err))))))
+;; One read into BV, or write of BV, of N bytes: the count (0 is the end of the
+;; input). Made after the caller's checks and fc-begin!.
+(define (fc-stream-io self kind bv n)
+  (let ((step (jolt-with-mutex (fc-mutex self)
+                (unless (fc-open? self)
+                  (throw-jvm 'java.nio.channels.AsynchronousCloseException jolt-nil))
+                (let ((fd (fc-native-of self)) (read? (eq? kind 'read)))
+                  (cond
+                    ((and (null? (fc-waits self))
+                          (or read? (<= n fc-stream-write-now-max))
+                          (fc-poll-ready? fd (if read? fc-POLLIN fc-POLLOUT)))
+                     (fc-stream-now fd read? bv n))
+                    ((not (jolt-offload-available?)) 'poll)
+                    (else
+                      ;; the helper's buffer is foreign memory, which the
+                      ;; collector does not move while the call waits
+                      (let ((p (sa-foreign-alloc n)) (call (if read? c-fc-read-wait c-fc-write-wait)))
+                        (unless read? (sa-foreign-bytes-set! p bv n))
+                        (let ((op (jolt-offload-start!
+                                    (lambda (op)
+                                      (let retry ()
+                                        (if (jolt-offload-cancelled? op)
+                                            'cancelled
+                                            (let-values (((r err) (io-call+errno (call fd p n))))
+                                              (cond ((>= r 0) r)
+                                                    ((= err 4) (retry))   ; cancelled, or a stray signal
+                                                    (else (cons 'errno err))))))))))
+                          (fc-waits-set! self (cons op (fc-waits self)))
+                          (cons op p)))))))))
+    (cond ((fixnum? step) step)
+          ((eq? step 'poll) (fc-stream-poll self kind bv n))
+          (else (fc-stream-await self kind bv step)))))
+;; The wait on a host without the helper: poll, then sleep, outside the
+;; channel's mutex so a close can take it. A write is cut to what poll's answer
+;; guarantees goes through without waiting; the caller writes the rest.
+(define (fc-stream-poll self kind bv n)
+  (let ((ibox (current-interrupt-box)) (read? (eq? kind 'read)))
+    (define (interrupted!) (set-box! ibox #t) (fc-closed-by-interrupt! self))
+    (let wait ((ms 1))
+      (when (jolt-interrupted? ibox) (interrupted!))
+      (let ((r (jolt-with-mutex (fc-mutex self)
+                 (unless (fc-open? self)
+                   (throw-jvm 'java.nio.channels.AsynchronousCloseException jolt-nil))
+                 (let ((fd (fc-native-of self)))
+                   (and (fc-poll-ready? fd (if read? fc-POLLIN fc-POLLOUT))
+                        (fc-stream-now fd read? bv (if read? n (min n fc-stream-write-now-max))))))))
+        (or r
+            (begin
+              (when (guard (_ (#t #t)) (jolt-thread-sleep-ms ms) #f) (interrupted!))
+              (wait (min 50 (* ms 2)))))))))
+(define (fc-stream-await self kind bv step)
+  (let ((op (car step)) (p (cdr step)) (ibox (current-interrupt-box)))
+    (define (forget!)
+      (jolt-with-mutex (fc-mutex self) (fc-waits-set! self (remq op (fc-waits self)))))
+    ;; any way out of the wait but its own return or an interrupt (a fiber's
+    ;; interrupt payload) ends the call first, so the buffer is free to go
+    (let ((how (guard (e (#t (if (jolt-offload-cancel! op) (sa-foreign-free p) (fc-close! self))
+                             (forget!) (raise e)))
+                 (jolt-offload-await op ibox))))
+      (if (eq? how 'done)
+          (let ((r (begin (forget!) (guard (e (#t (sa-foreign-free p) (raise e))) (jolt-offload-result op)))))
+            (cond ((fixnum? r)
+                   (when (eq? kind 'read) (sa-foreign-bytes-ref! p bv r))
+                   (sa-foreign-free p)
+                   r)
+                  (else
+                   (sa-foreign-free p)
+                   (cond ((not (eq? r 'cancelled)) (fc-stream-fail (cdr r)))
+                         ((jolt-interrupted? ibox) (fc-closed-by-interrupt! self))
+                         (else (throw-jvm 'java.nio.channels.AsynchronousCloseException jolt-nil))))))
+          ;; interrupted: end the call (a close another thread started may
+          ;; still be ending it), then close
+          (begin
+            (jolt-offload-cancel! op)
+            (fc-close! self)
+            (forget!)
+            (sa-foreign-free p)
+            (if (eq? how 'interrupted)
+                (fc-closed-by-interrupt! self)
+                (throw-jvm 'java.nio.channels.AsynchronousCloseException jolt-nil)))))))
+(define (fc-stream-read self buffer)
+  (let ((want (min (nb-remaining buffer) fc-stream-chunk)))
+    (if (= want 0)
+        0
+        (let* ((bv (make-bytevector want)) (n (fc-stream-io self 'read bv want)))
+          (if (= n 0)
+              -1
+              (begin (nb-put buffer (na-byte-array bv) 0 n) n))))))
+;; a blocking channel's write writes it all
+(define (fc-stream-write self buffer)
+  (let* ((n (nb-remaining buffer)) (arr (na-byte-array (make-bytevector n))))
+    (nb-get buffer arr 0 n)
+    (let ((bv (na-bytearray->bv arr)))
+      (let loop ((off 0))
+        (if (>= off n)
+            n
+            (let* ((len (min fc-stream-chunk (- n off)))
+                   (chunk (if (= len n) bv
+                              (let ((c (make-bytevector len))) (bytevector-copy! bv off c 0 len) c))))
+              (loop (+ off (fc-stream-io self 'write chunk len)))))))))
+
+(define fc-read
+  (case-lambda
+    ((self buffer)
+     (fc-check-readable! self)
+     (fc-begin! self)
+     (if (fc-stream? self)
+         (fc-stream-read self buffer)
+         (fc-with-port self (lambda (port size-of truncate!) (nio-port-read port buffer)))))
+    ((self buffer position)
+     (fc-check-at! position)
+     (fc-check-readable! self)
+     (fc-begin! self)
+     (fc-with-port self (lambda (port size-of truncate!)
+                          (nio-port-at port position (lambda () (nio-port-read port buffer))))))))
+(define fc-write
+  (case-lambda
+    ((self buffer)
+     (fc-check-writable! self)
+     (fc-begin! self)
+     (if (fc-stream? self)
+         (fc-stream-write self buffer)
+         (fc-with-port self (lambda (port size-of truncate!)
+                              (nio-port-write port (fc-append? self) size-of buffer)))))
+    ((self buffer position)
+     (fc-check-at! position)
+     (fc-check-writable! self)
+     (fc-begin! self)
+     (fc-with-port self (lambda (port size-of truncate!)
+                          (nio-port-at port position
+                                       (lambda () (nio-port-write port #f size-of buffer))))))))
+(define fc-position
+  (case-lambda
+    ((self)
+     (fc-ensure-open! self)
+     (fc-begin! self)
+     (fc-with-port self (lambda (port size-of truncate!)
+                          (if (fc-append? self)
+                              ((vector-ref (fc-ops) 6) (fc-native-of self) (fc-path self))
+                              (port-position port)))))
+    ((self position)
+     (fc-ensure-open! self)
+     (when (< (jnum->exact position) 0) (throw-jvm 'IllegalArgumentException jolt-nil))
+     (fc-begin! self)
+     (fc-with-port self (lambda (port size-of truncate!) (nio-port-position! port position)))
+     self)))
+(define (fc-truncate self size)
+  (fc-ensure-open! self)
+  (when (< (jnum->exact size) 0) (throw-jvm 'IllegalArgumentException "Negative size"))
+  (fc-check-writable! self)
+  (fc-begin! self)
+  (fc-with-port self (lambda (port size-of truncate!) (nio-port-truncate! port size-of truncate! size)))
+  self)
+;; transferTo / transferFrom: the JDK's copy through a buffer, for a channel of
+;; any kind on the other side, in chunks; this channel's position stays put.
+(define fc-transfer-chunk 65536)
+(define (fc-transfer-args position count)
+  (let ((position (jnum->exact position)) (count (jnum->exact count)))
+    (when (or (< position 0) (< count 0)) (throw-jvm 'IllegalArgumentException jolt-nil))
+    (values position count)))
+(define (file-channel? x) (and (jhost? x) (string=? (jhost-tag x) "file-channel")))
+;; write all of BUF to TARGET, as many write calls as it takes
+(define (fc-drain! target buf)
+  (let loop ()
+    (when (> (nb-remaining buf) 0)
+      (record-method-dispatch target "write" (jolt-list buf))
+      (loop))))
+;; The JDK's order: this channel open, the target open, this one readable, a
+;; FileChannel target writable, the arguments; then the size, the first call
+;; that can be interrupted, whatever the count.
+(define (fc-transfer-to self position count target)
+  (fc-ensure-open! self)
+  (when (and (file-channel? target) (not (fc-open? target)))
+    (throw-jvm 'java.nio.channels.ClosedChannelException jolt-nil))
+  (fc-check-readable! self)
+  (when (and (file-channel? target) (not (fc-writable? target)))
+    (throw-jvm 'java.nio.channels.NonWritableChannelException jolt-nil))
+  (let-values (((position count) (fc-transfer-args position count)))
+    (fc-begin! self)
+    (let loop ((done 0))
+      (let ((want (min fc-transfer-chunk (- count done))))
+        (if (<= want 0)
+            done
+            (let* ((arr (na-byte-array want))
+                   (n (fc-read self (nb-wrap-bytes arr 0 want) (+ position done))))
+              (if (<= n 0)
+                  done
+                  (begin
+                    (fc-drain! target (nb-wrap-bytes arr 0 n))
+                    (if (< n want) (+ done n) (loop (+ done n)))))))))))
+;; From a FileChannel the JDK asks the source its position first, so an
+;; interrupt closes the source, whatever the count; from any other channel the
+;; first read is the first call.
+(define (fc-transfer-from self src position count)
+  (fc-ensure-open! self)
+  (when (and (file-channel? src) (not (fc-open? src)))
+    (throw-jvm 'java.nio.channels.ClosedChannelException jolt-nil))
+  (fc-check-writable! self)
+  (let-values (((position count) (fc-transfer-args position count)))
+    (when (file-channel? src) (fc-begin! src))
+    (let loop ((done 0))
+      (let ((want (min fc-transfer-chunk (- count done))))
+        (if (<= want 0)
+            done
+            (let* ((arr (na-byte-array want))
+                   (n (record-method-dispatch src "read" (jolt-list (nb-wrap-bytes arr 0 want)))))
+              (if (<= n 0)
+                  done
+                  (begin
+                    (fc-write self (nb-wrap-bytes arr 0 n) (+ position done))
+                    (loop (+ done n))))))))))
+
 (define (fc-size self)
   (fc-ensure-open! self)
+  (fc-begin! self)
   ((vector-ref (fc-ops) 6) (fc-native-of self) (fc-path self)))
 (register-host-methods! "file-channel"
   (list (cons "close" fc-close!)
@@ -2849,8 +3388,207 @@
         (cons "lock" (case-lambda
                        ((self) (fc-lock self 0 #x7FFFFFFFFFFFFFFF #f))
                        ((self position size shared?) (fc-lock self position size shared?))))
-        (cons "size" fc-size)))
+        (cons "size" fc-size)
+        (cons "force" fc-force)
+        (cons "read" fc-read)
+        (cons "write" fc-write)
+        (cons "position" fc-position)
+        (cons "truncate" fc-truncate)
+        (cons "transferTo" fc-transfer-to)
+        (cons "transferFrom" fc-transfer-from)))
 (hashtable-set! jhost-tag->fqn "file-channel" "sun.nio.ch.FileChannelImpl")
+
+;; ---- FileChannel.map ------------------------------------------------------------
+;; A MappedByteBuffer is a direct buffer over the mapped pages: mmap(2) on POSIX,
+;; CreateFileMapping and MapViewOfFile on Windows. READ_WRITE maps the file
+;; shared, so a write to the buffer is a write to the file; PRIVATE maps it
+;; copy-on-write; READ_ONLY, or any mapping of a channel not open for writing,
+;; is a read-only buffer. The mapping starts at the page (POSIX) or 64 KB
+;; (Windows) boundary at or below the position, and the buffer at the position.
+;; The checks and their order are FileChannelImpl.map's: the size against
+;; Integer.MAX_VALUE, then open, the arguments, the mode against how the channel
+;; was opened; a file shorter than the mapped range is extended when the channel
+;; can write and refused when it cannot; a size of 0 maps nothing.
+;;
+;; The mapping lasts as long as some buffer over it does: slices, duplicates and
+;; views all share the base buffer's backing vector, which a guardian holds, and
+;; a mapping whose backing has been collected is unmapped at the next map, as an
+;; unclosed channel's descriptor is given back at the next open.
+(define (map-mode-sym m)
+  (if (and (jhost? m) (string=? (jhost-tag m) "map-mode"))
+      (jhost-state m)
+      (throw-jvm 'NullPointerException "Mode is null")))
+(register-host-methods! "map-mode"
+  (list (cons "toString" (lambda (m) (case (jhost-state m)
+                                       ((read-only) "READ_ONLY") ((read-write) "READ_WRITE")
+                                       (else "PRIVATE"))))))
+(register-str-render! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "map-mode")))
+                      (lambda (x) (record-method-dispatch x "toString" jolt-nil)))
+(hashtable-set! jhost-tag->fqn "map-mode" "java.nio.channels.FileChannel$MapMode")
+(let ((modes (list (cons "READ_ONLY" (make-jhost "map-mode" 'read-only))
+                   (cons "READ_WRITE" (make-jhost "map-mode" 'read-write))
+                   (cons "PRIVATE" (make-jhost "map-mode" 'private)))))
+  (register-class-statics! "java.nio.channels.FileChannel$MapMode" modes)
+  (register-class-statics! "FileChannel$MapMode" modes))
+
+(define c-mmap (and (not (nio-windows?))
+                    (jolt-foreign-proc-collect-safe "mmap" '(uptr size_t int int int integer-64) 'uptr)))
+(define c-munmap (and (not (nio-windows?)) (jolt-foreign-proc-safe "munmap" '(uptr size_t) 'int)))
+(define c-msync (and (not (nio-windows?)) (jolt-foreign-proc-collect-safe "msync" '(uptr size_t int) 'int)))
+(define c-mincore (and (not (nio-windows?)) (jolt-foreign-proc-safe "mincore" '(uptr size_t u8*) 'int)))
+(define c-getpagesize (and (not (nio-windows?)) (jolt-foreign-proc-safe "getpagesize" '() 'int)))
+(define fc-PROT-READ 1)
+(define fc-PROT-WRITE 2)
+(define fc-MAP-SHARED 1)
+(define fc-MAP-PRIVATE 2)
+(define fc-MS-SYNC (if (eq? (sa-os-family) 'macos) #x10 4))
+(define fc-MAP-FAILED (- (expt 2 64) 1))
+(define-win32-proc win32-create-file-mapping
+  "kernel32.dll" "CreateFileMappingW" (iptr uptr unsigned-32 unsigned-32 unsigned-32 uptr) iptr)
+(define-win32-proc win32-map-view-of-file
+  "kernel32.dll" "MapViewOfFile" (iptr unsigned-32 unsigned-32 unsigned-32 size_t) uptr)
+(define-win32-proc win32-unmap-view-of-file "kernel32.dll" "UnmapViewOfFile" (uptr) int)
+(define-win32-proc win32-flush-view-of-file "kernel32.dll" "FlushViewOfFile" (uptr size_t) int)
+(define win32-PAGE-READONLY #x02)
+(define win32-PAGE-READWRITE #x04)
+(define win32-PAGE-WRITECOPY #x08)
+(define win32-FILE-MAP-COPY #x01)
+(define win32-FILE-MAP-WRITE #x02)
+(define win32-FILE-MAP-READ #x04)
+(define (fc-map-granularity) (if (nio-windows?) 65536 (if c-getpagesize (c-getpagesize) 4096)))
+(define (fc-map-fail) (throw-jvm 'IOException "Map failed"))
+;; map LEN bytes of the file at the granularity-aligned offset AT: the address
+(define (fc-map-native native kind at len)
+  (if (nio-windows?)
+      (let ((create (win32-create-file-mapping)) (view (win32-map-view-of-file))
+            (close (win32-close-handle)))
+        (unless (and create view close) (fc-map-fail))
+        (let* ((end (+ at len))
+               (h (create native 0 (case kind ((read-only) win32-PAGE-READONLY)
+                                     ((read-write) win32-PAGE-READWRITE) (else win32-PAGE-WRITECOPY))
+                          (bitwise-arithmetic-shift-right end 32) (bitwise-and end #xFFFFFFFF) 0)))
+          (when (= h 0) (fc-map-fail))
+          ;; the view keeps the mapping object alive, so its handle closes now
+          (let ((addr (view h (case kind ((read-only) win32-FILE-MAP-READ)
+                                ((read-write) win32-FILE-MAP-WRITE) (else win32-FILE-MAP-COPY))
+                            (bitwise-arithmetic-shift-right at 32) (bitwise-and at #xFFFFFFFF) len)))
+            (close h)
+            (when (= addr 0) (fc-map-fail))
+            addr)))
+      (begin
+        (unless (and c-mmap c-munmap) (fc-map-fail))
+        (let ((addr (c-mmap 0 len (if (eq? kind 'read-only) fc-PROT-READ (fxior fc-PROT-READ fc-PROT-WRITE))
+                            (if (eq? kind 'read-write) fc-MAP-SHARED fc-MAP-PRIVATE) native at)))
+          (when (= addr fc-MAP-FAILED) (fc-map-fail))
+          addr))))
+(define (fc-unmap-native base len)
+  (if (nio-windows?)
+      (let ((unmap (win32-unmap-view-of-file))) (when unmap (unmap base)))
+      (when c-munmap (c-munmap base len))))
+;; backing vector -> #(base length), for force, load and isLoaded, and for the unmap
+(define fc-mappings (make-weak-eq-hashtable))
+(define fc-map-guardian (make-guardian))
+(define fc-map-mu (make-mutex))
+(define (fc-unmap-collected!)
+  (let loop ()
+    (let ((m (jolt-with-mutex fc-map-mu (fc-map-guardian))))
+      (when m
+        (guard (_ (#t #f)) (fc-unmap-native (vector-ref m 0) (vector-ref m 1)))
+        (loop)))))
+(define (fc-mapping-of b) (jolt-with-mutex fc-map-mu (hashtable-ref fc-mappings (bb-backing b) #f)))
+(define (fc-map self mode position size)
+  (when (> (jnum->exact size) 2147483647)
+    (throw-jvm 'IllegalArgumentException "Size exceeds Integer.MAX_VALUE"))
+  ;; the mode is checked before open, as map's requireNonNull comes before
+  ;; mapInternal's ensureOpen
+  (let ((kind (map-mode-sym mode)) (pos (jnum->exact position)) (size (jnum->exact size)))
+    (fc-ensure-open! self)
+    (when (< pos 0) (throw-jvm 'IllegalArgumentException "Negative position"))
+    (when (< size 0) (throw-jvm 'IllegalArgumentException "Negative size"))
+    (when (> (+ pos size) 9223372036854775807)
+      (throw-jvm 'IllegalArgumentException "Position + size overflow"))
+    (when (and (not (eq? kind 'read-only)) (not (fc-writable? self)))
+      (throw-jvm 'java.nio.channels.NonWritableChannelException jolt-nil))
+    (unless (fc-readable? self) (throw-jvm 'java.nio.channels.NonReadableChannelException jolt-nil))
+    (fc-unmap-collected!)
+    (fc-begin! self)
+    (let ((flags (if (or (eq? kind 'read-only) (not (fc-writable? self)))
+                     (fxior nb-flag-direct nb-flag-ro)
+                     nb-flag-direct)))
+      (fc-with-port self
+        (lambda (port size-of truncate!)
+          ;; what the channel's port still holds has to be in the file first
+          (when (output-port? port) (flush-output-port port))
+          (when (< (size-of port) (+ pos size))
+            (unless (fc-writable? self)
+              (throw-jvm 'IOException "Channel not open for writing - cannot extend file to required size"))
+            (truncate! port (+ pos size)))
+          (if (= size 0)
+              (make-bb (bb-direct-backing 0 0) 0 0 0 0 'big flags #f)
+              (let* ((delta (modulo pos (fc-map-granularity)))
+                     (len (+ size delta))
+                     (base (fc-map-native (fc-native-of self) kind (- pos delta) len))
+                     (backing (bb-direct-backing (+ base delta) size))
+                     (m (vector base len)))
+                (jolt-with-mutex fc-map-mu
+                  (hashtable-set! fc-mappings backing m)
+                  (fc-map-guardian backing m))
+                (make-bb backing 0 size 0 size 'big flags #f))))))))
+(register-host-methods! "file-channel" (list (cons "map" fc-map)))
+
+;; MappedByteBuffer's own methods, on every direct ByteBuffer as the JDK's
+;; DirectByteBuffer extends MappedByteBuffer: on one that maps nothing, force and
+;; load do nothing and isLoaded is true, as there.
+(define (mbb-direct! b method)
+  (unless (nb-direct? b) (no-method-throw method b 0)))
+(define (mbb-page-range b index length)
+  (let* ((g (fc-map-granularity)) (start (+ (nb-faddr (bb-backing b)) (bb-off b) index))
+         (aligned (- start (modulo start g))))
+    (values aligned (+ length (- start aligned)))))
+(define (mbb-force b index length)
+  (let ((m (fc-mapping-of b)))
+    (when (and m (> (bb-capacity b) 0))
+      (let-values (((addr len) (mbb-page-range b index length)))
+        (if (nio-windows?)
+            (let ((flush (win32-flush-view-of-file)))
+              (when (and flush (= 0 (flush addr len))) (throw-jvm 'IOException "Flush failed")))
+            (let-values (((r err) (io-call+errno (c-msync addr len fc-MS-SYNC))))
+              (unless (= r 0) (throw-jvm 'IOException (fc-posix-error-message err))))))))
+  b)
+(register-host-methods! "byte-buffer"
+  (list (cons "force" (case-lambda
+                        ((b) (mbb-direct! b "force") (mbb-force b 0 (bb-capacity b)))
+                        ((b index length)
+                         (mbb-direct! b "force")
+                         (let ((i (jnum->exact index)) (n (jnum->exact length)))
+                           (when (or (< i 0) (< n 0) (> (+ i n) (bb-capacity b)))
+                             (throw-jvm 'IndexOutOfBoundsException
+                                        (string-append "Range [" (number->string i) ", " (number->string i)
+                                                       " + " (number->string n) ") out of bounds for length "
+                                                       (number->string (bb-capacity b)))))
+                           (mbb-force b i n)))))
+        ;; touching a byte of each page brings it in, which is what load does
+        (cons "load" (lambda (b)
+                       (mbb-direct! b "load")
+                       (when (fc-mapping-of b)
+                         (let ((g (fc-map-granularity)))
+                           (do ((i 0 (+ i g))) ((>= i (bb-capacity b))) (nb-ref b i))))
+                       b))
+        ;; every page resident, by mincore(2); Windows has no such query, and a
+        ;; mapped buffer there answers false, as isLoaded may when it cannot tell
+        (cons "isLoaded" (lambda (b)
+                           (mbb-direct! b "isLoaded")
+                           (cond ((not (fc-mapping-of b)) #t)
+                                 ((= (bb-capacity b) 0) #t)
+                                 ((or (nio-windows?) (not c-mincore)) #f)
+                                 (else
+                                  (let-values (((addr len) (mbb-page-range b 0 (bb-capacity b))))
+                                    (let* ((g (fc-map-granularity))
+                                           (vec (make-bytevector (quotient (+ len g -1) g) 0)))
+                                      (and (= 0 (c-mincore addr len vec))
+                                           (let loop ((i 0))
+                                             (or (= i (bytevector-length vec))
+                                                 (and (odd? (bytevector-u8-ref vec i)) (loop (+ i 1))))))))))))))
 (let ((prev jolt-close))
   (set! jolt-close (lambda (x)
                      (cond ((and (jhost? x) (string=? (jhost-tag x) "file-channel")) (fc-close! x))
@@ -3248,93 +3986,11 @@
   (set! files-accum-chunks (cons files-owner2 files-accum-chunks)))
 
 ;; ---- the host filesystem's channels, stores and owners ------------------------
-;; Files.newByteChannel: a SeekableByteChannel over the file, newFileChannel's
-;; options and checks (nio-channel-syms): READ by default, READ + APPEND and
-;; APPEND + TRUNCATE_EXISTING refused. A read channel is an input port; WRITE /
-;; APPEND open the file through the same option table newOutputStream uses, on a
-;; port that also reads. DELETE_ON_CLOSE opens through the channel's ops, as the
-;; streams do (nio-native-port).
-;; State: #(port open? append? readable? size truncate!)
-(define (nio-host-byte-channel p . opts)
-  (let* ((fp (nfp p))
-         (shown (nio-shown p))
-         (syms (nio-channel-syms opts))
-         (read? (and (memq 'read syms) #t))
-         (write? (and (memq 'write syms) #t))
-         (st (cond
-               ((or (memq 'delete-on-close syms) (memq 'nofollow-links syms))
-                (nio-native-port fp shown syms
-                                 (cond ((and read? write?) 'input/output) (write? 'output) (else 'input))))
-               (write?
-                (let ((no-read (filter (lambda (o) (not (eq? (oopt-sym o) 'read))) (npath-spread-args opts))))
-                  (vector (nio-fs-call fp (lambda () (open-file-input/output-port fp (nio-output-file-options no-read)))
-                                       shown)
-                          file-length set-port-length!)))
-               (else (vector (nio-open-input-port fp shown) file-length set-port-length!)))))
-    (make-jhost "host-byte-channel"
-                (vector (vector-ref st 0) #t (and (memq 'append syms) #t) read? (vector-ref st 1) (vector-ref st 2)))))
-(define (nio-hbc-port self) (vector-ref (jhost-state self) 0))
-(define (nio-hbc-size self) ((vector-ref (jhost-state self) 4) (nio-hbc-port self)))
-(define (nio-hbc-open! self)
-  (unless (vector-ref (jhost-state self) 1)
-    (throw-jvm 'java.nio.channels.ClosedChannelException jolt-nil)))
-(define (nio-hbc-writable! self)
-  (unless (output-port? (nio-hbc-port self))
-    (throw-jvm 'java.nio.channels.NonWritableChannelException jolt-nil)))
-(define (nio-hbc-read self buffer)
-  (nio-hbc-open! self)
-  (unless (vector-ref (jhost-state self) 3)
-    (throw-jvm 'java.nio.channels.NonReadableChannelException jolt-nil))
-  (let ((want (nb-remaining buffer)))
-    (if (= want 0)
-        0
-        (let ((bv (get-bytevector-n (nio-hbc-port self) want)))
-          (if (eof-object? bv)
-              -1
-              (let ((n (bytevector-length bv)))
-                (nb-put buffer (na-byte-array bv) 0 n)
-                n))))))
-(define (nio-hbc-write self buffer)
-  (nio-hbc-open! self)
-  (nio-hbc-writable! self)
-  (let* ((n (nb-remaining buffer))
-         (arr (na-byte-array (make-bytevector n)))
-         (port (nio-hbc-port self)))
-    (nb-get buffer arr 0 n)
-    (when (vector-ref (jhost-state self) 2)
-      (set-port-position! port (nio-hbc-size self)))
-    (put-bytevector port (na-bytearray->bv arr))
-    (flush-output-port port)
-    n))
-(register-host-methods! "host-byte-channel"
-  (list
-   (cons "read" nio-hbc-read)
-   (cons "write" nio-hbc-write)
-   (cons "position" (lambda (self . position)
-                      (nio-hbc-open! self)
-                      (if (pair? position)
-                          (begin (set-port-position! (nio-hbc-port self) (jnum->exact (car position))) self)
-                          (port-position (nio-hbc-port self)))))
-   (cons "size" (lambda (self) (nio-hbc-open! self) (nio-hbc-size self)))
-   (cons "truncate" (lambda (self size)
-                      (nio-hbc-open! self)
-                      (nio-hbc-writable! self)
-                      (let ((size (jnum->exact size)) (port (nio-hbc-port self)))
-                        (when (< size (nio-hbc-size self)) ((vector-ref (jhost-state self) 5) port size))
-                        (when (> (port-position port) size) (set-port-position! port size)))
-                      self))
-   (cons "isOpen" (lambda (self) (vector-ref (jhost-state self) 1)))
-   (cons "close" (lambda (self)
-                   (when (vector-ref (jhost-state self) 1)
-                     (vector-set! (jhost-state self) 1 #f)
-                     (close-port (nio-hbc-port self)))
-                   jolt-nil))))
-(hashtable-set! jhost-tag->fqn "host-byte-channel" "java.nio.channels.SeekableByteChannel")
-(let ((prev jolt-close))
-  (set! jolt-close (lambda (x) (if (and (jhost? x) (string=? (jhost-tag x) "host-byte-channel"))
-                                   (record-method-dispatch x "close" jolt-nil)
-                                   (prev x))))
-  (def-var! "clojure.core" "__close" jolt-close))
+;; Files.newByteChannel: on the JDK the default provider's newByteChannel is
+;; newFileChannel, so the answer is the channel FileChannel/open builds
+;; (nio-host-file-channel): sun.nio.ch.FileChannelImpl, with its option checks,
+;; locks, force, transfers, interrupts and FIFO waits.
+(define (nio-host-byte-channel p . opts) (apply nio-host-file-channel p opts))
 
 ;; Files.getFileStore: the mounted filesystem a path lives on, read through
 ;; statfs(2). The struct is an ABI, so each host names its own offsets (as the
@@ -3343,8 +3999,8 @@
 ;; statfs record itself.
 ;;   #(block-size-offset block-size-width blocks bfree bavail flags-offset
 ;;     type-name-offset mount-on-offset mount-from-offset)
-(define c-statfs (or (jolt-foreign-proc-safe "statfs$INODE64" '(string u8*) 'int)
-                     (jolt-foreign-proc-safe "statfs" '(string u8*) 'int)))
+(define c-statfs (or (jolt-foreign-proc-collect-safe "statfs$INODE64" '(cstring buf) 'int)
+                     (jolt-foreign-proc-collect-safe "statfs" '(cstring buf) 'int)))
 (define nio-statfs-layout
   (case (sa-os-family)
     ((macos) (vector 0 4 8 16 24 64 72 88 1112))
@@ -3455,8 +4111,8 @@
 
 ;; Files.setOwner: chown(2) to the uid getpwnam(3) answers for the principal's
 ;; name. struct passwd keeps pw_uid at 16 on every 64-bit host here.
-(define c-chown (jolt-foreign-proc-safe "chown" '(string unsigned-int unsigned-int) 'int))
-(define c-getpwnam (jolt-foreign-proc-safe "getpwnam" '(string) 'iptr))
+(define c-chown (jolt-foreign-proc-collect-safe "chown" '(cstring unsigned-int unsigned-int) 'int))
+(define c-getpwnam (jolt-foreign-proc-collect-safe "getpwnam" '(cstring) 'iptr))
 (define (nio-host-set-owner p owner)
   (if (nio-windows?)
       ;; the ACL view's owner (WindowsAclFileAttributeView.setOwner)
@@ -3502,7 +4158,8 @@
 (define (nio-attribute-view supported . refuse)
   (lambda (p view . opts)
     (if (member (nio-view-name view) (if (procedure? supported) (supported) supported))
-        (make-jhost "nio-attribute-view" (vector (nio-view-name view) p opts (and (pair? refuse) (car refuse))))
+        (make-jhost (nio-view-tag (nio-view-name view))
+                    (vector (nio-view-name view) p opts (and (pair? refuse) (car refuse))))
         jolt-nil)))
 (define (nio-view-writable! self what)
   (let ((refuse (vector-ref (jhost-state self) 3)))
@@ -3510,9 +4167,16 @@
 (define (nio-view-path self) (vector-ref (jhost-state self) 1))
 (define (nio-view-call self op . args)
   (apply nio-files-call op (nio-view-path self) (append args (vector-ref (jhost-state self) 2))))
-(register-host-methods! "nio-attribute-view"
+;; Each view is the interface it was asked for, with that interface's members:
+;; the posix view is basic and owner both, plus setPermissions and setGroup, so
+;; a basic view answers neither getOwner nor setPermissions, as on the JDK.
+(define (nio-view-tag name)
+  (cond ((string=? name "posix") "nio-posix-attribute-view")
+        ((string=? name "owner") "nio-owner-attribute-view")
+        (else "nio-basic-attribute-view")))
+(define nio-view-name-member (cons "name" (lambda (self) (vector-ref (jhost-state self) 0))))
+(define nio-basic-view-members
   (list
-   (cons "name" (lambda (self) (vector-ref (jhost-state self) 0)))
    (cons "readAttributes"
          (lambda (self)
            ;; a PosixFileAttributeView reads PosixFileAttributes, every other view
@@ -3528,16 +4192,30 @@
                        (unless (jolt-nil? value) (nio-view-call self "setAttribute" attr value)))
                      '("basic:lastModifiedTime" "basic:lastAccessTime" "basic:creationTime")
                      (list modified access created))
-           jolt-nil))
+           jolt-nil))))
+(define nio-owner-view-members
+  (list
    (cons "getOwner" (lambda (self) (nio-view-call self "getOwner")))
    (cons "setOwner" (lambda (self owner)
                       (nio-view-writable! self "setOwner")
-                      (nio-files-call "setOwner" (nio-view-path self) owner) jolt-nil))
-   (cons "setPermissions" (lambda (self perms)
-                            (nio-view-writable! self "setPermissions")
-                            (nio-files-call "setPosixFilePermissions" (nio-view-path self) perms)
-                            jolt-nil))))
-(hashtable-set! jhost-tag->fqn "nio-attribute-view" "java.nio.file.attribute.BasicFileAttributeView")
+                      (nio-files-call "setOwner" (nio-view-path self) owner) jolt-nil))))
+(register-host-methods! "nio-basic-attribute-view" (cons nio-view-name-member nio-basic-view-members))
+(register-host-methods! "nio-owner-attribute-view" (cons nio-view-name-member nio-owner-view-members))
+(register-host-methods! "nio-posix-attribute-view"
+  (cons nio-view-name-member
+        (append nio-basic-view-members nio-owner-view-members
+                (list
+                 (cons "setPermissions" (lambda (self perms)
+                                          (nio-view-writable! self "setPermissions")
+                                          (nio-files-call "setPosixFilePermissions" (nio-view-path self) perms)
+                                          jolt-nil))
+                 (cons "setGroup" (lambda (self group)
+                                    (nio-view-writable! self "setGroup")
+                                    (nio-view-call self "setAttribute" "posix:group" group)
+                                    jolt-nil))))))
+(hashtable-set! jhost-tag->fqn "nio-basic-attribute-view" "java.nio.file.attribute.BasicFileAttributeView")
+(hashtable-set! jhost-tag->fqn "nio-owner-attribute-view" "java.nio.file.attribute.FileOwnerAttributeView")
+(hashtable-set! jhost-tag->fqn "nio-posix-attribute-view" "java.nio.file.attribute.PosixFileAttributeView")
 
 ;; ---- the dos:, acl: and user: views ---------------------------------------------
 ;; The default filesystem offers the views the JDK 21 provider of each platform
@@ -3574,20 +4252,20 @@
 (define nio-xattr
   (case (sa-os-family)
     ((linux)
-     (let ((get (jolt-foreign-proc-safe "fgetxattr" '(int string u8* size_t) 'iptr))
-           (set (jolt-foreign-proc-safe "fsetxattr" '(int string u8* size_t int) 'int))
+     (let ((get (jolt-foreign-proc-collect-safe "fgetxattr" '(int cstring buf size_t) 'iptr))
+           (set (jolt-foreign-proc-collect-safe "fsetxattr" '(int cstring buf size_t int) 'int))
            (lst (jolt-foreign-proc-safe "flistxattr" '(int u8* size_t) 'iptr))
-           (rm  (jolt-foreign-proc-safe "fremovexattr" '(int string) 'int)))
+           (rm  (jolt-foreign-proc-collect-safe "fremovexattr" '(int cstring) 'int)))
        (and get set lst rm
             (vector (lambda (fd name buf n) (io-call+errno (get fd name buf n)))
                     (lambda (fd name buf n) (io-call+errno (set fd name buf n 0)))
                     (lambda (fd buf n) (io-call+errno (lst fd buf n)))
                     (lambda (fd name) (io-call+errno (rm fd name)))))))
     ((macos)
-     (let ((get (jolt-foreign-proc-safe "fgetxattr" '(int string u8* size_t unsigned-32 int) 'iptr))
-           (set (jolt-foreign-proc-safe "fsetxattr" '(int string u8* size_t unsigned-32 int) 'int))
+     (let ((get (jolt-foreign-proc-collect-safe "fgetxattr" '(int cstring buf size_t unsigned-32 int) 'iptr))
+           (set (jolt-foreign-proc-collect-safe "fsetxattr" '(int cstring buf size_t unsigned-32 int) 'int))
            (lst (jolt-foreign-proc-safe "flistxattr" '(int u8* size_t int) 'iptr))
-           (rm  (jolt-foreign-proc-safe "fremovexattr" '(int string int) 'int)))
+           (rm  (jolt-foreign-proc-collect-safe "fremovexattr" '(int cstring int) 'int)))
        (and get set lst rm
             (vector (lambda (fd name buf n) (io-call+errno (get fd name buf n 0 0)))
                     (lambda (fd name buf n) (io-call+errno (set fd name buf n 0 0)))
@@ -3758,7 +4436,7 @@
 ;; GetFileAttributesW, or the error as the JDK raises it
 (define (win32-dos-bits fp shown follow?)
   (let ((path (win32-attr-path fp follow?)) (get (win32-get-file-attributes-w)))
-    (win32-with-wstr path
+    (win32-with-path-wstr path
       (lambda (w)
         (let-values (((a err) (fc-win32-call (lambda (a) (not (= a win32-INVALID-FILE-ATTRIBUTES)))
                                              (lambda () (get w)))))
@@ -3770,7 +4448,7 @@
          (new (if on? (bitwise-ior old flag) (bitwise-and old (bitwise-not flag)))))
     (unless (= new old)
       (let ((set (win32-set-file-attributes-w)))
-        (win32-with-wstr path
+        (win32-with-path-wstr path
           (lambda (w)
             (let-values (((r err) (fc-win32-call win32-ok? (lambda () (set w new)))))
               (unless (win32-ok? r) (fc-win32-throw shown err)))))))))
@@ -3785,7 +4463,7 @@
   (string-append s ":" (npath-string-of name)))
 (define (win32-open-handle path access disposition flags shown)
   (let ((create (win32-create-file-w)))
-    (win32-with-wstr path
+    (win32-with-path-wstr path
       (lambda (w)
         (let-values (((h err) (fc-win32-call (lambda (h) (not (= h win32-INVALID-HANDLE-VALUE)))
                                              (lambda () (create w access win32-FILE-SHARE-READ-WRITE-DELETE 0
@@ -3845,7 +4523,7 @@
                     (loop (+ off (win32-u32 did)))))))))))))
 (define (win32-ads-delete fp shown name)
   (let ((del (win32-delete-file-w)) (s (win32-ads-join shown name)))
-    (win32-with-wstr (win32-ads-join fp name)
+    (win32-with-path-wstr (win32-ads-join fp name)
       (lambda (w)
         (let-values (((r err) (fc-win32-call win32-ok? (lambda () (del w)))))
           (unless (win32-ok? r) (fc-win32-throw s err)))))))
@@ -3867,8 +4545,12 @@
                            ((char=? (car cs) #\:) (loop (cdr cs) '() (cons (list->string (reverse cur)) acc)))
                            (else (loop (cdr cs) (cons (car cs) cur) acc))))))
         (if (> (length parts) 1) (cadr parts) "")))
-    (let-values (((h err) (fc-win32-call (lambda (h) (not (= h win32-INVALID-HANDLE-VALUE)))
-                                         (lambda () (win32-with-wstr fp (lambda (w) (first w 0 data 0)))))))
+    ;; fc-win32-call inside the wide copy's extent, so that nothing (freeing the
+    ;; copies) runs between FindFirstStreamW and the GetLastError that reads it
+    (let-values (((h err) (win32-with-path-wstr fp
+                            (lambda (w)
+                              (fc-win32-call (lambda (h) (not (= h win32-INVALID-HANDLE-VALUE)))
+                                             (lambda () (first w 0 data 0)))))))
       (cond
         ((not (= h win32-INVALID-HANDLE-VALUE))
          (win32-with-handle* h (win32-find-close)
@@ -3971,7 +4653,7 @@
 ;; PROC runs on its address and it is freed after
 (define (win32-with-file-security path shown info proc)
   (let ((get (win32-get-file-security-w)) (needed (make-bytevector 4 0)))
-    (win32-with-wstr path
+    (win32-with-path-wstr path
       (lambda (w)
         (let-values (((r err) (fc-win32-call win32-ok? (lambda () (get w info 0 0 needed)))))
           (when (and (not (win32-ok? r)) (not (= err 122))) (fc-win32-throw shown err))
@@ -4036,7 +4718,7 @@
       (lambda ()
         ((win32-initialize-sd) sd 1)
         (fill! sd)
-        (win32-with-wstr (win32-attr-path fp follow?)
+        (win32-with-path-wstr (win32-attr-path fp follow?)
           (lambda (w)
             (let-values (((r err) (fc-win32-call win32-ok? (lambda () ((win32-set-file-security-w) w info sd)))))
               (unless (win32-ok? r) (fc-win32-throw shown err))))))
@@ -4045,7 +4727,7 @@
 ;; entries are skipped, as the JDK skips them
 (define (win32-set-acl! fp shown follow? entries)
   (let* ((entries (map (lambda (e) (unless (acl-entry? e)
-                                     (zip-class-cast e "java.nio.file.attribute.AclEntry"))
+                                     (jolt-checkcast-fail e "java.nio.file.attribute.AclEntry"))
                          e)
                        (seq->list (jolt-seq entries))))
          (sids (map (lambda (e) (win32-principal-sid-ptr (acl-entry-who e))) entries)))
@@ -4201,7 +4883,7 @@
     (for-each (lambda (x)
                 (cond ((jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil))
                       ((not (and (jhost? x) (string=? (jhost-tag x) tag)))
-                       (zip-class-cast x what))))
+                       (jolt-checkcast-fail x what))))
               xs)
     (acl-ordinal-sort (fold-left (lambda (acc x) (if (memq x acc) acc (cons x acc))) '() xs))))
 (register-host-methods! "acl-entry-builder"
@@ -4256,7 +4938,7 @@
   (if (nio-windows?) (win32-ads-delete (nfp p) (nio-shown p) name) (nio-xattr-delete (nfp p) (nio-shown p) follow? name)))
 ;; read(name, ByteBuffer): into the buffer from its position, answering the count
 (define (nio-user-read-into p follow? name dst)
-  (unless (bb? dst) (zip-class-cast dst "java.nio.ByteBuffer"))
+  (unless (bb? dst) (jolt-checkcast-fail dst "java.nio.ByteBuffer"))
   (when (nb-ro? dst) (throw-jvm 'IllegalArgumentException "Read-only buffer"))
   (let* ((bv (nio-user-bytes p follow? name (max 0 (nb-remaining dst)))) (n (bytevector-length bv)))
     (nb-put dst (na-byte-array bv) 0 n)
@@ -4264,7 +4946,7 @@
 ;; write(name, ByteBuffer): the remaining bytes, the position moved past them
 ;; once written
 (define (nio-user-write-from p follow? name src)
-  (unless (bb? src) (zip-class-cast src "java.nio.ByteBuffer"))
+  (unless (bb? src) (jolt-checkcast-fail src "java.nio.ByteBuffer"))
   (let* ((pos (bb-pos src)) (rem (max 0 (nb-remaining src))) (arr (na-byte-array (make-bytevector rem 0))))
     (nb-get src arr 0 rem)
     (bb-pos! src pos)
@@ -4345,7 +5027,7 @@
 (define (nio-dos-set-bool! p follow? nm value)
   (let ((flag (cond ((string=? nm "readonly") nio-dos-READONLY) ((string=? nm "hidden") nio-dos-HIDDEN)
                     ((string=? nm "system") nio-dos-SYSTEM) (else nio-dos-ARCHIVE))))
-    (unless (boolean? value) (zip-class-cast value "java.lang.Boolean"))
+    (unless (boolean? value) (jolt-checkcast-fail value "java.lang.Boolean"))
     (nio-dos-update! p follow? flag value)))
 (define (nio-dos-view-setter nm)
   (lambda (self v) (nio-dos-set-bool! (nio-xview-path self) (nio-xview-follow? self) nm v) jolt-nil))
@@ -4466,7 +5148,7 @@
 ;; that reads as a number being the id itself, and anything else
 ;; UserPrincipalNotFoundException; the principal keeps the name it was asked
 ;; for. Windows: LookupAccountNameW.
-(define c-getgrnam (jolt-foreign-proc-safe "getgrnam" '(string) 'iptr))
+(define c-getgrnam (jolt-foreign-proc-collect-safe "getgrnam" '(cstring) 'iptr))
 (define (nio-lookup-principal name group?)
   (let ((n (npath-string-of name)))
     (if (nio-windows?)
@@ -4504,6 +5186,111 @@
   (list (cons "supportedFileAttributeViews" (lambda (self) (apply jolt-hash-set (nio-host-attribute-views))))
         (cons "getUserPrincipalLookupService" (lambda (self) (make-jhost "host-principal-lookup" self)))))
 
+;; ---- the default FileSystem's own members --------------------------------------
+;; It is always open and writable, and close is refused, as the JDK's default
+;; filesystem refuses it. The roots are File.listRoots' ("/", or the drives).
+(define (nio-host-root-directories self)
+  (list->cseq (map (lambda (r) (npath-get r))
+                   (file-list-roots-for (nio-windows?) file-exists?))))
+;; getFileStores: a store per mounted filesystem, in the order the system lists
+;; them; one the process cannot read is left out, as the JDK's iterator skips a
+;; mount whose store it cannot make. macOS lists mounts with getfsstat(2), which
+;; fills an array of the statfs records nio-statfs-layout reads (2168 bytes each
+;; with 64-bit inodes, the mount point at offset 88); Linux reads
+;; /proc/self/mounts and drops an entry mounted with the "ignore" option.
+(define c-getfsstat (and (eq? (sa-os-family) 'macos)
+                         (or (jolt-foreign-proc-collect-safe "getfsstat$INODE64" '(buf int int) 'int)
+                             (jolt-foreign-proc-collect-safe "getfsstat" '(buf int int) 'int))))
+(define nio-macos-statfs-size 2168)
+(define nio-MNT-NOWAIT 2)
+(define (nio-host-mount-points)
+  (case (sa-os-family)
+    ((macos)
+     (if (not c-getfsstat)
+         '()
+         (let ((n (c-getfsstat #f 0 nio-MNT-NOWAIT)))        ; NULL asks for the count
+           (if (<= n 0)
+               '()
+               (let* ((buf (make-bytevector (* n nio-macos-statfs-size) 0))
+                      (got (c-getfsstat buf (bytevector-length buf) nio-MNT-NOWAIT)))
+                 (let loop ((i 0) (acc '()))
+                   (if (>= i got)
+                       (reverse acc)
+                       (loop (+ i 1)
+                             (cons (nio-bv-cstr buf (+ (* i nio-macos-statfs-size) (vector-ref nio-statfs-layout 7)))
+                                   acc)))))))))
+    ((linux)
+     (let ((rows (guard (e (#t '()))
+                   (call-with-input-file "/proc/self/mounts"
+                     (lambda (in)
+                       (let loop ((acc '()))
+                         (let ((l (get-line in)))
+                           (if (eof-object? l) (reverse acc) (loop (cons l acc))))))))))
+       (fold-right (lambda (row acc)
+                     (let ((fields (nio-split-spaces row)))
+                       (if (and (>= (length fields) 4)
+                                (not (member "ignore" (nio-split-commas (cadddr fields)))))
+                           (cons (nio-unescape-mount (cadr fields)) acc)
+                           acc)))
+                   '() rows)))
+    (else '())))
+(define (nio-split-commas s)
+  (let loop ((i 0) (start 0) (acc '()))
+    (cond ((= i (string-length s)) (reverse (cons (substring s start i) acc)))
+          ((char=? (string-ref s i) #\,) (loop (+ i 1) (+ i 1) (cons (substring s start i) acc)))
+          (else (loop (+ i 1) start acc)))))
+(define (nio-host-file-stores self)
+  (unless (and c-statfs nio-statfs-layout)
+    (throw-jvm 'UnsupportedOperationException
+               (string-append "getFileStores is not supported on this host: " (sa-host-tag))))
+  (list->cseq
+   (fold-right (lambda (mnt acc)
+                 (let ((st (guard (e (#t #f)) (nio-host-file-store (npath-get mnt)))))
+                   (if st (cons st acc) acc)))
+               '() (nio-host-mount-points))))
+;; FileSystem.provider(): the default provider, whose members are the Files
+;; operations; a URI is a "file" URI, and newFileSystem on one is refused because
+;; the default filesystem already exists, as UnixFileSystemProvider refuses it.
+(define (nio-host-check-access self path . modes)
+  (let ((fp (nfp path)))
+    (unless (nio-dest-present? fp) (nio-no-such-file (nio-shown path)))
+    (for-each (lambda (mode)
+                (let ((bit (case (and (jhost? mode) (jhost-state mode))
+                             ((read) access-r-ok) ((write) access-w-ok) ((execute) access-x-ok)
+                             (else #f))))
+                  (when (and bit (not (file-accessible? fp bit)))
+                    (nio-fs-throw "java.nio.file.AccessDeniedException" (nio-shown path)))))
+              (npath-spread-args modes))
+    jolt-nil))
+(define (nio-host-provider-files op)
+  (lambda (self . args) (apply nio-files-call op args)))
+(register-host-methods! "host-file-system-provider"
+  (append
+   (list
+    (cons "getScheme" (lambda (self) "file"))
+    (cons "getFileSystem" (lambda (self uri) default-nio-filesystem))
+    (cons "getPath" (lambda (self uri) (npath-get uri)))
+    (cons "newFileSystem"
+          (lambda (self first . rest)
+            (if (nio-path? first)
+                (throw-jvm 'UnsupportedOperationException jolt-nil)
+                (jolt-throw (jolt-host-throwable "java.nio.file.FileSystemAlreadyExistsException" jolt-nil)))))
+    (cons "checkAccess" nio-host-check-access))
+   (map (lambda (op) (cons op (nio-host-provider-files op)))
+        '("newInputStream" "newOutputStream" "newByteChannel" "newDirectoryStream" "createDirectory"
+          "createSymbolicLink" "createLink" "delete" "deleteIfExists" "readSymbolicLink" "copy"
+          "move" "isSameFile" "isHidden" "getFileStore" "getFileAttributeView" "readAttributes"
+          "setAttribute"))))
+(hashtable-set! jhost-tag->fqn "host-file-system-provider" "java.nio.file.spi.FileSystemProvider")
+(define nio-host-provider (make-jhost "host-file-system-provider" #f))
+(register-host-methods! "nio-filesystem"
+  (list (cons "provider" (lambda (self) nio-host-provider))
+        (cons "getRootDirectories" nio-host-root-directories)
+        (cons "getFileStores" nio-host-file-stores)
+        (cons "isOpen" (lambda (self) #t))
+        (cons "isReadOnly" (lambda (self) #f))
+        (cons "close" (lambda (self) (throw-jvm 'UnsupportedOperationException jolt-nil)))))
+
 ;; getFileAttributeView: the dos, acl and user views are their own values; the
 ;; others the generic view over the Files operations
 (define nio-host-generic-view (nio-attribute-view nio-host-attribute-views))
@@ -4527,7 +5314,7 @@
 ;; provider's primitives -- its bytes, its directory stream, its attributes --
 ;; the way the JDK's Files builds them on FileSystemProvider, so one
 ;; implementation serves every filesystem.
-;; A Charset; StandardCharsets' constants are their names here.
+;; A Charset, or a charset name.
 (define (nio-charset-arg? x) (or (string? x) (and (jhost? x) (string=? (jhost-tag x) "charset"))))
 (define (nio-charset-name args)
   (if (and (pair? args) (nio-charset-arg? (car args))) (string-charset-name args) "UTF-8"))
@@ -4973,8 +5760,18 @@
 (define (nio-files-same-file a b)
   (if (nio-foreign-pair? a b) #f (nio-files-provider-call "isSameFile" a b)))
 
+;; Files.write(path, lines, charset, options): the lines encoded with a reporting
+;; coder, as writeString encodes, then the provider's write of the bytes.
+(define (nio-files-write p data . args)
+  (if (and (pair? args) (nio-charset-arg? (car args)) (not (jolt-array? data)))
+      (let ((text (nio-lines-text data)))
+        (apply (nio-files-dispatcher "write") p
+               (na-bv->bytearray (charset-encode-report text (nio-charset-name args)))
+               (cdr args)))
+      (apply (nio-files-dispatcher "write") p data args)))
 (define nio-files-shared
-  (list (cons "readString" nio-files-read-string)
+  (list (cons "write" nio-files-write)
+        (cons "readString" nio-files-read-string)
         (cons "readAllLines" nio-files-read-all-lines)
         (cons "lines" nio-files-lines)
         (cons "newBufferedReader" nio-files-buffered-reader)

@@ -125,19 +125,36 @@
 (check "(str \"jolt on \" \"gambit\")" "\"jolt on gambit\"")
 (check "(re-seq #\"[a-z]+\" \"jolt on gambit js\")" "(\"jolt\" \"on\" \"gambit\" \"js\")")
 ;; defmacro then use in a later row
-(check "(defmacro unless2 [c a b] (list 'if c b a))" "nil")
+(check "(defmacro unless2 [c a b] (list 'if c b a))" "#'user/unless2")
 (check "(unless2 false :yes :no)" ":yes")
 ;; try/catch
 (check "(try (/ 1 0) (catch Exception e :caught))" ":caught")
 ;; sort with comparator
 (check "(sort > [3 1 4 1 5 9 2 6])" "(9 6 5 4 3 2 1 1)")
+;; sort-by decorates and sorts with the host's vector-sort!, which R6RS does not
+;; promise is stable: equal keys keep their input order on gsi too
+(check "(mapv :i (sort-by :k (map-indexed (fn [i k] {:i i :k k}) [2 1 2 1 0 2 1 0])))" "[4 7 1 3 6 0 2 5]")
+(check "(mapv :i (sort-by :k > (map-indexed (fn [i k] {:i i :k k}) [2 1 2 1 0 2 1 0])))" "[0 2 5 1 3 6 4 7]")
+(check "[((juxt inc dec str -) 5) ((juxt + * - max) 2 3)]" "[[6 4 \"5\" -5] [5 6 -1 3]]")
 ;; records + protocols
-(check "(defrecord Pt [x y])" "#'user/map->Pt")
+(check "(defrecord Pt [x y])" "user.Pt")
 (check "(:x (->Pt 3 4))" "3")
 (check "(pr-str (->Pt 1 2))" "\"#user.Pt{:x 1, :y 2}\"")
 (check "(defprotocol Shape (perim [s]))" "Shape")
-(check "(defrecord Sq [w] Shape (perim [s] (* 4 (:w s))))" "nil")
+(check "(defrecord Sq [w] Shape (perim [s] (* 4 (:w s))))" "user.Sq")
 (check "(perim (->Sq 5))" "20")
+;; wider than eight fields: the jrec* spill layout, through the generic copy,
+;; constructor and vector arms (records.ss generates no per-width code here)
+(check "(defrecord W9 [a b c d e f g h i])" "user.W9")
+(check "(defrecord W33 [f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22 f23 f24 f25 f26 f27 f28 f29 f30 f31 f32])" "user.W33")
+(check "(deftype T12 [a b c d e f g h i j k l])" "user.T12")
+(check (string-append "(let [w (->W9 1 2 3 4 5 6 7 8 9) v (apply ->W33 (range 33)) m (with-meta w {:m 1})]"
+                      " [(:i w) (:i (assoc w :a 0)) (:a (assoc w :a 0)) (= w (->W9 1 2 3 4 5 6 7 8 9))"
+                      "  (= (hash w) (hash (->W9 1 2 3 4 5 6 7 8 9))) (meta m) (= m w) (:i m)"
+                      "  (:f32 v) (:f0 (assoc v :f0 9)) (:f32 (assoc v :f0 9)) (count (assoc v :z 1))"
+                      "  (map? (dissoc w :a)) (:z (assoc w :z 1)) (.-l (T12. 0 1 2 3 4 5 6 7 8 9 10 11))"
+                      "  (:i (map->W9 {:a 1 :i 9}))])")
+       "[9 9 0 true true {:m 1} true 9 32 9 32 34 true 1 11 9]")
 ;; multimethods
 (check "(defmulti area :shape)" "#'user/area")
 (check "(area {:shape :circle :r 21})" "THREW")   ; no method yet -> throws
@@ -219,7 +236,7 @@
 (check "(hash [1 2 3])" "736442005")
 (check "(hash (map inc [1 2]))" "-1504369821")
 (check "[(.hashCode :a) (.hashCode (quote a/b)) (.hashCode \"ab\")]" "[1013910569 -1640525104 3105]")
-(check "(defrecord Q [a])" "#'user/map->Q")
+(check "(defrecord Q [a])" "user.Q")
 (check "(= (hash (->Q 1)) (hash (->Q 1)))" "true")
 ;; rt-core: indexOf/lastIndexOf on the kernel's own search, object monitors, the
 ;; ns-cells index ns.ss reads, proc-name-of for (class a-fn)
@@ -345,6 +362,9 @@
 (check "(clojure.core/__register-class! spt? (fn [_] \"my.Spt\") (fn [_] [\"my.Spt\" \"my.Shape\"]))" "nil")
 (check "(do (defprotocol SptName (spt-name [x])) (extend-protocol SptName my.Shape (spt-name [x] :shape)) [(str (class (spt 1))) (spt-name (spt 1))])"
        "[\"class my.Spt\" :shape]")
+;; ...and falls back to an Object extension its tags-fn doesn't list
+(check "(do (defprotocol SptObj (spt-obj [x])) (extend-protocol SptObj Object (spt-obj [x] :object)) [(spt-obj (spt 1)) (spt-name (spt 1))])"
+       "[:object :shape]")
 ;; the ctor/statics halves of the same library surface (jolt/time/*.clj call
 ;; __register-class-statics! at the top level)
 (check "[(clojure.core/__register-class-statics! \"my.SptUtil\" {\"twice\" (fn [x] (* 2 x)) \"ZERO\" 0}) (clojure.core/__register-class-ctor! \"my.SptBox\" (fn [x] [:box x]))]" "[nil nil]")
@@ -361,6 +381,26 @@
       (begin (printf "  FAIL   ^double emission contains #3%\n")
              (set! failures (+ failures 1)))
       (printf "  ok     ^double emission carries no #3% (target-prims :gambit)\n")))
+
+;; every local the back end writes for this target carries the $R escape
+;; (names.clj munge-name, target-prims :unhygienic-syntax-rules?). The seed's
+;; compiled code calls seq.ss's jolt-n< with these locals in this same unit, and
+;; Gambit's syntax-rules is not hygienic: spelled a and x, jolt-n<'s variadic
+;; rule rebinds a around the last operand, so (< 0 x a) with a = 10, x = 5 was
+;; #f, and its fast path called a local named number? in place of the global.
+;; Pinned as text: eval'd code calls eval-fns.ss's function twins, not the
+;; macros, so only a unit-compiled form shows the difference itself.
+(let ((scm (jolt-analyze-emit-form
+             (jolt-ce-read "(defn lt3 [a x number?] (< 0 x a))") "user"))
+      (has? (lambda (s sub)
+              (let loop ((i 0))
+                (cond ((> (+ i (string-length sub)) (string-length s)) #f)
+                      ((string=? (substring s i (+ i (string-length sub))) sub) #t)
+                      (else (loop (+ i 1))))))))
+  (if (and (has? scm "(lambda ($Ra $Rx $Rnumber?)") (has? scm "(jolt-n< 0 $Rx $Ra)"))
+      (printf "  ok     emitted locals carry $R (target-prims :unhygienic-syntax-rules?)\n")
+      (begin (printf "  FAIL   emitted locals are not all $R-prefixed: ~a\n" scm)
+             (set! failures (+ failures 1)))))
 
 ;; a cast on a proven double takes the inline window + flonum->fixnum (the
 ;; back end's :fl-arg branch); the emitted fl>=?/fl<=? and flonum->fixnum
@@ -409,6 +449,101 @@
        "\"jolt.ffi/foreign-callable: ffi is unsupported on the gambit target\"")
 (check "(try (jolt.ffi/__ccallable (fn [d] nil) [:int] [:by-value [:struct [[:a :int]]]]) (catch Throwable t (ex-message t)))"
        "\"jolt.ffi/foreign-callable: ffi is unsupported on the gambit target\"")
+
+;; A host call on a receiver whose class the compiler knows casts its argument
+;; at the call site with the checkcast's wording; one through an untyped local
+;; reaches the method, which refuses with Class.cast's (records-interop.ss).
+(check "(try (let [e (Exception. \"o\")] (.addSuppressed e \"s\")) (catch ClassCastException c (ex-message c)))"
+       "\"class java.lang.String cannot be cast to class java.lang.Throwable (java.lang.String and java.lang.Throwable are in module java.base of loader 'bootstrap')\"")
+(check "(try ((fn [e x] (.addSuppressed e x)) (Exception. \"o\") \"s\") (catch ClassCastException c (ex-message c)))"
+       "\"Cannot cast java.lang.String to java.lang.Throwable\"")
+(check "(try (.compareTo \"a\" 1) (catch ClassCastException c (ex-message c)))"
+       "\"class java.lang.Long cannot be cast to class java.lang.String (java.lang.Long and java.lang.String are in module java.base of loader 'bootstrap')\"")
+
+;; instance? on jolt's own collections answers from the class graph, which a
+;; resolved call's argument cast relies on ((String/join "," [...]) casts the
+;; vector to Iterable)
+(check "[(mapv #(instance? % [1]) [java.util.List clojure.lang.IPersistentVector java.util.Collection Iterable java.util.RandomAccess]) (mapv #(instance? Iterable %) [(list 1) {:a 1} #{1} (seq [1]) (range 3)])]"
+       "[[true true true true true] [true true true true true]]")
+
+;; The JDK signature table's methods (records-interop.ss) dispatch here too:
+;; String.compareTo and the strip family, a number's compareTo, the boxed
+;; numbers' and Character's valueOf, String/valueOf, and java.util.UUID's
+;; statics and compareTo, each answering what the Chez build answers.
+(check "((fn [x y] (.compareTo x y)) \"a\" \"c\")"
+       "-2")
+(check "(try ((fn [x y] (.compareTo x y)) \"a\" 1) (catch ClassCastException c (ex-message c)))"
+       "\"Cannot cast java.lang.Long to java.lang.String\"")
+(check "[((fn [x y] (.compareTo x y)) 1 2) ((fn [x y] (.compareTo x y)) 2.5 1.5) ((fn [x y] (.compareTo x y)) 1/2 1) (.compareTo 3 3)]"
+       "[-1 1 -1 0]")
+(check "(try ((fn [x y] (.compareTo x y)) 1 \"a\") (catch ClassCastException c (ex-message c)))"
+       "\"Cannot cast java.lang.String to java.lang.Long\"")
+(check "(try (let [x (Long/valueOf 1)] (.compareTo x \"a\")) (catch ClassCastException c (ex-message c)))"
+       "\"class java.lang.String cannot be cast to class java.lang.Long (java.lang.String and java.lang.Long are in module java.base of loader 'bootstrap')\"")
+(check "[(Long/valueOf \"12\") (Long/valueOf 7) (Long/decode \"0x10\") (Double/valueOf \"1.5\") (Double/valueOf 2.0) (Character/valueOf \\a) (String/valueOf 12)]"
+       "[12 7 16 1.5 2.0 \\a \"12\"]")
+;; a static call no overload fits takes the Reflector's member: a Double fits
+;; neither Long.valueOf(long) nor (String)
+(check "(try (Long/valueOf (Double/valueOf \"1\")) (catch IllegalArgumentException e (ex-message e)))"
+       "\"No matching method valueOf found taking 1 args\"")
+;; compareTo of nil is the method's NullPointerException, resolved or not
+(check "(try (.compareTo (java.util.UUID/fromString \"1-1-1-1-1\") nil) (catch NullPointerException e (ex-message e)))"
+       "\"Cannot read field \\\"mostSigBits\\\" because \\\"val\\\" is null\"")
+(check "[(try ((fn [x y] (.compareTo x y)) 1 nil) (catch NullPointerException e (ex-message e))) (try ((fn [x y] (.compareTo x y)) \"a\" nil) (catch NullPointerException e (ex-message e)))]"
+       "[\"Cannot read field \\\"value\\\" because \\\"anotherLong\\\" is null\" \"Cannot read field \\\"value\\\" because \\\"anotherString\\\" is null\"]")
+;; a constructor handed a nil cause has set it: initCause refuses after
+(check "(try (.initCause (Exception. \"o\" nil) (Exception. \"b\")) (catch IllegalStateException e (ex-message e)))"
+       "\"Can't overwrite cause with java.lang.Exception: b\"")
+;; a throwable's toString is Throwable's, ExceptionInfo's with its data
+(check "[(str (Exception. \"b\")) (.toString (Exception. \"b\")) (str (ex-info \"x\" {:a 1})) (str (RuntimeException.))]"
+       "[\"java.lang.Exception: b\" \"java.lang.Exception: b\" \"clojure.lang.ExceptionInfo: x {:a 1}\" \"java.lang.RuntimeException\"]")
+(check "(str (java.util.UUID/fromString \"1-1-1-1-1\"))"
+       "\"00000001-0001-0001-0001-000000000001\"")
+(check "(class (java.util.UUID/randomUUID))"
+       "java.util.UUID")
+(check "(.compareTo (java.util.UUID/fromString \"00000000-0000-0000-0000-000000000001\") (java.util.UUID/fromString \"00000000-0000-0000-0000-000000000002\"))"
+       "-1")
+(check "(try ((fn [x y] (.compareTo x y)) (java.util.UUID/randomUUID) \"a\") (catch ClassCastException c (ex-message c)))"
+       "\"Cannot cast java.lang.String to java.util.UUID\"")
+(check "[(.strip \" a \") (.stripLeading \" a \") (.stripTrailing \" a \") (.intern \"a\")]"
+       "[\"a\" \"a \" \" a\" \"a\"]")
+
+;; with-precision binds *math-context* to a java.math.MathContext, so the
+;; class (and RoundingMode's constants) must construct here too, though this
+;; target has no BigDecimal for the context to round
+(check "(with-precision 5 (+ 1 2))" "3")
+(check "(with-precision 5 :rounding FLOOR (str *math-context*))" "\"precision=5 roundingMode=FLOOR\"")
+(check "[(str (java.math.MathContext. 7 java.math.RoundingMode/HALF_EVEN)) (= java.math.MathContext/DECIMAL32 (java.math.MathContext. \"precision=7 roundingMode=HALF_EVEN\")) (.getPrecision (java.math.MathContext. 3)) (class (java.math.MathContext. 3))]"
+       "[\"precision=7 roundingMode=HALF_EVEN\" true 3 java.math.MathContext]")
+(check "(try (java.math.MathContext. -1) (catch IllegalArgumentException e (ex-message e)))" "\"Digits < 0\"")
+
+;; delay: single-threaded here, but forced once and cached like the JVM's
+(check "(let [n (atom 0) d (delay (swap! n inc) :v)] [(delay? d) (realized? d) @d @d (force d) (realized? d) @n])"
+       "[true false :v :v :v true 1]")
+(check "(let [d (delay (throw (ex-info \"boom\" {})))] [(try @d (catch Exception e (ex-message e))) (try @d (catch Exception e (ex-message e)))])"
+       "[\"boom\" \"boom\"]")
+(check "(clojure.string/replace (pr-str (delay 1)) #\"0x[0-9a-f]+\" \"0x\")" "\"#object[clojure.lang.Delay 0x {:status :pending, :val nil}]\"")
+(check "(let [d (delay 1)] @d (clojure.string/replace (pr-str d) #\"0x[0-9a-f]+\" \"0x\"))" "\"#object[clojure.lang.Delay 0x {:status :ready, :val 1}]\"")
+(check "(force 5)" "5")
+
+;; require of a namespace the image already holds: aliases and refers, loads
+;; nothing. One it does not hold says it cannot be loaded here.
+(check "(do (require '[clojure.string :as s]) (s/upper-case \"ab\"))" "\"AB\"")
+(check "(do (require '[clojure.set :refer [union]]) (union #{1} #{2}))" "#{1 2}")
+(check "(do (use 'clojure.walk) (keywordize-keys {\"a\" 1}))" "{:a 1}")
+(check "(try (require 'no.such.lib) (catch Exception e (ex-message e)))"
+       "\"Could not locate no.such.lib: this target loads no source at runtime\"")
+
+;; the array primitives the back end emits for a hinted aget report the absent
+;; capability instead of an unbound Scheme global
+(check "(try ((fn [^ints a] (aget a 0)) nil) (catch Exception e (ex-message e)))"
+       "\"clojure.core/aget is unsupported on the gambit target: arrays are not wired up on this target (java/natives-array.ss)\"")
+
+;; the boxed numbers' bounds and parsers, as Chez registers them
+(check "[Long/MAX_VALUE Long/MIN_VALUE Integer/MAX_VALUE Integer/MIN_VALUE]"
+       "[9223372036854775807 -9223372036854775808 2147483647 -2147483648]")
+(check "[(Integer/parseInt \"42\") (Integer/parseInt \"ff\" 16) (Integer/valueOf \"-7\")]" "[42 255 -7]")
+(check "(try (Integer/parseInt \"3000000000\") (catch NumberFormatException e :nfe))" ":nfe")
 
 (printf "eval-test: ~a failure(s)\n" failures)
 (if (= failures 0)

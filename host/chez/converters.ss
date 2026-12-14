@@ -160,8 +160,11 @@
 
 ;; jolt indices are flonums; substring etc. need exact ints. A fixnum is already
 ;; one — this sits on the proven-string .charAt/.substring path, so it must not
-;; call anything for the common case.
-(define (jolt->idx n) (if (fixnum? n) n (exact (truncate (jolt-need-num n)))))
+;; call anything for the common case. Anything else is the int/long parameter
+;; cast a host method's argument takes (jnum->exact): a double goes through
+;; RT.longCast, so NaN is 0 and an infinity is the JVM's "Value out of range"
+;; rather than Chez's exact error.
+(define (jolt->idx n) (if (fixnum? n) n (jnum->exact n)))
 ;; String.charAt and every CharSequence charAt over a string's characters
 ;; (StringBuilder reads its buffer through the same check): an index outside
 ;; [0, length) is the JVM's StringIndexOutOfBoundsException with its message,
@@ -224,14 +227,25 @@
 ;; case-lambda, not `. end`: a rest-arg list allocated on every call is most of
 ;; what a one-character (subs txt i (inc i)) costs, and a parser does that per
 ;; input position.
+;; A nil s answers nil, as clojure.string's fns do (nil-punning; the JVM
+;; throws NullPointerException, a :permissive divergence). The indices are not
+;; looked at then, as (get nil k) does not look at k.
 (define jolt-subs
   (case-lambda
     ((s start)
-     (let ((s (jolt-need-string s)))
-       (jolt-substr s (jolt->idx start) (string-length s))))
+     (if (jolt-nil? s)
+         jolt-nil
+         (let ((s (jolt-need-string s)))
+           (jolt-substr s (jolt->idx start) (string-length s)))))
     ((s start end)
-     (let ((s (jolt-need-string s)))
-       (jolt-substr s (jolt->idx start) (jolt->idx end))))))
+     (if (jolt-nil? s)
+         jolt-nil
+         (let ((s (jolt-need-string s)))
+           (jolt-substr s (jolt->idx start) (jolt->idx end)))))))
+
+;; natives-array.ss supplies the backing vector of a reference array for vec
+;; and sort. Hosts without that shim take the usual seq path.
+(define ref-array-backing (lambda (coll) #f))
 
 ;; vec: a pvec from any seqable. A vector comes back as itself minus its
 ;; metadata — clojure.core/vec's (with-meta coll nil) — so it is a copy only when
@@ -250,9 +264,21 @@
            ((eq? (pvec-meta coll) jolt-nil) coll)
            (else (coll-with-meta coll jolt-nil))))
     ((string? coll) (make-pvec (list->vector (string->list coll))))
+    ;; JVM vec can share a short Object[] as its tail. Keep jolt's snapshot
+    ;; semantics by copying before make-pvec retains that tail. For longer
+    ;; arrays pv-build-trie already copies every chunk.
+    ((ref-array-backing coll)
+     => (lambda (v)
+          (make-pvec (if (fx<=? (vector-length v) pv-width) (sa-vector-copy v) v))))
     ;; a source that drives its own reduce (IReduce/IReduceInit deftype or
-    ;; reify) builds the vector by reduction, like LazilyPersistentVector.
-    ((iface-method coll "reduce" 3) (jolt-into (make-pvec (vector)) coll))
+    ;; reify) builds the vector by reduction, like LazilyPersistentVector. As
+    ;; PersistentVector.create(IReduceInit) does, the vector is the transient the
+    ;; reduction conjoined into, whatever the reduce answers: an eduction ending
+    ;; in halt-when answers the halting value, and vec still gets the elements.
+    ((iface-method coll "reduce" 3)
+     (let ((t (jolt-transient-new (make-pvec (vector)))))
+       (into-fold (lambda (acc x) (jolt-conj! acc x)) t coll)
+       (jolt-persistent! t)))
     (else (make-pvec (list->vector (seq->list coll))))))
 
 ;; The one-argument string spelling splits on the FIRST slash, except at
@@ -290,8 +316,13 @@
           (let ((ns (symbol-t-ns a)))
             (keyword (if (or (jolt-nil? ns) (not ns) (eq? ns '())) #f ns) (symbol-t-name a))))
          (else jolt-nil)))
+    ;; #f is the runtime's own "no namespace" (what keyword-t-ns and symbol-t-ns
+    ;; hold), so host callers pass it straight through, as the one-arg arm does.
     ((ns name)
-     (keyword (if (jolt-nil? ns) #f ns) (jolt-need-string name)))
+     (keyword (cond ((string? ns) ns)
+                    ((or (jolt-nil? ns) (not ns)) #f)
+                    (else (jolt-cast-throw ns "java.lang.String")))
+              (if (string? name) name (jolt-cast-throw name "java.lang.String"))))
     (args (throw-jvm (quote ArityException) "Wrong number of args passed to: keyword"))))
 
 ;; A case-lambda, not (. args): symbol is called per token by tools.reader and
@@ -335,6 +366,66 @@
        (jolt-symbol/unpooled (if (jolt-nil? ns) #f ns) nm)))
     (args (throw-jvm (quote ArityException) "Wrong number of args passed to: symbol"))))
 
+;; A 60-bit hash of every character of S, two 30-bit lanes in one pass: FNV-1a
+;; and a multiply-add. The traced path asks twice for the same text (the marker
+;; table's name, then the compile cache's path), so the last answer is kept,
+;; keyed by the string object itself; one pair, replaced whole, so a reader on
+;; another thread sees a matching pair or none.
+(define jolt-text-hash-memo (cons #f 0))
+(define (jolt-text-hash60 s)
+  (let ((m jolt-text-hash-memo))
+    (if (eq? (car m) s)
+        (cdr m)
+        (let ((h (jolt-text-hash60* s)))
+          (set! jolt-text-hash-memo (cons s h))
+          h))))
+;; A and B pass 2^29, so fx ops would raise on a 32-bit Chez (tpb32l): generic
+;; ones, which stay fixnum on a 64-bit host (every value is under 2^62) and cost
+;; about 13% on a long text. Not hasheq.ss's width ops: Gambit includes this file
+;; and has no define-width-op.
+(define (jolt-text-hash60* s)
+  (let ((n (string-length s)))
+    (let loop ((i 0) (a 2166136261) (b 7))
+      (if (fx=? i n)
+          (+ (* (bitwise-and a #x3FFFFFFF) (expt 2 30)) b)
+          (let ((c (char->integer (string-ref s i))))
+            (loop (fx+ i 1)
+                  (bitwise-and (* (bitwise-xor a c) 16777619) #xFFFFFFFF)
+                  (bitwise-and (+ (* b 31) c) #x3FFFFFFF)))))))
+;; --- per-form name frames -----------------------------------------------------
+;; While a top-level form compiles to run (compile-eval.ss jolt-analyze-emit-form,
+;; and the loaders' re-read of a form whose read minted names), every counter
+;; whose numbers reach the emitted text draws from a frame seeded from that form
+;; instead of from its process-wide counter. The same form then emits the same
+;; text however many names the process minted before it, which is what lets a
+;; compile be cached on its text. The frame lives in a thread parameter bound by
+;; parameterize, so concurrent compiles each keep their own, and a fiber's is
+;; rebound when it resumes. A thread forked during the compile inherits the
+;; parameter but not the frame: the owner slot sends it to the process counters.
+;;
+;; Slots: 0 gensym, 1 #() params, 2 read-time syntax-quote, 3 compile-time
+;; syntax-quote, 4 analyzer locals, 5 a namespace's anon fn literals (registered
+;; names, so unique per form), 6 back-end labels, 7 inline renames (both lexical,
+;; so from 0). Slot 8 is the owning thread.
+(define jolt-name-frame (make-thread-parameter #f))
+(define (make-jolt-name-frame base)
+  (let ((v (make-vector 9 0)) (q (expt 2 18)))
+    (vector-set! v 0 base)
+    (vector-set! v 1 (+ base q))
+    (vector-set! v 2 (+ base (* 2 q)))
+    (vector-set! v 3 (+ base (* 3 q)))
+    (vector-set! v 4 base)
+    (vector-set! v 5 base)
+    (vector-set! v 8 (get-thread-id))
+    v))
+;; The next number from SLOT of this thread's frame, or #f outside one.
+(define (jolt-name-frame-next! slot)
+  (let ((f (jolt-name-frame)))
+    (and f (eqv? (vector-ref f 8) (get-thread-id))
+         (let ((n (+ (vector-ref f slot) 1)))
+           (vector-set! f slot n)
+           n))))
+
 ;; gensym: per-process counter. The bump and the read are ONE step — a bare
 ;; (set! c (+ c 1)) followed by a read of c is a read-modify-write, and two
 ;; threads that interleave in it draw the same number, which is the one thing
@@ -345,9 +436,10 @@
 (define jolt-gensym-mutex (make-mutex))
 (define (jolt-gensym . prefix)
   (let ((p (if (null? prefix) "G__" (car prefix)))
-        (n (jolt-with-mutex jolt-gensym-mutex
-             (set! jolt-gensym-counter (+ jolt-gensym-counter 1))
-             jolt-gensym-counter)))
+        (n (or (jolt-name-frame-next! 0)
+               (jolt-with-mutex jolt-gensym-mutex
+                 (set! jolt-gensym-counter (+ jolt-gensym-counter 1))
+                 jolt-gensym-counter))))
     (jolt-symbol #f
                  (string-append (if (string? p) p (jolt-str-render-one p))
                                 (number->string n)))))
@@ -442,28 +534,47 @@
     ;; compared to itself, NaN included (Double.compareTo says NaN equals
     ;; itself), so interning cannot make it wrong.
     ((eq? a b) 0)
-    ((and (jolt-nil? a) (jolt-nil? b)) 0)
-    ((jolt-nil? a) -1)
+    ;; Fixnum fast path: (eq? a b) already handled equality, so two fixnums
+    ;; here are distinct and one unchecked compare answers -1 or 1.
+    ((and (fixnum? a) (fixnum? b)) (if (sa-ufx<? a b) -1 1))
+    ((jolt-nil? a) (if (jolt-nil? b) 0 -1))
     ((jolt-nil? b) 1)
-    ((and (number? a) (number? b)) (jolt-cmp3 a b))
     ((and (string? a) (string? b)) (jolt-strcmp a b))
-    ;; keywords order like symbols (Keyword.compareTo -> Symbol.compareTo)
-    ((and (keyword? a) (keyword? b))
-     (jolt-named-cmp (jolt-ns-or-f (keyword-t-ns a)) (keyword-t-name a) (jolt-ns-or-f (keyword-t-ns b)) (keyword-t-name b)))
-    ((and (jolt-symbol? a) (jolt-symbol? b))
-     (jolt-named-cmp (jolt-ns-or-f (symbol-t-ns a)) (symbol-t-name a) (jolt-ns-or-f (symbol-t-ns b)) (symbol-t-name b)))
-    ((and (boolean? a) (boolean? b)) (cond ((eq? a b) 0) ((eq? a #f) -1) (else 1)))
-    ;; Character.compareTo is the difference of the two chars
-    ((and (char? a) (char? b)) (fx- (char->integer a) (char->integer b)))
     ((and (pvec? a) (pvec? b))
-     (let ((la (pvec-count a)) (lb (pvec-count b)))
-       (if (not (= la lb))
-           (jolt-cmp3 la lb)
-           (let loop ((i 0))
-             (if (>= i la)
-                 0
-                 (let ((r (jolt-compare (pvec-nth-d a i jolt-nil) (pvec-nth-d b i jolt-nil))))
-                   (if (= r 0) (loop (+ i 1)) r)))))))
+     (let ((la (pvec-cnt a)) (lb (pvec-cnt b)))
+       (if (not (sa-ufx=? la lb))
+           (if (sa-ufx<? la lb) -1 1)
+           (let ((ta (pvec-tail a)) (tb (pvec-tail b)))
+             (if (and (sa-ufx=? la (vector-length ta))
+                      (sa-ufx=? lb (vector-length tb)))
+                 ;; tail-only vectors (all vectors <= 32 elems, e.g. juxt keys & MapEntries)
+                 (let loop ((i 0))
+                   (if (sa-ufx=? i la)
+                       0
+                       (let ((ea (sa-uvector-ref ta i)) (eb (sa-uvector-ref tb i)))
+                         (cond ((eq? ea eb) (loop (sa-ufx+ i 1)))
+                               ((and (fixnum? ea) (fixnum? eb)) (if (sa-ufx<? ea eb) -1 1))
+                               (else (let ((r (jolt-compare ea eb)))
+                                       (if (eq? r 0) (loop (sa-ufx+ i 1)) r)))))))
+                 (let loop ((i 0))
+                   (if (sa-ufx=? i la)
+                       0
+                       (let ((ea (pvec-nth-in-range a i)) (eb (pvec-nth-in-range b i)))
+                         (cond ((eq? ea eb) (loop (sa-ufx+ i 1)))
+                               ((and (fixnum? ea) (fixnum? eb)) (if (sa-ufx<? ea eb) -1 1))
+                               (else (let ((r (jolt-compare ea eb)))
+                                       (if (eq? r 0) (loop (sa-ufx+ i 1)) r))))))))))))
+    ;; keywords order like symbols (Keyword.compareTo -> Symbol.compareTo);
+    ;; keyword-t-ns is always #f or a string.
+    ((and (keyword-t? a) (keyword-t? b))
+     (jolt-named-cmp (keyword-t-ns a) (keyword-t-name a) (keyword-t-ns b) (keyword-t-name b)))
+    ((and (flonum? a) (flonum? b)) (cond ((fl< a b) -1) ((fl> a b) 1) (else 0)))
+    ((and (number? a) (number? b)) (jolt-cmp3 a b))
+    ((and (symbol-t? a) (symbol-t? b))
+     (jolt-named-cmp (jolt-ns-or-f (symbol-t-ns a)) (symbol-t-name a) (jolt-ns-or-f (symbol-t-ns b)) (symbol-t-name b)))
+    ((and (boolean? a) (boolean? b)) (if (eq? a #f) -1 1))
+    ;; Character.compareTo is the difference of the two chars
+    ((and (char? a) (char? b)) (sa-ufx- (char->integer a) (char->integer b)))
     (else (let loop ((as jolt-compare-arms))
             (cond ((null? as) (jolt-compare-miss a b))
                   (((caar as) a b) ((cdar as) a b))
@@ -576,7 +687,12 @@
                  ((jsurr? x) (jsurr-unit x))
                  ((and (number? x) (exact? x)) (truncate x))
                  (else (jolt-cast-truncate-slow x)))))
-    (if (and (>= n lo) (<= n hi)) n (jolt-cast-range-throw name x))))
+    (cond ((and (>= n lo) (<= n hi)) n)
+          ;; RT.longCast takes a Ratio through its BigInteger, so the refusal
+          ;; names the truncation; byte and short name the ratio itself
+          ((and (equal? name "long") (number? x) (exact? x) (not (integer? x)))
+           (jolt-cast-range-throw name n))
+          (else (jolt-cast-range-throw name x)))))
 ;; A fixnum is what these casts are handed almost every time they are called —
 ;; (long (.length s)), (int i) in a loop — and it is already the answer, so each
 ;; cast checks for one before entering the generic path above. That path is not
@@ -702,11 +818,16 @@
         ((and (number? x) (exact? x)) (jolt-wrap64 (truncate x)))
         ;; Flonum bounds, so the clamp is flonum-vs-flonum (the exact bounds are
         ;; bignums on every Chez); an infinity clamps through the same compares.
-        ((flonum? x) (cond ((nan? x) 0)
-                           ((>= x 9223372036854775808.0) 9223372036854775807)
-                           ((<= x -9223372036854775808.0) -9223372036854775808)
-                           (else (jolt-flonum->integer x))))
+        ((flonum? x) (jolt-unchecked-long-of-double x))
+        ;; Float.longValue() is the same clamp on the float's value; the
+        ;; generic truncate below would wrap 2^64 (an infinity) to 0.
+        ((jfloat? x) (jolt-unchecked-long-of-double (jfloat-fl x)))
         (else (jolt-wrap64 (jolt-cast-truncate-slow x)))))
+(define (jolt-unchecked-long-of-double x)
+  (cond ((nan? x) 0)
+        ((>= x 9223372036854775808.0) 9223372036854775807)
+        ((<= x -9223372036854775808.0) -9223372036854775808)
+        (else (jolt-flonum->integer x))))
 (define (jolt-unchecked-int x)
   (cond
     ((fixnum? x)
@@ -719,12 +840,14 @@
     ;; #x10FFFF rather than the JVM's 16 bits.
     ((char? x) (char->integer x))
     ((jsurr? x) (jsurr-unit x))
-    ((flonum? x)
-     ;; double->int clamps like Java; flonum bounds keep the compares cheap
-     (cond ((nan? x) 0)
-           ((>= x 2147483648.0) 2147483647)
-           ((<= x -2147483648.0) -2147483648)
-           (else (jolt-flonum->integer x))))
+    ;; double->int and float->int clamp like Java; flonum bounds keep the
+    ;; compares cheap
+    ((or (flonum? x) (jfloat? x))
+     (let ((x (if (jfloat? x) (jfloat-fl x) x)))
+       (cond ((nan? x) 0)
+             ((>= x 2147483648.0) 2147483647)
+             ((<= x -2147483648.0) -2147483648)
+             (else (jolt-flonum->integer x)))))
     (else
      (let ((i (bitwise-and (jolt-unchecked-long x) #xffffffff)))
        (if (>= i #x80000000) (- i #x100000000) i)))))
@@ -770,3 +893,24 @@
 (def-var! "clojure.core" "numerator" (jolt-ratio-part "numerator" numerator))
 (def-var! "clojure.core" "denominator" (jolt-ratio-part "denominator" denominator))
 (def-var! "clojure.core" "compare" jolt-compare)
+
+;; ---- Java whitespace and String.strip, shared with the Gambit host -----------
+;; U+001C..U+001F (the file/group/record/unit separators) are whitespace to Java but
+;; carry no Unicode White_Space property, so char-whitespace? alone misses them.
+;; U+0085 (NEL) has White_Space but is a control character to Java, so it's out.
+;; Character/isWhitespace uses this too.
+(define (java-whitespace? c)
+  (let ((cp (char->integer c)))
+    (cond ((or (fx=? cp #xA0) (fx=? cp #x2007) (fx=? cp #x202F) (fx=? cp #x85)) #f)
+          ((and (fx>=? cp #x1C) (fx<=? cp #x1F)) #t)
+          (else (char-whitespace? c)))))
+;; String.strip / stripLeading / stripTrailing: Java whitespace off either end.
+(define (str-strip s left? right?)
+  (let ((len (string-length s)))
+    (let scan-l ((i 0))
+      (cond ((fx=? i len) "")
+            ((and left? (java-whitespace? (string-ref s i))) (scan-l (fx+ i 1)))
+            (else (let scan-r ((j (fx- len 1)))
+                    (if (and right? (fx>? j i) (java-whitespace? (string-ref s j)))
+                        (scan-r (fx- j 1))
+                        (substring s i (fx+ j 1)))))))))

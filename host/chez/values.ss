@@ -110,8 +110,10 @@
 ;; wrong-arity use raises exactly what it raised before.
 ;;
 ;; An arm that uses its operand twice binds it first (jolt-truthy? below), so the
-;; argument expression is still evaluated exactly once; the binding is hygienic
-;; and cannot capture. The single-use arms splice the expression directly.
+;; argument expression is still evaluated exactly once. The operand is the
+;; binding's init, evaluated outside its scope, so it cannot be captured even on
+;; Gambit, whose syntax-rules is not hygienic. The single-use arms splice the
+;; expression directly.
 (define (jolt-nil?-fn x) (jolt-nil-t? x))
 (define-syntax jolt-nil?
   (syntax-rules ()
@@ -239,6 +241,13 @@
   (fields (immutable desc) (immutable ext) (mutable hasheq) (mutable meta))
   (nongenerative chez-jrec-v6))
 
+;; transient collection wrapper (transients.ss): defined here so jolt-transient?
+;; is open-coded in collections.ss (jolt-get-dispatch) and seq.ss without a
+;; forward-reference call.
+(define-record-type jolt-transient
+  (fields kind (mutable buf) (mutable n) (mutable active) (mutable ord))
+  (nongenerative jolt-transient-v3))
+
 ;; --- the exit-only-cleanup marker --------------------------------------------
 ;; A fiber park is a continuation escape that is NOT an exit — the computation
 ;; resumes where it left off. try/finally lowers to dynamic-wind, so its
@@ -247,7 +256,7 @@
 ;; held.
 ;;
 ;; This procedure is the MARK that says so. The back end emits it as the `in`
-;; thunk of every finally's dynamic-wind (backend_scheme.clj emit-try), and a
+;; thunk of every finally's dynamic-wind (backend_scheme/sentinel.clj emit-standard-try), and a
 ;; park drops exactly the winders whose `in` is eq? to it before escaping
 ;; (fibers.ss jolt-park-winders), so those after-thunks never run on a park.
 ;; The identity is the whole mechanism, so it must stay ONE shared top-level
@@ -285,16 +294,10 @@
 
 ;; --- keywords: interned so identity works; optional namespace ----------------
 (define-record-type keyword-t (fields ns name khash) (nongenerative keyword-v1))
-(define keyword-table (make-hashtable string-hash string=?))
-;; The common no-ns keyword is interned in a table keyed by NAME directly, so a
-;; lookup of an already-interned :kw (the hot case — every (:kw x), map literal,
-;; keyword arg) is one hashtable-ref with NO allocation. The ns table keeps the
-;; combined key. Both share the keyword-t khash (equal-hash of the combined key),
-;; so hash values are unchanged.
-(define keyword-table-bare (make-hashtable string-hash string=?))
-;; NUL separator can't occur in a keyword ns/name, so the intern key is
-;; unambiguous (a "/" separator would collide ns="a" name="b/c" with ns="a/b").
-(define (keyword-intern-key ns name) (string-append (or ns "") "\x0;" name))
+;; Grow-only open-addressed tables holding keyword-t directly, split into bare
+;; (ns = #f) and namespaced (ns is a string) tables so neither hit path
+;; allocates (no combined "ns\0name" string-append) and neither takes a lock.
+;;
 ;; Interning has to be ATOMIC, and for a harder reason than the other side-tables
 ;; in the runtime: keyword equality IS identity (jolt=2-base answers keywords with
 ;; eq?, which is what makes (:k m) a pointer compare). Two threads racing the same
@@ -304,28 +307,207 @@
 ;; check and answered nil. 8 threads interning 4000 fresh names split 64 of them,
 ;; and (get {:kw-0 42} :kw-0) across the split came back nil.
 ;;
-;; Double-checked, exactly like rt.ss's jolt-var and for the same reasons. These
-;; are STRONG hashtables, so an unlocked single-key read walks consistent
-;; structure and the worst it can observe is a stale miss; the miss re-checks
-;; under the lock. So the hot path — every keyword after the first — is the same
-;; bare hashtable-ref it was, and only a first-ever intern pays the mutex.
+;; Concurrency: all writes (inserts and doublings) are serialized under
+;; keyword-table-mu, publish every new keyword-t or resized backing vector behind
+;; memory-order-release, and never delete or overwrite an occupied slot. Unlocked
+;; readers snapshot the current vector and walk linear probes: a hit returns the
+;; canonical keyword-t (valid even against an older snapshot, since keywords are
+;; immortal); a miss (#f slot) re-checks under keyword-table-mu against the
+;; current vector before creating and publishing a new keyword-t.
 ;; The lock is a leaf: compute-keyword-hasheq is pure arithmetic.
 (define keyword-table-mu (make-mutex))
+(define keyword-vec-bare (make-vector 1024 #f))
+(define keyword-cnt-bare 0)
+(define keyword-vec-ns (make-vector 256 #f))
+(define keyword-cnt-ns 0)
+
+;; Portable 28-bit string hash (stays inside 30-bit signed fixnums on 32-bit
+;; hosts: (h & #x3FFFFF) << 5 + h <= #x17FFFFDF < 2^29, and char <= #x10FFFF).
+;; Cold helpers (resize / lookup) share these; the hot path in `keyword`
+;; inlines the loop directly so neither bare nor namespaced hits pay any
+;; out-of-line Scheme calls.
+(define (kw-str-hash s seed)
+  (let ((n (string-length s)))
+    (let loop ((i 0) (h seed))
+      (if (sa-ufx<? i n)
+          (let ((h1 (sa-ufx+ (sa-ufxsll (sa-ufxand h #x3FFFFF) 5) h)))
+            (loop (sa-ufx+ i 1)
+                  (sa-ufxand (sa-ufxxor h1 (char->integer (sa-ustring-ref s i))) #x0FFFFFFF)))
+          h))))
+(define (kw-hash-bare name)
+  (let ((h (kw-str-hash name 5381)))
+    (sa-ufxxor h (sa-ufxsra h 14))))
+(define (kw-hash-ns ns name)
+  (let* ((h0 (kw-str-hash ns 5381))
+         (h (kw-str-hash name (sa-ufxand (sa-ufxxor (sa-ufx+ h0 1) #x5A5A5A5) #x0FFFFFFF))))
+    (sa-ufxxor h (sa-ufxsra h 14))))
+(define (kw-probe-bare vec name h)
+  (let ((mask (sa-ufx- (vector-length vec) 1))
+        (nlen (string-length name)))
+    (let loop ((idx (sa-ufxand h mask)))
+      (let ((kw (sa-uvector-ref vec idx)))
+        (cond ((not kw) #f)
+              ((let ((kn (keyword-t-name kw)))
+                 (or (eq? kn name)
+                     (and (sa-ufx=? (string-length kn) nlen) (string=? kn name))))
+               kw)
+              (else (loop (sa-ufxand (sa-ufx+ idx 1) mask))))))))
+(define (kw-probe-ns vec ns name h)
+  (let ((mask (sa-ufx- (vector-length vec) 1))
+        (nslen (string-length ns))
+        (nlen (string-length name)))
+    (let loop ((idx (sa-ufxand h mask)))
+      (let ((kw (sa-uvector-ref vec idx)))
+        (cond ((not kw) #f)
+              ((and (let ((kn (keyword-t-name kw)))
+                      (or (eq? kn name)
+                          (and (sa-ufx=? (string-length kn) nlen) (string=? kn name))))
+                    (let ((kns (keyword-t-ns kw)))
+                      (or (eq? kns ns)
+                          (and (sa-ufx=? (string-length kns) nslen) (string=? kns ns)))))
+               kw)
+              (else (loop (sa-ufxand (sa-ufx+ idx 1) mask))))))))
+(define (kw-table-put-bare! kw h)
+  (let* ((vec keyword-vec-bare)
+         (cap (vector-length vec))
+         (cnt (fx+ keyword-cnt-bare 1)))
+    (if (fx>=? (fx* cnt 2) cap)
+        (let* ((ncap (fx* cap 2))
+               (nmask (fx- ncap 1))
+               (nvec (make-vector ncap #f)))
+          (let copy ((i 0))
+            (when (fx<? i cap)
+              (let ((old (vector-ref vec i)))
+                (when old
+                  (let ins ((idx (fxand (kw-hash-bare (keyword-t-name old)) nmask)))
+                    (if (vector-ref nvec idx)
+                        (ins (fxand (fx+ idx 1) nmask))
+                        (vector-set! nvec idx old)))))
+              (copy (fx+ i 1))))
+          (let ins ((idx (fxand h nmask)))
+            (if (vector-ref nvec idx)
+                (ins (fxand (fx+ idx 1) nmask))
+                (vector-set! nvec idx kw)))
+          (set! keyword-cnt-bare cnt)
+          (memory-order-release)
+          (set! keyword-vec-bare nvec))
+        (let ((mask (fx- cap 1)))
+          (let ins ((idx (fxand h mask)))
+            (if (vector-ref vec idx)
+                (ins (fxand (fx+ idx 1) mask))
+                (begin
+                  (set! keyword-cnt-bare cnt)
+                  (memory-order-release)
+                  (vector-set! vec idx kw))))))))
+(define (kw-table-put-ns! kw h)
+  (let* ((vec keyword-vec-ns)
+         (cap (vector-length vec))
+         (cnt (fx+ keyword-cnt-ns 1)))
+    (if (fx>=? (fx* cnt 2) cap)
+        (let* ((ncap (fx* cap 2))
+               (nmask (fx- ncap 1))
+               (nvec (make-vector ncap #f)))
+          (let copy ((i 0))
+            (when (fx<? i cap)
+              (let ((old (vector-ref vec i)))
+                (when old
+                  (let ins ((idx (fxand (kw-hash-ns (keyword-t-ns old) (keyword-t-name old)) nmask)))
+                    (if (vector-ref nvec idx)
+                        (ins (fxand (fx+ idx 1) nmask))
+                        (vector-set! nvec idx old)))))
+              (copy (fx+ i 1))))
+          (let ins ((idx (fxand h nmask)))
+            (if (vector-ref nvec idx)
+                (ins (fxand (fx+ idx 1) nmask))
+                (vector-set! nvec idx kw)))
+          (set! keyword-cnt-ns cnt)
+          (memory-order-release)
+          (set! keyword-vec-ns nvec))
+        (let ((mask (fx- cap 1)))
+          (let ins ((idx (fxand h mask)))
+            (if (vector-ref vec idx)
+                (ins (fxand (fx+ idx 1) mask))
+                (begin
+                  (set! keyword-cnt-ns cnt)
+                  (memory-order-release)
+                  (vector-set! vec idx kw))))))))
+(define (keyword-intern-ns-slow ns name h)
+  (jolt-with-mutex keyword-table-mu
+    (or (kw-probe-ns keyword-vec-ns ns name h)
+        (let ((kw (make-keyword-t ns name (compute-keyword-hasheq ns name))))
+          (kw-table-put-ns! kw h)
+          kw))))
+(define (keyword-intern-bare-slow name h)
+  (jolt-with-mutex keyword-table-mu
+    (or (kw-probe-bare keyword-vec-bare name h)
+        (let ((kw (make-keyword-t #f name (compute-keyword-hasheq #f name))))
+          (kw-table-put-bare! kw h)
+          kw))))
+(define (keyword-lookup ns name)
+  (if ns
+      (kw-probe-ns keyword-vec-ns ns name (kw-hash-ns ns name))
+      (kw-probe-bare keyword-vec-bare name (kw-hash-bare name))))
+(define (keyword-intern-entries)
+  (jolt-with-mutex keyword-table-mu
+    (let ((acc '()))
+      (define (gather-vec vec)
+        (let ((n (vector-length vec)))
+          (let loop ((i 0))
+            (when (fx<? i n)
+              (let ((kw (vector-ref vec i)))
+                (when kw (set! acc (cons kw acc))))
+              (loop (fx+ i 1))))))
+      (gather-vec keyword-vec-bare)
+      (gather-vec keyword-vec-ns)
+      acc)))
 (define (keyword ns name)
   (if ns
-      (let ((k (keyword-intern-key ns name)))
-        (or (hashtable-ref keyword-table k #f)
-            (jolt-with-mutex keyword-table-mu
-              (or (hashtable-ref keyword-table k #f)
-                  (let ((kw (make-keyword-t ns name (compute-keyword-hasheq ns name))))
-                    (hashtable-set! keyword-table k kw)
-                    kw)))))
-      (or (hashtable-ref keyword-table-bare name #f)
-          (jolt-with-mutex keyword-table-mu
-            (or (hashtable-ref keyword-table-bare name #f)
-                (let ((kw (make-keyword-t #f name (compute-keyword-hasheq #f name))))
-                  (hashtable-set! keyword-table-bare name kw)
-                  kw))))))
+      (let* ((nslen (string-length ns))
+             (nlen (string-length name))
+             (h (let loop ((i 0) (acc 5381))
+                  (if (sa-ufx<? i nslen)
+                      (loop (sa-ufx+ i 1)
+                            (sa-ufxand (sa-ufxxor (sa-ufx+ (sa-ufxsll (sa-ufxand acc #x3FFFFF) 5) acc)
+                                                  (char->integer (sa-ustring-ref ns i)))
+                                       #x0FFFFFFF))
+                      (let loop2 ((j 0) (acc (sa-ufxand (sa-ufxxor (sa-ufx+ acc 1) #x5A5A5A5) #x0FFFFFFF)))
+                        (if (sa-ufx<? j nlen)
+                            (loop2 (sa-ufx+ j 1)
+                                   (sa-ufxand (sa-ufxxor (sa-ufx+ (sa-ufxsll (sa-ufxand acc #x3FFFFF) 5) acc)
+                                                         (char->integer (sa-ustring-ref name j)))
+                                              #x0FFFFFFF))
+                            (sa-ufxxor acc (sa-ufxsra acc 14)))))))
+             (vec keyword-vec-ns)
+             (mask (sa-ufx- (vector-length vec) 1)))
+        (let probe ((idx (sa-ufxand h mask)))
+          (let ((kw (sa-uvector-ref vec idx)))
+            (cond ((not kw) (keyword-intern-ns-slow ns name h))
+                  ((and (let ((kn (keyword-t-name kw)))
+                          (or (eq? kn name)
+                              (and (sa-ufx=? (string-length kn) nlen) (string=? kn name))))
+                        (let ((kns (keyword-t-ns kw)))
+                          (or (eq? kns ns)
+                              (and (sa-ufx=? (string-length kns) nslen) (string=? kns ns)))))
+                   kw)
+                  (else (probe (sa-ufxand (sa-ufx+ idx 1) mask)))))))
+      (let* ((nlen (string-length name))
+             (h (let loop ((j 0) (acc 5381))
+                  (if (sa-ufx<? j nlen)
+                      (loop (sa-ufx+ j 1)
+                            (sa-ufxand (sa-ufxxor (sa-ufx+ (sa-ufxsll (sa-ufxand acc #x3FFFFF) 5) acc)
+                                                  (char->integer (sa-ustring-ref name j)))
+                                       #x0FFFFFFF))
+                      (sa-ufxxor acc (sa-ufxsra acc 14)))))
+             (vec keyword-vec-bare)
+             (mask (sa-ufx- (vector-length vec) 1)))
+        (let probe ((idx (sa-ufxand h mask)))
+          (let ((kw (sa-uvector-ref vec idx)))
+            (cond ((not kw) (keyword-intern-bare-slow name h))
+                  ((let ((kn (keyword-t-name kw)))
+                     (or (eq? kn name)
+                         (and (sa-ufx=? (string-length kn) nlen) (string=? kn name))))
+                   kw)
+                  (else (probe (sa-ufxand (sa-ufx+ idx 1) mask)))))))))
 (define (keyword? x) (keyword-t? x))
 
 ;; --- symbols: ns + name + meta; NOT interned (meta varies), = by ns/name ------
@@ -550,9 +732,11 @@
          (cons 1 2.5) (cons #t (keyword #f "a")) (cons #\a "a") (cons 0 #f)
          (cons (expt 2 70) (expt 2 71)) (cons 1/2 1/3) (cons #\a #\b) (cons #t #f)
          ;; jolt's own collection types, now answered ahead of the walk. All
-         ;; THREE that jolt=2 hoists must be probed — a hoisted type missing from
+         ;; pairs that jolt=2 hoists must be probed — a hoisted type missing from
          ;; here is one whose arms register happily and are then silently dead.
          (cons (jolt-vector 1) (jolt-vector 2))
+         (cons (make-jolt-lazyseq (lambda () jolt-nil) jolt-nil #f jolt-nil)
+               (make-jolt-lazyseq (lambda () jolt-nil) jolt-nil #f jolt-nil))
          (cons (jolt-hash-map (keyword #f "a") 1) (jolt-hash-map (keyword #f "a") 2))
          (cons (jolt-hash-set 1) (jolt-hash-set 2))
          ;; ...and each of the three against a base scalar, either order
@@ -566,7 +750,39 @@
    ;; two jrecs (jolt=2's jrec-pair=? clause). records.ss builds the probe after
    ;; the earliest arms register; those are checked by the dispatch-caches unit
    ;; row after boot instead (probe-if-available).
-   (probe-if-available (lambda () (cons jrec-fast-type-probe jrec-fast-type-probe)))))
+   (probe-if-available (lambda () (cons jrec-fast-type-probe jrec-fast-type-probe)))
+   ;; two classes, and a class against a base scalar either way (jolt=2's class
+   ;; clauses). Built once class-model.ss has installed the predicate; the arms
+   ;; registered before that are checked by the dispatch-caches unit row.
+   (class-value-eq-probes)
+   ;; two vars (jolt=2's var clause), once rt.ss has installed the predicate
+   (var-value-eq-probes)))
+;; Is x a var? #f until rt.ss, which defines var cells after this file, installs
+;; var-cell? and the ns/name equality (vars.ss's rule) here
+;; (jolt-var-value-install!), with two cells for the probes, so jolt=2 answers
+;; a pair of vars ahead of its arm walk. Arms that registered before the install
+;; are checked against the new probes then.
+(define jolt-var-value? (lambda (x) #f))
+(define jolt-var=? (lambda (a b) #f))
+(define jolt-var-probe-values '())
+(define (var-value-eq-probes)
+  (let ((vs jolt-var-probe-values))
+    (if (null? vs) '() (list (cons (car vs) (cadr vs))))))
+(define (jolt-var-value-install! pred same? a b)
+  (set! jolt-var-probe-values (list a b))
+  (set! jolt-var=? same?)
+  (set! jolt-var-value? pred)
+  (for-each (lambda (arm)
+              (reject-fast-type-claim! 'jolt-var-value-install!
+                                       (lambda (p) ((car arm) (car p) (cdr p)))
+                                       (var-value-eq-probes) "the jolt=2 var clause"))
+            jolt-eq-arms))
+(define (class-value-eq-probes)
+  (let ((cs jolt-class-probe-values))
+    (if (null? cs)
+        '()
+        (let ((a (car cs)) (b (cadr cs)))
+          (list (cons a b) (cons a "s") (cons 0 b) (cons a car) (cons cdr b))))))
 (define (eq-arm-reject-fast-type! who pred)
   (reject-fast-type-claim! who
                            (lambda (probe) (pred (car probe) (cdr probe)))
@@ -580,6 +796,18 @@
 (define (register-eq-arm-last! pred handler)
   (eq-arm-reject-fast-type! 'register-eq-arm-last! pred)
   (set! jolt-eq-arms (append jolt-eq-arms (list (cons pred handler)))))
+;; Is x a java.lang.Class value? #f until class-model.ss, which loads after
+;; this file, installs its jclass? here (jolt-class-value-install!). jolt=2 and
+;; jolt-hash answer a class ahead of their arm walks through it.
+;; The two classes the fast-path probes use come with the predicate, so this file
+;; never looks a class up itself.
+(define jolt-class-value? (lambda (x) #f))
+(define jolt-class-compare (lambda (c x) 'walk))
+(define jolt-class-probe-values '())
+(define (jolt-class-value-install! pred compare a b)
+  (set! jolt-class-probe-values (list a b))
+  (set! jolt-class-compare compare)
+  (set! jolt-class-value? pred))
 (define (jolt=2-base a b)
   (cond
     ((and (jolt-nil? a) (jolt-nil? b)) #t)
@@ -677,10 +905,18 @@
         ((and (pvec? a) (pvec? b)) (jolt-coll=? a b))
         ((and (pmap? a) (pmap? b)) (jolt-coll=? a b))
         ((and (pset? a) (pset? b)) (jolt-coll=? a b))
+        ;; Lazy group keys compare by sequence contents (see eq-fast-probes).
+        ((and (jolt-lazyseq? a) (jolt-lazyseq? b)) (seq=? a b))
         ;; fn equality is identity (the eq? clause above already answered the
         ;; EQUAL case); answering the unequal case here keeps a fn-keyed map's
         ;; bucket scan off the arm walk. The pair is in eq-fast-probes.
         ((and (procedure? a) (procedure? b)) #f)
+        ;; two vars: the same ns and name (vars.ss). Every binding frame is a
+        ;; map keyed by vars, so without this an unequal pair paid the arm walk
+        ;; in every (binding ...) and in every frame a dynamic read looked
+        ;; through (44x a keyword compare). The pair is in eq-fast-probes once
+        ;; rt.ss installs the predicate.
+        ((and (jolt-var-value? a) (jolt-var-value? b)) (jolt-var=? a b))
         ;; two deftype/record values: the record arm's own decision, answered
         ;; ahead of the walk it sat at the end of (records-coll.ss jrec-equiv=?,
         ;; loads later — runtime forward ref). The pair is in eq-fast-probes.
@@ -733,10 +969,26 @@
                ((and (char? a) (char? b)) (char=? a b))
                ((and (boolean? a) (boolean? b)) (eq? a b))
                (else #f)))
-        (else (let loop ((as jolt-eq-arms))
-                (cond ((null? as) (jolt=2-base a b)) 
-                      (((caar as) a b) ((cdar as) a b)) 
-                      (else (loop (cdr as))))))))
+        ;; Two classes, by class-model.ss's rule (by name; a retired one only to
+        ;; itself), and a class against a base scalar, never equal (Class.equals
+        ;; is identity). A class sat behind ~28 arms, more per library loaded, so
+        ;; (= Long Double) cost 373 ns where the JVM takes 9, and a handler table
+        ;; keyed by class (Fressian's writer, a multimethod's) paid it per entry.
+        ;; jolt-class-value? answers #f until class-model.ss installs jclass?, so
+        ;; jolt=2 can run during boot, before classes exist. jolt-class-compare
+        ;; (class-model.ss jclass-compare) gives the class arms' answer for a
+        ;; class against another class, a procedure or a base scalar, and 'walk
+        ;; for anything else. Those pairs are in eq-fast-probes.
+        ((jolt-class-value? a) (let ((r (jolt-class-compare a b)))
+                                 (if (eq? r 'walk) (jolt=2-walk a b) r)))
+        ((jolt-class-value? b) (let ((r (jolt-class-compare b a)))
+                                 (if (eq? r 'walk) (jolt=2-walk a b) r)))
+        (else (jolt=2-walk a b))))
+(define (jolt=2-walk a b)
+  (let loop ((as jolt-eq-arms))
+    (cond ((null? as) (jolt=2-base a b))
+          (((caar as) a b) ((cdar as) a b))
+          (else (loop (cdr as))))))
 ;; the scalar kinds whose equality the JVM decides by kind: nil, Number, Keyword,
 ;; Symbol, String, Character, Boolean. Records, host types and collections are
 ;; NOT here — those are what the arm registry exists for.
@@ -770,7 +1022,9 @@
    ;; a jrec answers via its hasheq slot ahead of the walk. records.ss loads
    ;; after several arm registrants, and a probe that cannot be built is one
    ;; those registrations are not checked against (probe-if-available).
-   (probe-if-available (lambda () jrec-fast-type-probe))))
+   (probe-if-available (lambda () jrec-fast-type-probe))
+   ;; a class (jolt-hash's class clause)
+   (map car (class-value-eq-probes))))
 (define (hash-arm-reject-fast-type! who pred)
   (reject-fast-type-claim! who pred (hash-fast-probes) "the jolt-hash fast path"))
 (define jolt-hash-arms '())
@@ -824,6 +1078,10 @@
         ;; jrec: hasheq slot read, slow-path dispatch on 0 (records-coll.ss,
         ;; loads later — runtime forward ref like the collection clauses).
         ((jrec? x) (jrec-hasheq-fast x))
+        ;; a class: its name's hash (class-model.ss jclass-hash), ahead of the
+        ;; ~28 arms it used to sit behind (see the class clause in jolt=2). In
+        ;; hash-fast-probes, so no arm may claim one.
+        ((jolt-class-value? x) (jclass-hash x))
         (else (let loop ((as jolt-hash-arms))
                 (cond ((null? as) (jolt-hash-base x))
                       (((caar as) x) ((cdar as) x))
@@ -839,3 +1097,38 @@
   (fields name dispatch-fn methods default hierarchy prefers
           cache (mutable cache-epoch) (mutable cache-hier) (mutable icache))
   (nongenerative jolt-multifn-v3))
+
+;; --- unit line bases ----------------------------------------------------------
+;; A form compiled on the runtime load path emits its lines relative to the
+;; line it starts on (jolt.backend-scheme.session *unit-line-base*), so its text
+;; does not change when an edit above it moves it. jolt-emit-line-base is that
+;; line while the back end emits it (jolt.host/emit-line-base); the loaded code
+;; reads jolt-unit-line-base back as it runs, which the load binds around the
+;; unit (compile-eval.ss) or, in a namespace cache file that replays the units,
+;; sets with a statement written ahead of each one.
+(define jolt-emit-line-base (make-thread-parameter #f))
+(define jolt-unit-line-base (make-thread-parameter #f))
+;; A cache file's (jolt-unit-line-base-set! N) statements replace the base for
+;; the units after them, so whatever loads one must give them a frame to set it
+;; in, or the base outlives the file and the caller's own relative lines resolve
+;; against it. with-unit-line-base-frame is that frame, and a set outside one
+;; raises instead of leaking.
+(define jolt-unit-line-frame (make-thread-parameter #f))
+(define-syntax with-unit-line-base-frame
+  (syntax-rules ()
+    ((_ body ...) (parameterize ((jolt-unit-line-base (jolt-unit-line-base))
+                                 (jolt-unit-line-frame #t))
+                    body ...))))
+(define (jolt-unit-line-base-set! b)
+  (unless (jolt-unit-line-frame)
+    (error 'jolt-unit-line-base-set! "no line-base frame open (with-unit-line-base-frame)" b))
+  (jolt-unit-line-base b))
+;; A relative line in the text is the offset plus this flag (2^40, past any
+;; real line), so a reader can tell it from an absolute one; jolt-unit-line
+;; resolves it against the base bound as the unit runs.
+(define jolt-line-rel-flag 1099511627776)
+(define (jolt-unit-line-rel? l) (and (fixnum? l) (>= l jolt-line-rel-flag)))
+(define (jolt-unit-line l)
+  (if (jolt-unit-line-rel? l)
+      (+ (or (jolt-unit-line-base) 0) (- l jolt-line-rel-flag))
+      l))

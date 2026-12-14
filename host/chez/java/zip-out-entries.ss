@@ -219,6 +219,31 @@
           (zipout-entries-set! st (cons x (zipout-entries st)))
           (zipout-write-loc! z x))))))
 
+;; Not ZipOutputStream API: ZipFileSystem's copy of an entry nobody changed,
+;; its compressed bytes RAW written as they are under its own method, sizes and
+;; CRC (set on E), with no inflate and deflate in between. The zip filesystem's
+;; write-back (zipfs.ss) uses it. SRC-FLAG is the entry's general purpose flag
+;; in the archive it comes from: its compression option bits (1-2, the level a
+;; DEFLATED entry was made at) go with the bytes they describe, as the JDK's
+;; copy keeps them. Not bit 3: the sizes go in this local header, with no data
+;; descriptor after the bytes. Bit 11, UTF-8 names, is this writer's own.
+(define zip-raw-copy-flag-bits #x6)
+(define (zipout-put-raw-entry! self z e raw src-flag)
+  (let ((st (zipout-of z)) (ent (zentry-of e)))
+    (zipout-ensure-open z)
+    (when (zipout-current st) (zipout-close-entry! self z))
+    (when (= (zentry-xdostime ent) -1)
+      (zentry-set-time! ent (now-millis)))
+    (when (hashtable-ref (zipout-names st) (zentry-name ent) #f)
+      (zip-throw "java.util.zip.ZipException" (string-append "duplicate entry: " (zentry-name ent))))
+    (hashtable-set! (zipout-names st) (zentry-name ent) #t)
+    (let ((x (cons ent (cons (bitwise-ior (bitwise-and src-flag zip-raw-copy-flag-bits)
+                                          (if (zipout-coder st) 0 zip-use-utf8))
+                             (zipout-written st)))))
+      (zipout-entries-set! st (cons x (zipout-entries st)))
+      (zipout-write-loc! z x)
+      (zipout-write! z raw))))
+
 ;; closeEntry (lines 249-306).
 (define (zipout-close-entry! self z)
   (let ((st (zipout-of z)))
@@ -320,10 +345,10 @@
     (throw-jvm 'IllegalArgumentException (string-append "No matching ctor found for class " fqn)))
   (unless (<= 1 (length args) 2) (no-ctor))
   (let* ((out (let ((x (car args)))
-                (if (zout-out-fits? x) x (zip-class-cast x "java.io.OutputStream"))))
+                (if (zout-out-fits? x) x (zip-ctor-class-cast x "java.io.OutputStream"))))
          (cs (if (pair? (cdr args))
                  (let ((c (cadr args)))
-                   (if (or (jolt-nil? c) (zip-charset? c)) c (zip-class-cast c "java.nio.charset.Charset")))
+                   (if (or (jolt-nil? c) (zip-charset? c)) c (zip-ctor-class-cast c "java.nio.charset.Charset")))
                  #f)))
     (when (jolt-nil? out) (zip-throw "java.lang.NullPointerException" #f))
     (when (and cs (jolt-nil? cs)) (zip-throw "java.lang.NullPointerException" "charset is null"))

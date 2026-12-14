@@ -145,6 +145,14 @@
 ;;                      vectors, and a small map keyed on records scans with =.
 ;;                      The reference is = on two equal vectors (6.8 -> 1.36).
 ;;
+;;   record-hash        hash of a fresh record mixed every entry's key and value
+;;                      hash per call, outside fixnums; the reference is the same
+;;                      sixteen keys and values hashed as a fresh vector.
+;;
+;;   apply-fixed        (apply f v) walked v as a seq and consed an argument
+;;   apply-variadic     list before calling f; a variadic got a copy as its rest.
+;;                      The references spread v by hand, and fold it with reduce.
+;;
 ;;   record-count       a plain defrecord (one declaring none of the collection
 ;;   record-contains    methods) against the array map holding the same three
 ;;   record-reduce-kv   entries. Every one of these walked the host's whole arm
@@ -319,6 +327,34 @@
 ;;                      values, so one cycling through five or more (rewrite-clj's
 ;;                      parse-next*) missed every call and hashed into the methods
 ;;                      table; it keeps eight (multimethods.ss mm-resolve).
+;;
+;;   region-matches     (.regionMatches ^String s true 0 o 0 n) went through the
+;;                      generic string-method dispatch and copied both regions
+;;                      with substring before comparing (~0.4 us, 336 B), against
+;;                      ~0.07 us for .equalsIgnoreCase on the same chars; it has a
+;;                      direct form now and compares in place.
+;;
+;;   aget-untyped       (aget a i) on an unhinted byte array reached the element
+;;                      through jolt-nth's array arm, then na-idx, ja-ref and
+;;                      ja-check: three calls per element, 2.1-2.45x the ^bytes
+;;                      scan. jolt-nth reads a byte or long array at an in-range
+;;                      fixnum index itself now (~1.25x; the hinted loop reads
+;;                      the backing with no call at all).
+;;
+;;   lib-instance-miss  once any library registered an instance check (jolt.socket,
+;;   array-instance-miss jolt.time, core.async), every instance? miss called into
+;;                      it, so the site never cached: (instance? String 1) 18x a
+;;                      hit, and a miss on a byte array or (Object.), which had no
+;;                      per-kind key either, ~90x and 128-160 B. The runtime's own
+;;                      values are never a library's now, and arrays and a bare
+;;                      Object are keyed (1.0, and ~1.2 now that a primitive
+;;                      array's kind is read at the site).
+;;
+;;   array-instance-hit (instance? java.io.Serializable bytes) built the array's
+;;                      class name and walked the class graph on every call,
+;;                      ~4x a String hit. The site reads a primitive array's kind
+;;                      inline, as it does a String's, so the two cost the same
+;;                      (~1.3).
 ;;
 (ns fastpath-ratio-test
   (:require [clojure.string :as str]))
@@ -617,6 +653,11 @@
 (def ^:private eq-rec-b (->EqRec 7))
 (def ^:private eq-vec-a [7])
 (def ^:private eq-vec-b [7])
+;; an eight-field record built fresh for each hash (a record keeps its hash once
+;; asked), and a fixed-arity fn and a vector of its arguments for the apply arms
+(defrecord HashRec [a b c d e f g h])
+(defn- apply-f8 [a b c d e f g h] a)
+(def ^:private apply-args [1 2 3 4 5 6 7 8])
 ;; a plain record and the map holding the same entries, for the record-* arms
 (defrecord PlainRec [x y z])
 (def ^:private plain-rec (->PlainRec 1 2 3))
@@ -657,6 +698,7 @@
 (def ^:private gate-sb (doto (StringBuilder.) (.append "token")))
 (def ^:private gate-str "abcdefgh")
 (def ^:private gate-n 1000000)
+(def ^:private gate-region "Keep-Alive")
 (defrecord GateMetaRec [a b])
 (def ^:private gate-meta-rec (->GateMetaRec 1 2))
 (def ^:private gate-meta-vec [1 2])
@@ -666,6 +708,17 @@
 (defmethod gate-mm :d [_] 4) (defmethod gate-mm :e [_] 5) (defmethod gate-mm :f [_] 6)
 (def ^:private gate-mm-one [:a :a :a :a :a :a])
 (def ^:private gate-mm-six [:a :b :c :d :e :f])
+
+;; aget-untyped's two scans of one byte array, and lib-instance-miss's receivers
+(def ^:private ^bytes gate-scan-bytes (.getBytes (apply str (repeat 115 "a")) "UTF-8"))
+(def ^:private gate-scan-untyped gate-scan-bytes)
+(defn- gate-scan-hinted [^bytes b]
+  (loop [i 0 c 0] (if (< i (alength b)) (recur (inc i) (if (= 13 (aget b i)) (inc c) c)) c)))
+(defn- gate-scan-unhinted [b]
+  (loop [i 0 c 0] (if (< i (alength b)) (recur (inc i) (if (= 13 (aget b i)) (inc c) c)) c)))
+(def ^:private gate-inst-s "x")
+(def ^:private gate-inst-n 1)
+(def ^:private gate-inst-bytes (byte-array 1))
 
 (defn -main [& _]
   (spit src-path source-text)
@@ -843,6 +896,28 @@
           #(dotimes [_ dispatch-n] (= eq-rec-a eq-rec-b))
           2.5)
 
+  ;; Hashing a fresh record costs about what hashing a fresh vector of its keys
+  ;; and values does. 0.92 (macOS arm64), and 1.73 before a record type kept
+  ;; the key half of each entry's hash and the mix stayed in fixnums (v0.8.34).
+  (judge! "record-hash"
+          #(dotimes [i 20000] (hash [:a i :b 2 :c 3 :d 4 :e 5 :f 6 :g 7 :h 8]))
+          #(dotimes [i 20000] (hash (->HashRec i 2 3 4 5 6 7 8)))
+          1.3)
+  ;; (apply f v) of a fixed-arity f costs about what spreading v by hand does.
+  ;; 1.6, and 5.1 when apply walked v as a seq and built an argument list.
+  (judge! "apply-fixed"
+          #(dotimes [_ dispatch-n]
+             (let [v apply-args]
+               (apply-f8 (nth v 0) (nth v 1) (nth v 2) (nth v 3) (nth v 4) (nth v 5) (nth v 6) (nth v 7))))
+          #(dotimes [_ dispatch-n] (apply apply-f8 apply-args))
+          2.8)
+  ;; (apply + v) costs about what (reduce + v) does: a variadic gets v's seq as
+  ;; its rest, as RestFn.applyTo hands it. 1.5, and 4.0 with a copied list.
+  (judge! "apply-variadic"
+          #(dotimes [_ dispatch-n] (reduce + apply-args))
+          #(dotimes [_ dispatch-n] (apply + apply-args))
+          2.5)
+
   ;; The core collection ops on a plain record cost about what they cost on the
   ;; map holding the same entries. record-count read up to 5.34 on x86 CI
   ;; (2026-11, the Xeon 6975P-C most), over its old 5.0 on ten first passes, so
@@ -925,24 +1000,31 @@
   (let [al (java.util.ArrayList. (range 64))
         hs (java.util.HashSet. (range 64))
         hm (java.util.HashMap. (zipmap (range 64) (range 64)))]
-    ;; Ceilings at 1.2x the highest x86 CI reading (2026-11: 3.52, 2.87, 3.83).
+    ;; Ceilings at 1.2x the highest CI reading (#2276). GitHub's x86 pool mixes
+    ;; CPUs, and the reading follows the machine: a Xeon 8370C or an EPYC
+    ;; 9V74/9V45 reads 3.50-3.87 / 3.22-3.30 / 3.76-3.87, an EPYC 7763 up to
+    ;; 4.47 / 4.01 / 4.69, steady across every resample and a fresh process.
+    ;; The bionic runners read in two levels, 3.86 / 3.13 / 3.72 and 4.40 /
+    ;; 3.62 / 4.56, for the same reason, so one ceiling covers both.
+    ;;
     ;; With the tag predicates unmemoized (define-jhost-tag-pred, the 0.8.24
     ;; slowdown) a Xeon 6975P-C read arraylist-count 4.7-5.5 and hashmap-count
-    ;; 5.4-5.7, over these; hashset-count read 2.7-3.0 and contains? on a
-    ;; HashMap 1.7, both inside main's own spread, so hashmap-contains is no
-    ;; longer a row and the memo is checked directly (tag-pred-memo below).
+    ;; 5.4-5.7, which these ceilings catch only at the top; hashset-count read
+    ;; 2.7-3.0 and contains? on a HashMap 1.7, both inside main's own spread, so
+    ;; hashmap-contains is no longer a row. The memo is checked directly
+    ;; (tag-pred-memo below), which no CPU moves.
     (judge! "arraylist-count"
             #(dotimes [_ 200000] (.size al))
             #(dotimes [_ 200000] (count al))
-            4.3)
+            5.4)
     (judge! "hashset-count"
             #(dotimes [_ 200000] (.size hs))
             #(dotimes [_ 200000] (count hs))
-            3.5)
+            4.8)
     (judge! "hashmap-count"
             #(dotimes [_ 200000] (.size hm))
             #(dotimes [_ 200000] (count hm))
-            4.6)
+            5.6)
     ;; The memo answers by the tag OBJECT, so a host object whose tag string is
     ;; changed after a first question keeps its first answer; an unmemoized
     ;; predicate re-reads the string and changes its answer.
@@ -997,6 +1079,12 @@
     (check! "char-at-inline" (and (zero? in-range) (pos? coerced))
             (format "jolt-char-at-coerced calls: %d for 10 in-range reads (want 0), %d for a double index (want >0)"
                     in-range coerced)))
+  ;; the same ten chars, ignoring case, by the method made for it and by a region
+  ;; compare: about 1.0 with the direct form, ~5 through the generic dispatch
+  (judge! "region-matches"
+          #(let [^String x gate-region] (dotimes [_ gate-n] (.equalsIgnoreCase x "keep-alive")))
+          #(let [^String x gate-region] (dotimes [_ gate-n] (.regionMatches x true 0 "keep-alive" 0 10)))
+          2.5)
   ;; A record's metadata is a slot of its own, like a vector's: with-meta on a
   ;; record costs about what it costs on a vector. It was a weak identity-table
   ;; insert under a lock, ~14x the vector's (rewrite-clj attaches position meta
@@ -1139,6 +1227,46 @@
     (check! "host-object-pr-arms" (and (<= (* 4 a) b) (<= (* 4 c) d) (<= (* 4 e) f))
             (format "a File's print walks visit %d/%d pr-str, %d/%d readable, %d/%d str arms (want at most a quarter)"
                     a b c d e f)))
+
+  ;; var-eq: two vars are equal when they name the same var. Without its own
+  ;; clause in jolt=2 an unequal pair
+  ;; fell through jolt=2's fast paths into the eq-arm walk, one predicate call
+  ;; per registered arm, and every binding frame is a map keyed by vars, so a
+  ;; (binding [...]) paid that per pair of vars it bound and a dynamic read paid
+  ;; it per frame it looked through. The reference is two unequal keywords,
+  ;; which always answered at once.
+  (let [va #'clojure.core/*print-length* vb #'clojure.core/*print-level*
+        ka :print-length kb :print-level]
+    (judge! "var-eq"
+            #(dotimes [_ 200000] (= ka kb))
+            #(dotimes [_ 200000] (= va vb))
+            ;; 4.2 after: the clause still compares two ns and two name strings
+            ;; behind the earlier type tests; 44 without it
+            8.0))
+
+  (judge! "aget-untyped"
+          #(dotimes [_ 2000] (gate-scan-hinted gate-scan-bytes))
+          #(dotimes [_ 2000] (gate-scan-unhinted gate-scan-untyped))
+          ;; 1.24 after, 2.1-2.45 before
+          1.8)
+
+  ;; Last, since the library check it registers stays for the rest of the process.
+  (clojure.core/__register-instance-check! (fn [_ _] nil))
+  (judge! "lib-instance-miss"
+          #(dotimes [_ 200000] (instance? String gate-inst-s))
+          #(dotimes [_ 200000] (instance? String gate-inst-n))
+          ;; 1.0 after, 18 before
+          3.0)
+  (judge! "array-instance-miss"
+          #(dotimes [_ 200000] (instance? String gate-inst-s))
+          #(dotimes [_ 200000] (instance? String gate-inst-bytes))
+          ;; 5.0 after, 89 before
+          15.0)
+  (judge! "array-instance-hit"
+          #(dotimes [_ 200000] (instance? String gate-inst-s))
+          #(dotimes [_ 200000] (instance? java.io.Serializable gate-inst-bytes))
+          ;; ~1.3 after, ~4 before
+          2.5)
 
   (.delete (java.io.File. src-path))
   (.delete (java.io.File. data-path))

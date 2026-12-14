@@ -124,7 +124,14 @@
 ;; registry tag (records.ss retire-desc!), whose own dispatch vector stays as it
 ;; is. The epoch bump is what retires the per-site inline caches that resolved
 ;; an impl under the tag.
+;; The class token half of a retirement, set by class-model.ss (loaded later):
+;; the token the tag's name interned to now stands for the OLD class.
+(define retire-class-token-hook (lambda (tag old-desc) #f))
+(define (retire-class-token! tag old-desc) (retire-class-token-hook tag old-desc))
 (define (retire-type-desc! tag old-desc)
+  (retire-class-token! tag old-desc)
+  ;; source analyzed before now names the old class (rt.ss jolt-resolve-epoch)
+  (jolt-resolve-epoch-bump!)
   (jolt-with-mutex rec-tbl-mu
     (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
     (let ((rtag (retire-desc! old-desc))
@@ -627,6 +634,9 @@
         ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'int)) '("[I" "Object"))
         ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'long)) '("[J" "Object"))
         ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'double)) '("[D" "Object"))
+        ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'short)) '("[S" "Object"))
+        ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'float)) '("[F" "Object"))
+        ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'boolean)) '("[Z" "Object"))
         ;; a typed reference array (String[], int[][]) is also an Object[]
         ((jolt-array? obj)
          (let ((k (jolt-array-kind obj)))
@@ -805,7 +815,10 @@
                    ((6) (jrec-fixed-ctor make-jrec6 desc co slow (a0 a1 a2 a3 a4 a5) (0 1 2 3 4 5)))
                    ((7) (jrec-fixed-ctor make-jrec7 desc co slow (a0 a1 a2 a3 a4 a5 a6) (0 1 2 3 4 5 6)))
                    ((8) (jrec-fixed-ctor make-jrec8 desc co slow (a0 a1 a2 a3 a4 a5 a6 a7) (0 1 2 3 4 5 6 7)))
-                   (else (lambda args (slow args))))))
+                   ;; wider: the generated per-width positional ctor (records.ss
+                   ;; jrec-wide-ctor), the variadic path past its bound
+                   (else (or (jrec-wide-ctor nf desc co slow)
+                             (lambda args (slow args)))))))
     ;; Register the ctor under its fully-qualified tag ("ns.Name") — a bare
     ;; (Name. …) in the DEFINING ns is qualified to this by the analyzer, so a
     ;; deftype whose simple name collides with a built-in host class (tools.reader's
@@ -813,14 +826,18 @@
     (class-ctor-set! tag ctor)
     ;; Also register the simple name so (Name. …) resolves ns-agnostically across
     ;; files — BUT never clobber a built-in host class of the same simple name (an
-    ;; unrelated ns's bare (Name. …) must still reach the built-in). A prior deftype
-    ;; (tracked in chez-simple-name-tag) is fine to overwrite (last def wins / redef).
+    ;; unrelated ns's bare (Name. …) must still reach the built-in). An entry that is
+    ;; some deftype's ctor (deftype-ctor-tag) is fine to overwrite (last def wins,
+    ;; and a redefinition replaces its own). Asking the entry rather than
+    ;; chez-simple-name-tag matters: a deftype that left a host class's entry alone
+    ;; still records its tag there, so the tag alone let a second same-named
+    ;; deftype take java.io.IOException's bare ctor.
     ;; A host class whose shim loads on first reference (lazy-shims.ss) counts as
     ;; built in although its ctor is not in the table yet: babashka.process's
     ;; ProcessBuilder record must not take a bare (ProcessBuilder. cmd) elsewhere.
     (when (and (not (lazy-shims-provides? (symbol-t-name name-sym)))
-               (or (not (hashtable-ref class-ctors-tbl (symbol-t-name name-sym) #f))
-                   (hashtable-ref chez-simple-name-tag (symbol-t-name name-sym) #f)))
+               (let ((cur (hashtable-ref class-ctors-tbl (symbol-t-name name-sym) #f)))
+                 (or (not cur) (deftype-ctor-tag cur))))
       (class-ctor-set! (symbol-t-name name-sym) ctor))
     ;; index the tag so a cross-ns extend-protocol resolves the bare type name.
     (jolt-with-mutex rec-tbl-mu
@@ -831,6 +848,20 @@
     ;; right after) replaces the row with the record interface set.
     (jch-set-supers! tag '("clojure.lang.IType"))
     (deftype-ctor-tag-set! ctor tag)
+    ;; every deftype and defrecord class has a static getBasis on the JVM: its
+    ;; field symbols, each carrying the metadata it was declared with (hints,
+    ;; mutability). The macro hands that meta over as a 4th argument.
+    (let* ((metas (if (and (pair? rest-args) (pair? (cdr rest-args)) (pair? (cddr rest-args)))
+                      (seq->list (caddr rest-args))
+                      '()))
+           (basis (apply jolt-vector
+                         (let loop ((ks kws) (ms metas))
+                           (if (null? ks) '()
+                               (let ((s (jolt-symbol #f (keyword-t-name (car ks))))
+                                     (m (if (pair? ms) (car ms) jolt-nil)))
+                                 (cons (if (jolt-nil? m) s (jolt-with-meta s m))
+                                       (loop (cdr ks) (if (pair? ms) (cdr ms) '())))))))))
+      (user-type-statics-merge! tag (list (cons "getBasis" (lambda () basis)))))
     ;; record the shape for whole-program inference, keyed by the positional
     ;; ctor var "ns/->Name" the analyzer resolves a (->Name …) call to.
     (register-record-shape! (string-append (chez-current-ns) "/->" (symbol-t-name name-sym))
@@ -889,7 +920,10 @@
                    (let ((g (hashtable-ref defined-protocols proto-name #f)))
                      (hashtable-set! defined-protocols proto-name (if g (fx+ g 1) 0))
                      g))))
-    (when old-gen (forget-protocol-declarations! proto-name old-gen)))
+    (when old-gen
+      ;; source analyzed before now names the old protocol
+      (jolt-resolve-epoch-bump!)
+      (forget-protocol-declarations! proto-name old-gen)))
   (let ((ns (chez-current-ns)))
     (for-each (lambda (mn)
                 (let ((m (if (symbol-t? mn) (symbol-t-name mn) mn)))
@@ -920,6 +954,10 @@
     (let loop ((i 0))
       (if (fx=? i n) new (begin (vector-set! new i (vector-ref v i)) (loop (fx+ i 1)))))))
 (define (forget-protocol-declarations! proto gen)
+  (forget-protocol-tables! proto gen (lambda (pi) (hashtable-ref pi inline-mark #f))))
+;; drop?: which of PROTO's impl tables go -- the declared ones on a redefinition,
+;; every one on a fresh definition (protocol-fresh-def!)
+(define (forget-protocol-tables! proto gen drop?)
   (let ((dropped '()))                  ; ((tag table method ...) ...)
     (jolt-with-mutex rec-tbl-mu
       (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
@@ -927,7 +965,7 @@
         (lambda (tag)
           (let* ((ti (hashtable-ref type-registry tag #f))
                  (pi (and ti (hashtable-ref ti proto #f))))
-            (when (and pi (hashtable-ref pi inline-mark #f))
+            (when (and pi (drop? pi))
               (let ((methods (let loop ((ks (vector->list (hashtable-keys pi))) (acc '()))
                                (cond ((null? ks) acc)
                                      ((or (string=? (car ks) extend-mark) (string=? (car ks) inline-mark))
@@ -963,7 +1001,8 @@
                  (ids (map (lambda (m) (intern-pm-key-by-name proto m)) methods)))
             ;; the dropped table stays the impl a call site compiled against
             ;; generation GEN reaches on this class (protocol-direct-impl/site)
-            (when desc (save-declared-impls! desc proto gen table))
+            (when (and desc (hashtable-ref table inline-mark #f))
+              (save-declared-impls! desc proto gen table))
             (when desc
               (jolt-with-mutex rec-tbl-mu
                 (let ((pt (jrdesc-ptable desc)))
@@ -985,6 +1024,27 @@
         dropped))
     (forget-reify-protocol! proto gen)
     (chez-infer-registry-bump!)))
+
+;; A defprotocol whose var does not exist yet -- its namespace was removed, or the
+;; name unmapped -- makes a NEW protocol on the JVM: emit-protocol's defonce
+;; creates a fresh var holding {}, and the impls extend filed live in the OLD
+;; protocol map, which nothing reaches any more. jolt files every impl under the
+;; protocol's "<ns>/<Name>" key, which outlives the var, so a protocol defined
+;; again after remove-ns kept every extension of the one before it (a reload kept
+;; extensions its source no longer has). Called by defprotocol before its def:
+;; when PNAME names no var with a value in the current namespace and PKEY was defined
+;; before, the extend impls go now; the declared ones go with the redefinition
+;; register-protocol-methods! does next, which keeps them for the call sites
+;; compiled against the old generation. A protocol jolt.reload keeps is re-def'd
+;; from its stashed value, never through defprotocol, so its impls stay.
+(define (protocol-fresh-def! pkey pname)
+  (let ((c (var-cell-lookup (chez-current-ns) (if (symbol-t? pname) (symbol-t-name pname) pname)))
+        (gen (protocol-gen pkey)))
+    ;; "has a value", not var-cell-defined?: the compiler interns (and marks
+    ;; defined) a var as it classifies the def, before this call runs
+    (when (and gen (not (and c (not (jolt-var-unbound? (var-cell-root c))))))
+      (forget-protocol-tables! pkey gen (lambda (pi) (not (hashtable-ref pi inline-mark #f))))))
+  jolt-nil)
 
 ;; ---- call sites compiled against an older protocol generation -----------------
 ;; A call compiled before a protocol was redefined is, on the JVM, an interface
@@ -1054,7 +1114,7 @@
                 "ChronoUnit" "ChronoField" "TemporalAmount" "TemporalUnit" "TemporalField"
                 ;; ByteBuffer + JVM array classes (extend-protocol to (Class/forName "[B"))
                 "ByteBuffer" "java.nio.ByteBuffer"
-                "[B" "[C" "[I" "[J" "[D" "[Ljava.lang.Object;"
+                "[B" "[C" "[I" "[J" "[D" "[S" "[F" "[Z" "[Ljava.lang.Object;"
                 ;; java.io readers/writers — extend-protocol java.io.Reader (data.csv)
                 "Reader" "java.io.Reader" "Writer" "java.io.Writer"
                 "StringReader" "java.io.StringReader" "PushbackReader" "java.io.PushbackReader"
@@ -1180,18 +1240,31 @@
     (and cell
          (let ((v (var-cell-root cell)))
            (and (jclass? v) (jclass-name v))))))
+;; The deftype or defrecord a bare name means in the extending namespace: one it
+;; defined, or one it imported. The JVM reads the ns mapping before any other
+;; class (Compiler.maybeClass), so (defrecord Pattern ...) or an import of
+;; another namespace's Pattern makes the name that record, not
+;; java.util.regex.Pattern. An import of a host class maps to no deftype tag and
+;; falls through to canonical-host-tag.
+(define (ns-deftype-tag type-name local)
+  (and (not (dotted-name? type-name))
+       (or (and (hashtable-ref chez-deftype-tag-set local #f) local)
+           (let ((mapped (ns-mapped-class-tag type-name)))
+             (and mapped (hashtable-ref chez-deftype-tag-set mapped #f) mapped)))))
 (define (register-method type-name proto-name method-name fn)
   (let* ((type-name (or (deftype-tag-for-jvm-name type-name) type-name))
-         (host (canonical-host-tag type-name))
          (local (string-append (chez-current-ns) "." type-name))
-         ;; a host class -> its canonical tag; a deftype defined in THIS ns -> the
-         ;; local tag; a deftype the ns imported -> the class it maps; a deftype
-         ;; from another ns by simple name -> its tag via the simple-name index.
+         (mine (ns-deftype-tag type-name local))
+         (host (and (not mine) (canonical-host-tag type-name)))
+         ;; a deftype this ns defined or imported -> its tag; a host class -> its
+         ;; canonical tag; a fully-qualified deftype name -> itself; another class
+         ;; the ns maps -> that class; a deftype from another ns by simple name ->
+         ;; its tag via the simple-name index.
          ;; Anything else is "Unable to resolve classname", as the JVM raises at
          ;; load time — never a registration under a tag no value carries, which
          ;; surfaced as a dispatch miss at the first call instead.
-         (tag (cond (host host)
-                    ((hashtable-ref chez-deftype-tag-set local #f) local)
+         (tag (cond (mine mine)
+                    (host host)
                     ;; a deftype named by its FULLY-QUALIFIED name — the tag
                     ;; format itself, so it needs no ns prefix. schema does this:
                     ;; (extend-protocol Completer schema.spec.variant.VariantSpec

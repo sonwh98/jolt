@@ -62,6 +62,115 @@
   (hashtable-clear! jch-tags-cache)
   (set! jch-graph-epoch (fx+ jch-graph-epoch 1)))
 
+;; A register ADDS its names to the three published name tables in place, under
+;; jch-cache-mutex, instead of dropping them for a rebuild from the whole graph
+;; (the JDK model included), which every defrecord/deftype used to cost the next
+;; class-name probe. The tables' readers (jch-known?, jch-known-exact?,
+;; jch-registered-name, jch-fqn-of-simple) probe with no lock, and the rule that
+;; keeps that sound is theirs: a HIT is final, since an entry is only ever added
+;; in place (a removal drops the whole table). A MISS is believed only when no
+;; write overlapped the probe, since a probe racing an insert or a resize can
+;; fail to see what is there: every change to a published table, in place or a
+;; drop, runs between two bumps of jch-name-seq (odd while it runs), and a probe
+;; that read the same even value before and after it missed cleanly. Otherwise
+;; it is re-read under the mutex (jch-probe-names). Taking the mutex on every
+;; miss instead cost 2.2x a miss on one thread and 10x at four, where misses
+;; serialized on it. Call with the mutex HELD; a table not built yet is left
+;; for its builder.
+;;
+;; What one class row puts in each table is defined ONCE, by the three
+;; jch-*-add! below: the builders (jch-known-table and the rest) fold them over
+;; the whole graph and a register applies them to its own row. The simple-name
+;; table is the one whose answer depends on order (first registered wins), and a
+;; fold over the graph runs in bucket order, so a rebuild after a dropped super
+;; starts from the old table's winners that are still in the graph
+;; (jch-rebuild-simple->fqn/locked): without that, whether a drop happened
+;; between two registers decided which of two same-named classes answered.
+(define (jch-known-add! t name supers)
+  (for-each (lambda (n)
+              (hashtable-set! t n #t)
+              (hashtable-set! t (jch-last-segment n) #t))
+            (cons name supers)))
+;; Both spellings map back to NAME: the JVM's (jch-munge-ns-part, a deftype's
+;; class name) and the fully munged one, which is what jolt printed a dashed
+;; type name as before 0.8.35 -- a record literal written then still reads.
+(define (jch-jvm-name-add! t name)
+  (let ((m (jch-munge-segments name))
+        (j (jch-munge-ns-part name)))
+    (unless (string=? m name) (hashtable-set! t m name))
+    (unless (string=? j name) (hashtable-set! t j name))))
+(define (jch-simple->fqn-add! t name supers)
+  (for-each (lambda (n)
+              (let ((seg (jch-last-segment n)))
+                (unless (hashtable-ref t seg #f)
+                  (hashtable-set! t seg n))))
+            (cons name supers)))
+;; The seqlock's writer half: THUNK changes the published tables between two
+;; bumps, each fenced so a reader that sees the even value after its probe saw
+;; every store that came before it.
+(define jch-name-seq 0)
+(define (jch-name-write!/locked thunk)
+  (set! jch-name-seq (fx+ jch-name-seq 1))
+  (memory-order-release)
+  (thunk)
+  (memory-order-release)
+  (set! jch-name-seq (fx+ jch-name-seq 1)))
+(define (jch-update-name-caches!/locked name supers)
+  (jch-name-write!/locked
+   (lambda ()
+     (let ((k jch-known-cache)) (when k (jch-known-add! k name supers)))
+     (let ((j jch-jvm-name-cache)) (when j (jch-jvm-name-add! j name)))
+     (let ((sf jch-simple->fqn-cache)) (when sf (jch-simple->fqn-add! sf name supers))))))
+;; How many rows name each class as a direct super, kept in step with
+;; jvm-class-parents at its three write sites (all under jch-cache-mutex). A name
+;; is in the graph while it is a row or some row names it, which is all a
+;; rebuild of the name tables looks at, so a register that drops a super can
+;; ask this whether the name is still there instead of rebuilding from the
+;; whole graph. Every defrecord drops one -- its deftype half registered the
+;; row as an IType -- and the rebuild that cost made defining records
+;; quadratic in the number of classes.
+(define jch-super-refs (make-hashtable string-hash string=?))
+(define (jch-super-refs-adjust!/locked supers delta)
+  (for-each (lambda (s)
+              (let ((n (fx+ (hashtable-ref jch-super-refs s 0) delta)))
+                (if (fx>? n 0)
+                    (hashtable-set! jch-super-refs s n)
+                    (hashtable-delete! jch-super-refs s))))
+            supers))
+(define (jch-row-set!/locked name supers)
+  (jch-super-refs-adjust!/locked (hashtable-ref jvm-class-parents name '()) -1)
+  (hashtable-set! jvm-class-parents name supers)
+  (jch-super-refs-adjust!/locked supers 1))
+(define (jch-name-live?/locked n)
+  (or (hashtable-contains? jvm-class-parents n)
+      (hashtable-contains? jch-super-refs n)))
+(define (jch-drop-name-caches!/locked)
+  (let ((sf (jch-rebuild-simple->fqn/locked)))
+    (jch-name-write!/locked
+     (lambda ()
+       (set! jch-known-cache #f)
+       (set! jch-simple->fqn-cache sf)
+       (set! jch-jvm-name-cache #f)))))
+;; The simple-name table rebuilt from the graph, keeping each winner of the
+;; published one whose class the graph still names; #f when none is published.
+(define (jch-rebuild-simple->fqn/locked)
+  (let ((old jch-simple->fqn-cache))
+    (and old
+         (let ((live (make-hashtable string-hash string=?))
+               (t (make-hashtable string-hash string=?)))
+           (let-values (((keys vals) (hashtable-entries jvm-class-parents)))
+             (vector-for-each
+               (lambda (k supers)
+                 (hashtable-set! live k #t)
+                 (for-each (lambda (n) (hashtable-set! live n #t)) supers))
+               keys vals)
+             (let-values (((segs fqns) (hashtable-entries old)))
+               (vector-for-each
+                 (lambda (seg fqn) (when (hashtable-ref live fqn #f) (hashtable-set! t seg fqn)))
+                 segs fqns))
+             (vector-for-each (lambda (k supers) (jch-simple->fqn-add! t k supers)) keys vals))
+           t))))
+
 ;; Merge direct supers for a class (union with any already registered). Public so
 ;; libraries can graft their own classes onto the modeled hierarchy.
 (define (jch-register-supers! name supers)
@@ -70,16 +179,13 @@
   ;; and the second write would drop the first's.
   (jolt-with-mutex jch-cache-mutex
     (let ((cur (hashtable-ref jvm-class-parents name '())))
-      (hashtable-set! jvm-class-parents name
-                      (let add ((ss supers) (acc cur))
-                        (cond ((null? ss) acc)
-                              ((member (car ss) acc) (add (cdr ss) acc))
-                              (else (add (cdr ss) (append acc (list (car ss)))))))))
-    ;; the name tables are derived from the rows too (jch-set-supers! resets
-    ;; them the same way); left alone, jch-known? missed a class registered here
-    (set! jch-known-cache #f)
-    (set! jch-simple->fqn-cache #f)
-    (set! jch-jvm-name-cache #f)
+      (jch-row-set!/locked name
+                           (let add ((ss supers) (acc cur))
+                             (cond ((null? ss) acc)
+                                   ((member (car ss) acc) (add (cdr ss) acc))
+                                   (else (add (cdr ss) (append acc (list (car ss)))))))))
+    ;; a union only adds names, so the name tables take them in place
+    (jch-update-name-caches!/locked name supers)
     (jch-invalidate!/locked)))
 
 ;; Register a class no other class can name as a super yet — a reify form's or a
@@ -93,19 +199,10 @@
   (let ((new? (jolt-with-mutex jch-cache-mutex
                 (and (not (hashtable-contains? jvm-class-parents name))
                      (begin
-                       (hashtable-set! jvm-class-parents name supers)
+                       (jch-row-set!/locked name supers)
                        (hashtable-delete! jch-closure-cache name)
                        (hashtable-delete! jch-tags-cache name)
-                       ;; the known-name table is published whole and read with no
-                       ;; lock: add to a copy and publish that
-                       (let ((k jch-known-cache))
-                         (when k
-                           (let ((c (hashtable-copy k #t)))
-                             (for-each (lambda (n) (hashtable-set! c n #t) (hashtable-set! c (jch-last-segment n) #t))
-                                       (cons name supers))
-                             (set! jch-known-cache c))))
-                       (set! jch-simple->fqn-cache #f)
-                       (set! jch-jvm-name-cache #f)
+                       (jch-update-name-caches!/locked name supers)
                        #t)))))
     (if new?
         (jch-class-registered-hook name)
@@ -122,20 +219,32 @@
 ;; still a row: only a name the table has never seen falls to the fn rule. It
 ;; used to read an empty row as absent, and a $ in the name then made the
 ;; interface a fn — (supers java.util.Map$Entry) answered the AFunction chain.
+;; An array class ([B, [Ljava.lang.String;, [[J) has no row: every one
+;; implements Cloneable and Serializable directly and extends Object, as the JVM's
+;; do (JLS 10.8), so (instance? java.io.Serializable (byte-array 1)), isa? and
+;; supers answer as they do there.
+(define jch-array-supers '("java.lang.Cloneable" "java.io.Serializable"))
+(define (jch-array-class-name? name)
+  (and (fx>? (string-length name) 1) (char=? (string-ref name 0) #\[)))
 (define (jch-direct-supers name)
   (let ((direct (hashtable-ref jvm-class-parents name #f)))
     (cond (direct direct)
+          ((jch-array-class-name? name) jch-array-supers)
           ((str-has-dollar? name) '("clojure.lang.AFunction"))
           (else '()))))
 
 ;; Replace a class's direct supers outright (defrecord re-declares the row its
-;; deftype half registered). Same cache invalidation as a register.
+;; deftype half registered). The name tables take the row in place unless a
+;; super it drops is left with no row naming it and no row of its own: only then
+;; would a rebuild from the graph differ from the tables with this row added, so
+;; only then are they dropped for a rebuild.
 (define (jch-set-supers! name supers)
   (jolt-with-mutex jch-cache-mutex
-    (hashtable-set! jvm-class-parents name supers)
-    (set! jch-known-cache #f)
-    (set! jch-simple->fqn-cache #f)
-    (set! jch-jvm-name-cache #f)
+    (let ((old (hashtable-ref jvm-class-parents name '())))
+      (jch-row-set!/locked name supers)
+      (if (for-all (lambda (s) (or (member s supers) (jch-name-live?/locked s))) old)
+          (jch-update-name-caches!/locked name supers)
+          (jch-drop-name-caches!/locked)))
     (jch-invalidate!/locked))
   (jch-class-registered-hook name))
 
@@ -158,6 +267,26 @@
 ;; (clojure.core-test.x -> clojure.core_test.x).
 (define (jch-munge-segments s)
   (list->string (map (lambda (c) (if (char=? c #\-) #\_ c)) (string->list s))))
+;; The JVM name of a deftype/defrecord class: the namespace munged and the type's
+;; own name as written. deftype names its class (str (namespace-munge *ns*) "."
+;; name), so (defrecord exception-record ...) in clj-commons.slingshot-test is
+;; clj_commons.slingshot_test.exception-record -- the dash in the type name stays.
+;; Munging it too printed a class the JVM's reader cannot find and spelled a
+;; syntax-quoted record name (`exception-record) as a symbol that resolved to
+;; nothing (slingshot's catch by record type).
+(define (jch-munge-ns-part s)
+  (let loop ((i (fx- (string-length s) 1)))
+    (cond ((fx<? i 0) s)
+          ((char=? (string-ref s i) #\.)
+           (string-append (jch-munge-segments (substring s 0 i)) (substring s i (string-length s))))
+          (else (loop (fx- i 1))))))
+;; The spelling a registered class name PRESENTS (getName, print, syntax-quote):
+;; a deftype tag keeps its type name (jch-munge-ns-part), every other class is
+;; munged throughout. chez-deftype-tag-set is records.ss's, read at call time.
+(define (jch-jvm-spelling name)
+  (if (hashtable-ref chez-deftype-tag-set name #f)
+      (jch-munge-ns-part name)
+      (jch-munge-segments name)))
 
 (define (jch-last-segment s)
   (let loop ((i (- (string-length s) 1)))
@@ -230,23 +359,34 @@
         (or jch-known-cache
             (let ((t (make-hashtable string-hash string=?)))
               (let-values (((keys vals) (hashtable-entries jvm-class-parents)))
-                (vector-for-each
-                 (lambda (k supers)
-                   (hashtable-set! t k #t)
-                   (hashtable-set! t (jch-last-segment k) #t)
-                   (for-each (lambda (s)
-                               (hashtable-set! t s #t)
-                               (hashtable-set! t (jch-last-segment s) #t))
-                             supers))
-                 keys vals))
+                (vector-for-each (lambda (k supers) (jch-known-add! t k supers)) keys vals))
               (set! jch-known-cache t)
               t)))))
+;; The seqlock's reader half, by the rule at jch-update-name-caches!/locked: E
+;; probes the name tables with no lock, and a hit is final. A miss is final when
+;; jch-name-seq read the same even value before and after E; else E runs again
+;; under the mutex, where no write is in progress. E names the tables through
+;; their accessors, so the second run sees a table dropped and rebuilt since the
+;; first. A macro so the hit path allocates no closure.
+(define-syntax jch-probe-names
+  (syntax-rules ()
+    ((_ e)
+     (let ((seq jch-name-seq))
+       (memory-order-acquire)
+       (or e
+           (begin
+             (memory-order-acquire)
+             (if (and (fx= 0 (fxand seq 1)) (fx= seq jch-name-seq))
+                 #f
+                 (jolt-with-mutex jch-cache-mutex e))))))))
 (define (jch-known? wanted)
-  ;; bind once: an invalidation between the two probes would otherwise hand the
-  ;; second one #f instead of a table
-  (let ((t (jch-known-table)))
-    (or (hashtable-ref t wanted #f)
-        (hashtable-ref t (jch-last-segment wanted) #f))))
+  (let ((seg (jch-last-segment wanted)))
+    (jch-probe-names
+     ;; bind once: an invalidation between the two probes would otherwise hand
+     ;; the second one #f instead of a table
+     (let ((t (jch-known-table)))
+       (or (hashtable-ref t wanted #f)
+           (hashtable-ref t seg #f))))))
 
 ;; Exact membership, no last-segment fallback. The fallback above is there so a
 ;; SIMPLE name answers (chez-condition-exc-class hands over "ArityException"),
@@ -254,7 +394,7 @@
 ;; fake.pkg.String, no.such.Class — read as known. A caller asking "does the host
 ;; back THIS class" rather than "have I seen this name" wants this one.
 (define (jch-known-exact? wanted)
-  (and (hashtable-ref (jch-known-table) wanted #f) #t))
+  (and (jch-probe-names (hashtable-ref (jch-known-table) wanted #f)) #t))
 
 ;; JVM spelling -> registered name, for every class the graph registers under a
 ;; name that is not its JVM spelling. A deftype/defrecord in ns rf.def-two is
@@ -270,11 +410,7 @@
         (or jch-jvm-name-cache
             (let ((t (make-hashtable string-hash string=?)))
               (let-values (((keys vals) (hashtable-entries jvm-class-parents)))
-                (vector-for-each
-                 (lambda (k)
-                   (let ((m (jch-munge-segments k)))
-                     (unless (string=? m k) (hashtable-set! t m k))))
-                 keys))
+                (vector-for-each (lambda (k) (jch-jvm-name-add! t k)) keys))
               (set! jch-jvm-name-cache t)
               t)))))
 ;; The name jolt registers a class under, given any spelling the JVM accepts for
@@ -284,9 +420,10 @@
 ;; the token interner), :import, Class/forName, the record-literal reader,
 ;; extend-protocol — so rf.def_two.R3 and rf.def-two.R3 are one class everywhere.
 (define (jch-registered-name nm)
-  (cond ((hashtable-ref (jch-known-table) nm #f) nm)
-        ((hashtable-ref (jch-jvm-name-table) nm #f))
-        (else #f)))
+  (jch-probe-names
+   (cond ((hashtable-ref (jch-known-table) nm #f) nm)
+         ((hashtable-ref (jch-jvm-name-table) nm #f))
+         (else #f))))
 
 ;; simple last-segment -> canonical FQN for a modeled class (first registered
 ;; wins). Lets a simple exception name (from chez-condition-exc-class) resolve to
@@ -301,33 +438,17 @@
         (or jch-simple->fqn-cache
             (let ((t (make-hashtable string-hash string=?)))
               (let-values (((keys vals) (hashtable-entries jvm-class-parents)))
-                (vector-for-each
-                 (lambda (k supers)
-                   (for-each (lambda (n)
-                               (let ((seg (jch-last-segment n)))
-                                 (when (not (hashtable-ref t seg #f))
-                                   (hashtable-set! t seg n))))
-                             (cons k supers)))
-                 keys vals))
+                (vector-for-each (lambda (k supers) (jch-simple->fqn-add! t k supers)) keys vals))
               (set! jch-simple->fqn-cache t)
               t)))))
 (define (jch-fqn-of-simple name)
-  (or (hashtable-ref (jch-simple->fqn-table) name #f) name))
+  (or (jch-probe-names (hashtable-ref (jch-simple->fqn-table) name #f)) name))
 
-;; A register also invalidates the derived caches. The mutation and BOTH resets
-;; are one critical section, and the resets come AFTER the mutation: resetting
-;; first would leave a window where the graph is still the old one, so a
-;; concurrent jch-known-table could rebuild from it and publish, and this
-;; register would then never invalidate what that thread just cached. (The inner
-;; fn takes the same mutex; Chez's are recursive.)
+;; A register runs the class-registered hook once the mutex is released.
 (define jch-register-supers!-inner jch-register-supers!)
 (set! jch-register-supers!
   (lambda (name supers)
-    (jolt-with-mutex jch-cache-mutex
-      (jch-register-supers!-inner name supers)
-      (set! jch-known-cache #f)
-      (set! jch-simple->fqn-cache #f)
-      (set! jch-jvm-name-cache #f))
+    (jch-register-supers!-inner name supers)
     (jch-class-registered-hook name)))
 
 ;; throw-jvm (rt.ss) resolves an unlisted simple exception name through this graph
@@ -463,7 +584,7 @@
             "java.lang.Integer" "java.lang.Long" "java.lang.Math"
             "java.lang.Short" "java.lang.String" "java.lang.StringBuffer"
             "java.lang.StringBuilder"
-            "java.lang.System" "java.net.URI" "java.net.URLDecoder"
+            "java.lang.System" "java.math.MathContext" "java.net.URI" "java.net.URLDecoder"
             "java.net.URLEncoder" "java.time.DayOfWeek"
             "java.time.Duration" "java.time.format.DateTimeFormatter" "java.time.Instant"
             "java.time.LocalDate" "java.time.LocalDateTime" "java.time.LocalTime"
@@ -642,9 +763,10 @@
 ;; StringSeq reduces itself only from an init: IReduceInit, not IReduce
 (jch-register-supers! "clojure.lang.StringSeq" '("clojure.lang.ASeq" "clojure.lang.Counted" "clojure.lang.IReduceInit"))
 (jch-register-supers! "clojure.lang.APersistentVector$RSeq" '("clojure.lang.ASeq" "clojure.lang.Counted"))
-;; The map/set seq views. PersistentArrayMap$Seq is Counted on the JVM; jolt
-;; materializes it into a cell chain, so it is not claimed here either.
-(jch-register-supers! "clojure.lang.PersistentArrayMap$Seq" '("clojure.lang.ASeq" "clojure.lang.IReduce"))
+;; The map/set seq views. An array map's seq is vector-backed like a vector's
+;; own (seq.ss pmap-view-seq), so jolt-count answers it without walking, and it
+;; is Counted as PersistentArrayMap$Seq is. A hash map's NodeSeq is not.
+(jch-register-supers! "clojure.lang.PersistentArrayMap$Seq" '("clojure.lang.ASeq" "clojure.lang.Counted" "clojure.lang.IReduce"))
 (jch-register-supers! "clojure.lang.PersistentHashMap$NodeSeq" '("clojure.lang.ASeq"))
 (jch-register-supers! "clojure.lang.PersistentTreeMap$Seq" '("clojure.lang.ASeq"))
 (jch-register-supers! "clojure.lang.APersistentMap$KeySeq" '("clojure.lang.ASeq"))
@@ -751,6 +873,7 @@
 (jch-register-supers! "java.lang.Float" '("java.lang.Number" "java.lang.Comparable"))
 (jch-register-supers! "java.math.BigDecimal" '("java.lang.Number" "java.lang.Comparable"))
 (jch-register-supers! "java.math.BigInteger" '("java.lang.Number" "java.lang.Comparable"))
+(jch-register-supers! "java.math.MathContext" '("java.io.Serializable"))
 (jch-register-supers! "java.lang.Boolean" '("java.lang.Comparable" "java.io.Serializable"))
 (jch-register-supers! "java.lang.Character" '("java.lang.Comparable" "java.io.Serializable"))
 (jch-register-supers! "java.util.UUID" '("java.lang.Comparable" "java.io.Serializable"))
@@ -788,6 +911,7 @@
 (jch-register-supers! "java.lang.IndexOutOfBoundsException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.util.ConcurrentModificationException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.util.NoSuchElementException" '("java.lang.RuntimeException"))
+(jch-register-supers! "java.util.InputMismatchException" '("java.util.NoSuchElementException"))
 (jch-register-supers! "java.io.UncheckedIOException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.util.concurrent.RejectedExecutionException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.util.concurrent.ExecutionException" '("java.lang.Exception"))
@@ -863,7 +987,29 @@
 (jch-register-supers! "java.nio.channels.NonReadableChannelException" '("java.lang.IllegalStateException"))
 (jch-register-supers! "java.nio.channels.NonWritableChannelException" '("java.lang.IllegalStateException"))
 (jch-register-supers! "java.nio.channels.AsynchronousCloseException" '("java.nio.channels.ClosedChannelException"))
+(jch-register-supers! "java.nio.channels.ClosedByInterruptException" '("java.nio.channels.AsynchronousCloseException"))
 (jch-register-supers! "java.nio.channels.FileLockInterruptionException" '("java.io.IOException"))
+;; The socket channels jolt.socket provides (SocketChannel, ServerSocketChannel)
+;; and the failures they raise, where java.base puts them.
+(jch-register-supers! "java.nio.channels.NetworkChannel" '("java.nio.channels.Channel"))
+(jch-mark-interface! "java.nio.channels.NetworkChannel")
+(jch-register-supers! "java.nio.channels.SelectableChannel" '("java.nio.channels.spi.AbstractInterruptibleChannel"))
+(jch-register-supers! "java.nio.channels.spi.AbstractSelectableChannel" '("java.nio.channels.SelectableChannel"))
+(jch-register-supers! "java.nio.channels.SocketChannel"
+                      '("java.nio.channels.spi.AbstractSelectableChannel" "java.nio.channels.ByteChannel"
+                        "java.nio.channels.ScatteringByteChannel" "java.nio.channels.GatheringByteChannel"
+                        "java.nio.channels.NetworkChannel"))
+(jch-register-supers! "java.nio.channels.ServerSocketChannel"
+                      '("java.nio.channels.spi.AbstractSelectableChannel" "java.nio.channels.NetworkChannel"))
+(jch-register-supers! "sun.nio.ch.SocketChannelImpl" '("java.nio.channels.SocketChannel"))
+(jch-register-supers! "sun.nio.ch.ServerSocketChannelImpl" '("java.nio.channels.ServerSocketChannel"))
+(jch-register-supers! "java.nio.channels.UnsupportedAddressTypeException" '("java.lang.IllegalArgumentException"))
+(jch-register-supers! "java.nio.channels.UnresolvedAddressException" '("java.lang.IllegalArgumentException"))
+(jch-register-supers! "java.nio.channels.AlreadyBoundException" '("java.lang.IllegalStateException"))
+(jch-register-supers! "java.nio.channels.NotYetBoundException" '("java.lang.IllegalStateException"))
+(jch-register-supers! "java.nio.channels.NotYetConnectedException" '("java.lang.IllegalStateException"))
+(jch-register-supers! "java.nio.channels.AlreadyConnectedException" '("java.lang.IllegalStateException"))
+(jch-register-supers! "java.nio.channels.IllegalBlockingModeException" '("java.lang.IllegalStateException"))
 (jch-register-supers! "java.net.JarURLConnection" '("java.net.URLConnection"))
 (jch-register-supers! "java.net.UnknownHostException" '("java.io.IOException"))
 (jch-register-supers! "java.net.SocketException" '("java.io.IOException"))
@@ -873,6 +1019,8 @@
 (jch-register-supers! "java.net.PortUnreachableException" '("java.net.SocketException"))
 (jch-register-supers! "java.net.ProtocolException" '("java.io.IOException"))
 (jch-register-supers! "java.net.SocketTimeoutException" '("java.io.InterruptedIOException"))
+(jch-register-supers! "java.net.UnixDomainSocketAddress" '("java.net.SocketAddress"))
+(jch-register-supers! "java.net.StandardProtocolFamily" '("java.lang.Enum" "java.net.ProtocolFamily"))
 (jch-register-supers! "java.net.MalformedURLException" '("java.io.IOException"))
 (jch-register-supers! "java.net.URISyntaxException" '("java.lang.Exception"))
 (jch-register-supers! "javax.net.ssl.SSLException" '("java.io.IOException"))
@@ -940,7 +1088,8 @@
 ;; leaf/root classes with only Object as super
 (jch-register-supers! "java.lang.Object" '())
 (jch-register-supers! "java.lang.Class" '())
-(jch-register-supers! "java.lang.Throwable" '())
+;; Throwable implements Serializable, so every exception and error does
+(jch-register-supers! "java.lang.Throwable" '("java.io.Serializable"))
 ;; java.lang.reflect — the member objects Class.getDeclaredFields / getMethods /
 ;; getConstructors hand back (java/natives-array.ss, java/host-static-classes.ss).
 ;; The JVM's own shape: Member is the interface all three implement, Executable
@@ -961,8 +1110,8 @@
 ;; as the JVM does, jolt-of08.8
 (jch-register-supers! "java.lang.Math" '())
 (jch-register-supers! "java.lang.System" '())
-(jch-register-supers! "java.lang.Byte" '("java.lang.Number"))
-(jch-register-supers! "java.lang.Short" '("java.lang.Number"))
+(jch-register-supers! "java.lang.Byte" '("java.lang.Number" "java.lang.Comparable"))
+(jch-register-supers! "java.lang.Short" '("java.lang.Number" "java.lang.Comparable"))
 ;; java.lang.AutoCloseable / java.io.Closeable / java.io.Flushable — the
 ;; interfaces the stream taxonomy actually implements. with-open and every
 ;; (instance? java.io.Closeable x) branch reads them, and a stream that reported
@@ -1049,7 +1198,7 @@
 (jch-register-supers! "java.lang.StringBuilder" '("java.lang.CharSequence" "java.lang.Appendable" "java.lang.Comparable"))
 (jch-register-supers! "java.lang.Appendable" '())
 (jch-register-supers! "java.util.StringTokenizer" '())
-(jch-register-supers! "java.nio.charset.Charset" '())
+(jch-register-supers! "java.nio.charset.Charset" '("java.lang.Comparable"))
 (jch-register-supers! "java.nio.CharBuffer" '("java.nio.Buffer" "java.lang.Comparable" "java.lang.CharSequence" "java.lang.Appendable" "java.lang.Readable"))
 (jch-register-supers! "java.nio.charset.CharsetDecoder" '())
 (jch-register-supers! "java.nio.charset.CharsetEncoder" '())
@@ -1080,7 +1229,7 @@
 ;; (protocol dispatch) and records-interop.ss (instance?). #998.
 (jch-register-supers! "java.util.regex.MatchResult" '())
 (jch-register-supers! "java.util.regex.Matcher" '("java.util.regex.MatchResult"))
-(jch-register-supers! "java.net.URI" '())
+(jch-register-supers! "java.net.URI" '("java.lang.Comparable" "java.io.Serializable"))
 ;; The two www-form-urlencoded utility classes. Their statics have worked since
 ;; #83 (host-static-classes.ss), but nothing put the NAMES in the graph, so
 ;; Class/forName, :import, a type hint and instance? all missed them while the
@@ -1102,6 +1251,10 @@
   '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue" "java.io.Serializable"))
 (jch-register-supers! "java.util.concurrent.LinkedBlockingQueue"
   '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue" "java.io.Serializable"))
+(jch-register-supers! "java.util.concurrent.SynchronousQueue"
+  '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue" "java.io.Serializable"))
+(jch-register-supers! "java.util.concurrent.ScheduledThreadPoolExecutor$DelayedWorkQueue"
+  '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue"))
 (jch-register-supers! "java.util.Deque" '("java.util.Queue" "java.util.SequencedCollection"))
 (jch-register-supers! "java.util.LinkedList" '("java.util.List" "java.util.Deque"))
 (jch-register-supers! "java.util.ArrayDeque" '("java.util.Deque"))
@@ -1253,6 +1406,7 @@
 (jch-register-supers! "java.lang.ref.SoftReference" '("java.lang.ref.Reference"))
 (jch-register-supers! "java.lang.ref.WeakReference" '("java.lang.ref.Reference"))
 (jch-register-supers! "java.lang.ref.ReferenceQueue" '())
+(jch-register-supers! "java.lang.ref.Cleaner" '("java.lang.Object"))
 ;; String.CASE_INSENSITIVE_ORDER's own class: String's private nested comparator
 (jch-register-supers! "java.lang.String$CaseInsensitiveComparator"
                       '("java.util.Comparator" "java.io.Serializable"))
@@ -1326,7 +1480,13 @@
 ;; the handle shim's class had the same gap the redirect's did below — a tag row
 ;; and no graph row — so it was not a known class, and the statics process.ss
 ;; now registers had nothing to hang an (instance? ProcessHandle …) off
-(jch-register-supers! "java.lang.ProcessHandle" '())
+(jch-register-supers! "java.lang.ProcessHandle" '("java.lang.Comparable"))
+;; ProcessHandle.info()'s snapshot (process.ss)
+(jch-register-supers! "java.lang.ProcessHandle$Info" '())
+;; Runtime.version()'s class (zip-file.ss) and a file's time stamp (nio-file.ss):
+;; both Comparable, so the default comparator takes them
+(jch-register-supers! "java.lang.Runtime$Version" '("java.lang.Comparable"))
+(jch-register-supers! "java.nio.file.attribute.FileTime" '("java.lang.Comparable"))
 (jch-register-supers! "java.lang.ProcessBuilder" '())
 ;; the redirect shim's class had a tag row but no graph row, so it was not a
 ;; known class: no token, no nested-static modifier bit
@@ -1385,6 +1545,24 @@
 (jch-register-supers! "java.util.concurrent.ThreadPoolExecutor"
                       '("java.util.concurrent.AbstractExecutorService"
                         "java.util.concurrent.ExecutorService" "java.util.concurrent.Executor"))
+(jch-register-supers! "java.util.concurrent.Executors$DefaultThreadFactory"
+                      '("java.util.concurrent.ThreadFactory"))
+;; ThreadPoolExecutor's four nested rejection policies (concurrency.ss)
+(for-each (lambda (c) (jch-register-supers! c '("java.util.concurrent.RejectedExecutionHandler")))
+          '("java.util.concurrent.ThreadPoolExecutor$AbortPolicy"
+            "java.util.concurrent.ThreadPoolExecutor$CallerRunsPolicy"
+            "java.util.concurrent.ThreadPoolExecutor$DiscardPolicy"
+            "java.util.concurrent.ThreadPoolExecutor$DiscardOldestPolicy"))
+;; ForkJoinPool (concurrency.ss): an AbstractExecutorService, NOT a
+;; ThreadPoolExecutor. ForkJoinWorkerThread is registered so that it resolves as
+;; a class (promesa imports it and hints with it), though a pool's workers are
+;; java.lang.Threads here.
+(jch-register-supers! "java.util.concurrent.ForkJoinPool"
+                      '("java.util.concurrent.AbstractExecutorService"
+                        "java.util.concurrent.ExecutorService" "java.util.concurrent.Executor"))
+(jch-register-supers! "java.util.concurrent.ForkJoinWorkerThread" '("java.lang.Thread"))
+(jch-register-supers! "java.util.concurrent.ForkJoinPool$DefaultForkJoinWorkerThreadFactory"
+                      '("java.util.concurrent.ForkJoinPool$ForkJoinWorkerThreadFactory"))
 (jch-register-supers! "java.util.concurrent.Future" '())
 (jch-mark-interface! "java.util.concurrent.Future")
 (jch-register-supers! "java.util.concurrent.RunnableFuture"
@@ -1496,6 +1674,7 @@
 (jch-register-supers! "java.time.temporal.ChronoField" '())
 (jch-register-supers! "java.time.Month" '("java.time.temporal.TemporalAccessor" "java.time.temporal.TemporalAdjuster"))
 (jch-register-supers! "java.time.DayOfWeek" '("java.time.temporal.TemporalAccessor" "java.time.temporal.TemporalAdjuster"))
+(jch-register-supers! "java.time.MonthDay" '("java.time.temporal.TemporalAccessor" "java.time.temporal.TemporalAdjuster" "java.lang.Comparable" "java.io.Serializable"))
 (jch-register-supers! "java.time.Clock" '())
 (jch-register-supers! "java.time.format.DateTimeFormatter" '())
 ;; text / util classes with host shims
@@ -1509,9 +1688,11 @@
                       '("java.util.random.RandomGenerator" "java.io.Serializable"))
 (jch-register-supers! "java.security.SecureRandom" '("java.util.Random"))
 (jch-register-supers! "java.util.SplittableRandom" '("java.util.random.RandomGenerator"))
+(jch-register-supers! "java.util.concurrent.ThreadLocalRandom" '("java.util.Random"))
 (jch-register-supers! "java.util.Enumeration" '())
 (jch-mark-interface! "java.util.Enumeration")
 (jch-register-supers! "java.util.StringTokenizer" '("java.util.Enumeration"))
+(jch-register-supers! "java.util.StringJoiner" '())
 (jch-register-supers! "java.util.Collections$3" '("java.util.Enumeration"))
 (jch-register-supers! "java.util.Optional" '())
 ;; java.util.stream: each pipeline head is its stream interface, and every
@@ -1551,7 +1732,9 @@
             "java.nio.file.FileVisitResult" "java.nio.file.FileVisitOption"
             "java.nio.file.attribute.PosixFilePermission" "java.nio.file.attribute.AclEntryType"
             "java.nio.file.attribute.AclEntryPermission" "java.nio.file.attribute.AclEntryFlag"))
-(jch-register-supers! "java.util.GregorianCalendar" '())
+(jch-register-supers! "java.util.Calendar" '("java.io.Serializable" "java.lang.Cloneable" "java.lang.Comparable"))
+(jch-mark-abstract! "java.util.Calendar")
+(jch-register-supers! "java.util.GregorianCalendar" '("java.util.Calendar"))
 (jch-register-supers! "java.util.Locale" '())
 (jch-register-supers! "java.util.TimeZone" '())
 ;; #inst / (Date.) classes. java.sql.Date and java.sql.Timestamp are Date
@@ -1593,6 +1776,8 @@
 (jch-register-supers! "java.nio.file.attribute.BasicFileAttributeView" '("java.nio.file.attribute.FileAttributeView"))
 (jch-register-supers! "java.nio.file.attribute.FileOwnerAttributeView" '("java.nio.file.attribute.FileAttributeView"))
 (jch-register-supers! "java.nio.file.attribute.DosFileAttributeView" '("java.nio.file.attribute.BasicFileAttributeView"))
+(jch-register-supers! "java.nio.file.attribute.PosixFileAttributeView"
+                      '("java.nio.file.attribute.BasicFileAttributeView" "java.nio.file.attribute.FileOwnerAttributeView"))
 (jch-register-supers! "java.nio.file.attribute.AclFileAttributeView" '("java.nio.file.attribute.FileOwnerAttributeView"))
 (jch-register-supers! "java.nio.file.attribute.UserDefinedFileAttributeView" '("java.nio.file.attribute.FileAttributeView"))
 (jch-register-supers! "java.nio.file.attribute.DosFileAttributes" '("java.nio.file.attribute.BasicFileAttributes"))
@@ -1626,11 +1811,25 @@
     ("vthread-factory" . "java.lang.ThreadBuilders$VirtualThreadFactory")
     ("abq" . "java.util.concurrent.ArrayBlockingQueue")
     ("lbq" . "java.util.concurrent.LinkedBlockingQueue")
+    ("sync-queue" . "java.util.concurrent.SynchronousQueue")
+    ("default-thread-factory" . "java.util.concurrent.Executors$DefaultThreadFactory")
+    ("tpe-abort-policy" . "java.util.concurrent.ThreadPoolExecutor$AbortPolicy")
+    ("tpe-caller-runs-policy" . "java.util.concurrent.ThreadPoolExecutor$CallerRunsPolicy")
+    ("tpe-discard-policy" . "java.util.concurrent.ThreadPoolExecutor$DiscardPolicy")
+    ("tpe-discard-oldest-policy" . "java.util.concurrent.ThreadPoolExecutor$DiscardOldestPolicy")
+    ("forkjoin-pool" . "java.util.concurrent.ForkJoinPool")
+    ("fj-default-factory" . "java.util.concurrent.ForkJoinPool$DefaultForkJoinWorkerThreadFactory")
     ("future-task" . "java.util.concurrent.FutureTask")
     ;; Executors' pools are ThreadPoolExecutors on the JVM too, and what their
     ;; submit returns is a FutureTask — the same class the "future-task" tag
     ;; models, which is why two tags share one FQN here (as the writer tags do).
     ("executor-service" . "java.util.concurrent.ThreadPoolExecutor")
+    ;; getQueue's views of a pool's work queue, one per class it can be
+    ;; (concurrency.ss executor-queue-view-tags)
+    ("executor-queue-view" . "java.util.concurrent.LinkedBlockingQueue")
+    ("executor-queue-view-sync" . "java.util.concurrent.SynchronousQueue")
+    ("executor-queue-view-abq" . "java.util.concurrent.ArrayBlockingQueue")
+    ("executor-queue-view-delayed" . "java.util.concurrent.ScheduledThreadPoolExecutor$DelayedWorkQueue")
     ("vthread-executor" . "java.util.concurrent.ThreadPerTaskExecutor")
     ("j-future" . "java.util.concurrent.FutureTask")
     ("scheduled-executor" . "java.util.concurrent.ScheduledThreadPoolExecutor")
@@ -1682,6 +1881,8 @@
     ("double-buffer" . "java.nio.DoubleBuffer")
     ("byte-order" . "java.nio.ByteOrder")
     ("coder-result" . "java.nio.charset.CoderResult")
+    ("math-context" . "java.math.MathContext")
+    ("rounding-mode" . "java.math.RoundingMode")
     ("coding-error-action" . "java.nio.charset.CodingErrorAction")
     ("arraylist" . "java.util.ArrayList")
     ("arrays-aslist" . "java.util.Arrays$ArrayList")
@@ -1758,6 +1959,7 @@
     ("process" . "java.lang.Process")
     ("process-redirect" . "java.lang.ProcessBuilder$Redirect")
     ("process-handle" . "java.lang.ProcessHandle")
+    ("process-handle-info" . "java.lang.ProcessHandle$Info")
     ;; java.lang.reflect member objects (java/natives-array.ss,
     ;; java/host-static-classes.ss). Two field tags share one FQN: a deftype's
     ;; declared field and a registered host static are both a java.lang.reflect.Field
@@ -1773,6 +1975,8 @@
     ("soft-ref" . "java.lang.ref.SoftReference")
     ("weak-ref" . "java.lang.ref.WeakReference")
     ("ref-queue" . "java.lang.ref.ReferenceQueue")
+    ("cleaner" . "java.lang.ref.Cleaner")
+    ("cleanable" . "java.lang.ref.Cleaner$Cleanable")
     ;; String.CASE_INSENSITIVE_ORDER (host-static-methods.ss)
     ("string-ci-comparator" . "java.lang.String$CaseInsensitiveComparator")
     ;; the two java.lang.ThreadLocal storage shims (host-static-classes.ss). Two
@@ -1795,6 +1999,7 @@
     ("signal-native-handler" . "sun.misc.Signal$SunMiscHandler")
     ("random" . "java.util.Random")
     ("splittable-random" . "java.util.SplittableRandom")
+    ("thread-local-random" . "java.util.concurrent.ThreadLocalRandom")
     ("securerandom" . "java.security.SecureRandom")
     ("optional" . "java.util.Optional")
     ;; java.util.stream (streams.ss): the JDK's pipeline head classes
@@ -1809,10 +2014,12 @@
     ("double-summary-stats" . "java.util.DoubleSummaryStatistics")
     ("stream-sink" . "java.util.stream.SpinedBuffer")
     ("string-tokenizer" . "java.util.StringTokenizer")
+    ("string-joiner" . "java.util.StringJoiner")
     ;; Collections/enumeration's anonymous class, as the JDK names it
     ("seq-enumeration" . "java.util.Collections$3")
     ("b64-encoder" . "java.util.Base64$Encoder")
     ("b64-decoder" . "java.util.Base64$Decoder")
+    ("hex-format" . "java.util.HexFormat")
     ("jolt-runtime" . "java.lang.Runtime")
     ;; NumberFormat/getInstance hands back a DecimalFormat on the JVM, and the one
     ;; numberformat shim is only ever built by those statics (host-static-methods.ss),
@@ -1871,6 +2078,7 @@
 (define (jch-superclass name)
   (cond
     ((string=? name "java.lang.Object") #f)
+    ((jch-array-class-name? name) "java.lang.Object")
     ((jch-interface? name) #f)
     ((not (jch-known? name)) #f)
     (else

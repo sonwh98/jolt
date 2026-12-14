@@ -209,10 +209,18 @@
 ;; (so the back end bare-indexes). A nilable struct keeps its :shape (so a guard
 ;; can narrow it back to a bare read), but is marked :nilable so the back end
 ;; keeps the nil-safe read path instead of a direct (nil-unsafe) slot accessor.
+;; A node that already carries every mark comes back as is (compared mark by
+;; mark: the node may be a whole subtree), so an unchanged infer pass rebuilds
+;; nothing (jolt.ir assoc-ir).
 (defn mark-struct [node t]
-  (let [n (assoc node :hint :struct)
-        n (if (get t :shape) (assoc n :shape (get t :shape)) n)]
-    (if (nilable? t) (assoc n :nilable true) n)))
+  (let [shape (get t :shape)]
+    (if (and (= :struct (get node :hint))
+             (or (nil? shape) (= shape (get node :shape)))
+             (or (not (nilable? t)) (true? (get node :nilable))))
+      node
+      (let [n (assoc node :hint :struct)
+            n (if shape (assoc n :shape shape) n)]
+        (if (nilable? t) (assoc n :nilable true) n)))))
 ;; a value provably neither nil nor false — the back end only builds a struct
 ;; (vs a phm) when every value is non-nil/non-false, so a map literal is a struct
 ;; only when all its values have such a type. Collections are non-nil.
@@ -229,7 +237,9 @@
 ;; non-string), so a (.m f-expr …) interop target types :str and emits the
 ;; string native directly. Per-namespace: clojure.core/replace is polymorphic,
 ;; clojure.string/replace is always a string.
-(def str-ret-fns #{"str" "name" "subs" "pr-str" "format"})
+;; subs is not here: it answers nil for a nil string (nil-punning, a
+;; :permissive divergence), so its result is not proven a string.
+(def str-ret-fns #{"str" "name" "pr-str" "format"})
 
 ;; --- interop return types ----------------------------------------------------
 ;; The type a `.method` call ANSWERS, keyed by the method name, per proven
@@ -270,6 +280,7 @@
     (= tt :kw) (get kw-method-ret m)
     (= tt :sb) (get sb-method-ret m)
     :else nil))
-(def string-ns-ret-fns
-  #{"upper-case" "lower-case" "capitalize" "trim" "triml" "trimr" "trim-newline"
-    "reverse" "replace" "replace-first" "join" "escape"})
+;; Only join: every other clojure.string transform answers nil for a nil s
+;; (stdlib/clojure/string.clj), so typing it :str would let string? fold to
+;; true and the all-string str path and the string interop natives take a nil.
+(def string-ns-ret-fns #{"join"})

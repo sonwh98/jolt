@@ -198,7 +198,7 @@
     ("File" "createTempFile" 2 3)
     ("FileChannel" "open" varargs)
     ("FileTime" "from" 1 2)
-    ("FileSystems" "newFileSystem" 2 3)
+    ("FileSystems" "newFileSystem" 1 2 3)
     ("AclEntry" "newBuilder" 0 1)
     ("Files" "deleteIfExists" 1)
     ("Files" "readString" 1 2)
@@ -253,15 +253,30 @@
     ("Files" "size" 1)
     ("Files" "write" varargs)
     ("GregorianCalendar" "getInstance" 0 1 2)
+    ("HexFormat" "fromHexDigits" 1 3)
+    ("HexFormat" "fromHexDigitsToLong" 1 3)
     ("Integer" "parseInt" 1 2 4)
     ("Integer" "toString" 1 2)
     ("Integer" "valueOf" 1 2)
+    ("Integer" "valueOf(reflect)" 1 2)
     ("Keyword" "find" 1 2)
     ("Keyword" "intern" 1 2)
     ("Long" "parseLong" 1 2 4)
     ("Long" "toString" 1 2)
     ("Long" "valueOf" 1 2)
     ("Math" "random" 0)
+    ("Math" "abs(reflect)" 1)
+    ("Math" "copySign(reflect)" 2)
+    ("Math" "getExponent(reflect)" 1)
+    ("Math" "max(reflect)" 2)
+    ("Math" "min(reflect)" 2)
+    ("Math" "nextAfter(reflect)" 2)
+    ("Math" "nextDown(reflect)" 1)
+    ("Math" "nextUp(reflect)" 1)
+    ("Math" "round(reflect)" 1)
+    ("Math" "scalb(reflect)" 2)
+    ("Math" "signum(reflect)" 1)
+    ("Math" "ulp(reflect)" 1)
     ("NumberFormat" "getCurrencyInstance" 0 1)
     ("NumberFormat" "getInstance" 0 1)
     ("NumberFormat" "getIntegerInstance" 0 1)
@@ -287,6 +302,7 @@
     ("Short" "parseShort" 1 2)
     ("Short" "toString" 1)
     ("Short" "valueOf" 1 2)
+    ("StrictMath" "random" 0)
     ("String" "format" varargs)
     ("String" "join" varargs)
     ("Symbol" "create" 1 2)
@@ -340,6 +356,23 @@
     ("executor-service" "awaitTermination" 2)
     ("executor-service" "invokeAll" 1 3)
     ("executor-service" "invokeAny" 1 3)
+    ("forkjoin-pool" "submit" 1 2)
+    ("forkjoin-pool" "execute" 1)
+    ("forkjoin-pool" "invokeAll" 1 3)
+    ("forkjoin-pool" "invokeAny" 1 3)
+    ("forkjoin-pool" "awaitTermination" 2)
+    ("forkjoin-pool" "isShutdown" 0)
+    ("forkjoin-pool" "isTerminated" 0)
+    ("forkjoin-pool" "getPoolSize" 0)
+    ("forkjoin-pool" "getActiveCount" 0)
+    ("forkjoin-pool" "toString" 0)
+    ("sync-queue" "offer" 1 3)
+    ("sync-queue" "poll" 0 2)
+    ("sync-queue" "toArray" 0 1)
+    ("executor-queue-view" "toArray" 0 1)
+    ("executor-queue-view-sync" "toArray" 0 1)
+    ("executor-queue-view-abq" "toArray" 0 1)
+    ("executor-queue-view-delayed" "toArray" 0 1)
     ("vthread-executor" "awaitTermination" 2)
     ("vthread-executor" "invokeAll" 1 3)
     ("vthread-executor" "invokeAny" 1 3)
@@ -390,6 +423,43 @@
     ("acl-entry-builder" "setPermissions" varargs)
     ("acl-entry-builder" "setFlags" varargs)
     ("nio-path" "toRealPath" varargs)
+    ("zip-file-system-provider" "newFileSystem" varargs)
+    ("zip-file-system-provider" "newInputStream" varargs)
+    ("zip-file-system-provider" "newOutputStream" varargs)
+    ("zip-file-system-provider" "newByteChannel" varargs)
+    ("zip-file-system-provider" "newDirectoryStream" 1 2)
+    ("zip-file-system-provider" "createDirectory" varargs)
+    ("zip-file-system-provider" "delete" 1)
+    ("zip-file-system-provider" "deleteIfExists" 1)
+    ("zip-file-system-provider" "copy" varargs)
+    ("zip-file-system-provider" "move" varargs)
+    ("zip-file-system-provider" "isSameFile" 2)
+    ("zip-file-system-provider" "isHidden" 1)
+    ("zip-file-system-provider" "getFileStore" 1)
+    ("zip-file-system-provider" "checkAccess" varargs)
+    ("zip-file-system-provider" "readAttributes" varargs)
+    ("zip-file-system-provider" "setAttribute" varargs)
+    ("zip-nio-filesystem" "getPath" varargs)
+    ("host-file-system-provider" "newFileSystem" varargs)
+    ("host-file-system-provider" "newInputStream" varargs)
+    ("host-file-system-provider" "newOutputStream" varargs)
+    ("host-file-system-provider" "newByteChannel" varargs)
+    ("host-file-system-provider" "newDirectoryStream" 1 2)
+    ("host-file-system-provider" "createDirectory" varargs)
+    ("host-file-system-provider" "createSymbolicLink" varargs)
+    ("host-file-system-provider" "createLink" 2)
+    ("host-file-system-provider" "delete" 1)
+    ("host-file-system-provider" "deleteIfExists" 1)
+    ("host-file-system-provider" "readSymbolicLink" 1)
+    ("host-file-system-provider" "copy" varargs)
+    ("host-file-system-provider" "move" varargs)
+    ("host-file-system-provider" "isSameFile" 2)
+    ("host-file-system-provider" "isHidden" 1)
+    ("host-file-system-provider" "getFileStore" 1)
+    ("host-file-system-provider" "checkAccess" varargs)
+    ("host-file-system-provider" "getFileAttributeView" varargs)
+    ("host-file-system-provider" "readAttributes" varargs)
+    ("host-file-system-provider" "setAttribute" varargs)
     ("embedded-file-system-provider" "getScheme" 0)
     ("embedded-file-system-provider" "newFileSystem" varargs)
     ("embedded-file-system-provider" "getFileSystem" 1)
@@ -444,7 +514,6 @@
     ("embedded-file-store" "getFileStoreAttributeView" 1)
     ("embedded-principal-lookup" "lookupPrincipalByName" 1)
     ("embedded-principal-lookup" "lookupPrincipalByGroupName" 1)
-    ("host-byte-channel" "position" 0 1)
     ("embedded-watch-service" "poll" 0 2)
     ("embedded-watch-service" "take" 0)
     ("embedded-watch-service" "close" 0)
@@ -591,6 +660,17 @@
     ("splittable-random" "nextDouble" 0 1 2)
     ("splittable-random" "nextInt" 0 1 2)
     ("splittable-random" "nextLong" 0 1 2)
+    ("thread-local-random" "nextInt" 0 1 2)
+    ("thread-local-random" "nextLong" 0 1 2)
+    ("thread-local-random" "nextDouble" 0 1 2)
+    ("thread-local-random" "nextFloat" 0 1 2)
+    ("thread-local-random" "nextGaussian" 0 2)
+    ("thread-local-random" "ints" 0 1 2 3)
+    ("thread-local-random" "longs" 0 1 2 3)
+    ("thread-local-random" "doubles" 0 1 2 3)
+    ("hex-format" "formatHex" 1 2 3 4)
+    ("hex-format" "parseHex" 1 3)
+    ("hex-format" "toHexDigits" 1 2)
     ("reader-adapter" "mark" 1)
     ("reader-adapter" "read" 0 1 3)
     ("reentrant-lock" "tryLock" 0 2)
@@ -647,6 +727,248 @@
             f))
       f))
 
+;; ---- an argument no primitive overload fits -----------------------------------
+;; The Reflector matches a primitive parameter only to that primitive's box
+;; (paramArgTypeMatch): an int to an Integer or a Long, a long to a Long, a double
+;; or float to a Double or a Float, a char to a Character, and never to nil. So a
+;; call to a static with SEVERAL overloads at that argument count, made with an
+;; argument at a position every one of them declares primitive, fits none when
+;; no overload's primitive there takes it: (Character/isDigit (identity "a")),
+;; (Character/getType (identity 1.5)) and (Math/abs (identity nil)) are all "No
+;; matching method ... found taking 1 args", an IllegalArgumentException
+;; (jolt#1928, jolt-0gxit). And a Long the Reflector hands an int parameter is
+;; its intValue, which wraps: (Character/isLetter (identity 4294967393)) asks
+;; about 97.
+;;
+;; Only a call the compiler could not resolve reaches the shim this way: an
+;; argument jolt types as a primitive arrives converted, and an untyped one is
+;; exactly the call the JVM compiler leaves to the Reflector. A member with ONE
+;; overload at that count has no row: the JVM compiler resolves to it directly
+;; and unboxes, which its shim does (Character/isAlphabetic,
+;; Long/numberOfLeadingZeros).
+;;
+;; Each row is (key member count (position kind ...) ...): the positions, counted
+;; from 0, where every public static overload of that count takes a primitive,
+;; and the primitives they take there, read by reflection from the JDK. A member
+;; may have one row per count. Registration wraps the member: an argument of the
+;; shape the shim takes as it is (a char where a char overload is, a fixnum in
+;; range where an int or long one is, a flonum where a double or float one is)
+;; reaches it untouched, so a correct call pays a type test or two; anything else
+;; takes the full match, which refuses what no kind takes and wraps a long for a
+;; position no long overload has. `make hostnilprim` fails on a row that names
+;; nothing registered at that count, and on a row whose member does not refuse.
+(define host-static-nil-prim-rows
+  '(
+    ("Arrays" "compare" 6 (1 int) (2 int) (4 int) (5 int))
+    ("Arrays" "compareUnsigned" 6 (1 int) (2 int) (4 int) (5 int))
+    ("Arrays" "copyOf" 2 (1 int))
+    ("Arrays" "copyOfRange" 3 (1 int) (2 int))
+    ("Arrays" "fill" 4 (1 int) (2 int))
+    ("Arrays" "mismatch" 6 (1 int) (2 int) (4 int) (5 int))
+    ("Arrays" "sort" 3 (1 int) (2 int))
+    ("Arrays" "stream" 3 (1 int) (2 int))
+    ("BigDecimal" "valueOf" 1 (0 long double))
+    ("Character" "codePointAt" 2 (1 int))
+    ("Character" "codePointBefore" 2 (1 int))
+    ("Character" "codePointCount" 3 (1 int) (2 int))
+    ("Character" "digit" 2 (0 char int) (1 int))
+    ("Character" "getDirectionality" 1 (0 char int))
+    ("Character" "getNumericValue" 1 (0 char int))
+    ("Character" "getType" 1 (0 char int))
+    ("Character" "isDefined" 1 (0 char int))
+    ("Character" "isDigit" 1 (0 char int))
+    ("Character" "isISOControl" 1 (0 char int))
+    ("Character" "isIdentifierIgnorable" 1 (0 char int))
+    ("Character" "isJavaIdentifierPart" 1 (0 char int))
+    ("Character" "isJavaIdentifierStart" 1 (0 char int))
+    ("Character" "isLetter" 1 (0 char int))
+    ("Character" "isLetterOrDigit" 1 (0 char int))
+    ("Character" "isLowerCase" 1 (0 char int))
+    ("Character" "isMirrored" 1 (0 char int))
+    ("Character" "isSpaceChar" 1 (0 char int))
+    ("Character" "isTitleCase" 1 (0 char int))
+    ("Character" "isUnicodeIdentifierPart" 1 (0 char int))
+    ("Character" "isUnicodeIdentifierStart" 1 (0 char int))
+    ("Character" "isUpperCase" 1 (0 char int))
+    ("Character" "isWhitespace" 1 (0 char int))
+    ("Character" "toLowerCase" 1 (0 char int))
+    ("Character" "toString" 1 (0 char int))
+    ("Character" "toTitleCase" 1 (0 char int))
+    ("Character" "toUpperCase" 1 (0 char int))
+    ("Math" "abs" 1 (0 int long float double))
+    ("Math" "absExact" 1 (0 int long))
+    ("Math" "addExact" 2 (0 int long) (1 int long))
+    ("Math" "ceilDiv" 2 (0 int long) (1 int long))
+    ("Math" "ceilDivExact" 2 (0 int long) (1 int long))
+    ("Math" "ceilMod" 2 (0 int long) (1 int long))
+    ("Math" "clamp" 3 (0 long float double) (1 int long float double) (2 int long float double))
+    ("Math" "copySign" 2 (0 float double) (1 float double))
+    ("Math" "decrementExact" 1 (0 int long))
+    ("Math" "divideExact" 2 (0 int long) (1 int long))
+    ("Math" "floorDiv" 2 (0 int long) (1 int long))
+    ("Math" "floorDivExact" 2 (0 int long) (1 int long))
+    ("Math" "floorMod" 2 (0 int long) (1 int long))
+    ("Math" "fma" 3 (0 float double) (1 float double) (2 float double))
+    ("Math" "getExponent" 1 (0 float double))
+    ("Math" "incrementExact" 1 (0 int long))
+    ("Math" "max" 2 (0 int long float double) (1 int long float double))
+    ("Math" "min" 2 (0 int long float double) (1 int long float double))
+    ("Math" "multiplyExact" 2 (0 int long) (1 int long))
+    ("Math" "negateExact" 1 (0 int long))
+    ("Math" "nextAfter" 2 (0 float double) (1 double))
+    ("Math" "nextDown" 1 (0 float double))
+    ("Math" "nextUp" 1 (0 float double))
+    ("Math" "round" 1 (0 float double))
+    ("Math" "scalb" 2 (0 float double) (1 int))
+    ("Math" "signum" 1 (0 float double))
+    ("Math" "subtractExact" 2 (0 int long) (1 int long))
+    ("Math" "ulp" 1 (0 float double))
+    ("Objects" "checkIndex" 2 (0 int long) (1 int long))
+    ("StrictMath" "abs" 1 (0 int long float double))
+    ("StrictMath" "absExact" 1 (0 int long))
+    ("StrictMath" "addExact" 2 (0 int long) (1 int long))
+    ("StrictMath" "ceilDiv" 2 (0 int long) (1 int long))
+    ("StrictMath" "ceilDivExact" 2 (0 int long) (1 int long))
+    ("StrictMath" "ceilMod" 2 (0 int long) (1 int long))
+    ("StrictMath" "clamp" 3 (0 long float double) (1 int long float double) (2 int long float double))
+    ("StrictMath" "copySign" 2 (0 float double) (1 float double))
+    ("StrictMath" "decrementExact" 1 (0 int long))
+    ("StrictMath" "divideExact" 2 (0 int long) (1 int long))
+    ("StrictMath" "floorDiv" 2 (0 int long) (1 int long))
+    ("StrictMath" "floorDivExact" 2 (0 int long) (1 int long))
+    ("StrictMath" "floorMod" 2 (0 int long) (1 int long))
+    ("StrictMath" "fma" 3 (0 float double) (1 float double) (2 float double))
+    ("StrictMath" "getExponent" 1 (0 float double))
+    ("StrictMath" "incrementExact" 1 (0 int long))
+    ("StrictMath" "max" 2 (0 int long float double) (1 int long float double))
+    ("StrictMath" "min" 2 (0 int long float double) (1 int long float double))
+    ("StrictMath" "multiplyExact" 2 (0 int long) (1 int long))
+    ("StrictMath" "negateExact" 1 (0 int long))
+    ("StrictMath" "nextAfter" 2 (0 float double) (1 double))
+    ("StrictMath" "nextDown" 1 (0 float double))
+    ("StrictMath" "nextUp" 1 (0 float double))
+    ("StrictMath" "round" 1 (0 float double))
+    ("StrictMath" "scalb" 2 (0 float double) (1 int))
+    ("StrictMath" "signum" 1 (0 float double))
+    ("StrictMath" "subtractExact" 2 (0 int long) (1 int long))
+    ("StrictMath" "ulp" 1 (0 float double))
+    ))
+;; A position's kinds as bits: 1 char, 2 int, 4 long, 8 double or float.
+(define (host-prim-kind-mask kinds)
+  (fold-left (lambda (m k) (fxior m (case k ((char) 1) ((int) 2) ((long) 4) ((float double) 8) (else 0))))
+             0 kinds))
+;; "Key/member" -> ((count (position . mask) ...) ...), one entry per row
+(define host-static-nil-prims
+  (let ((t (make-hashtable string-hash string=?)))
+    (for-each (lambda (r)
+                (let ((k (string-append (car r) "/" (cadr r))))
+                  (hashtable-set! t k (cons (cons (caddr r)
+                                                  (map (lambda (p) (cons (car p) (host-prim-kind-mask (cdr p))))
+                                                       (cdddr r)))
+                                            (hashtable-ref t k '())))))
+              host-static-nil-prim-rows)
+    t))
+(define (host-nil-prim-refuse member n)
+  (throw-jvm 'IllegalArgumentException
+             (string-append "No matching method " member " found taking "
+                            (number->string n) " args")))
+;; Whether X has a shape the shim takes as it is at a position of kinds MASK (0:
+;; no guard there). Open code: it sits in front of Character/isDigit and Math/max.
+(define-syntax host-prim-fast?
+  (syntax-rules ()
+    ((_ m x)
+     (let ((v x))
+       (or (fx=? m 0)
+           (cond ((fixnum? v)
+                  (or (not (fx=? 0 (fxand m 4)))
+                      (and (not (fx=? 0 (fxand m 2))) (fx>=? v -2147483648) (fx<=? v 2147483647))))
+                 ((char? v) (not (fx=? 0 (fxand m 1))))
+                 ((flonum? v) (not (fx=? 0 (fxand m 8))))
+                 (else #f)))))))
+;; The Reflector's match of X at a position of kinds MASK: the argument as the
+;; shim should see it, or FAIL when no kind there takes it. jolt has one integer
+;; type, so every integer in the long range reads as a Long; a BigInt, a Ratio,
+;; a BigDecimal, nil and anything that is no number or char fit nothing.
+(define (host-prim-fit x m fail)
+  (cond ((fx=? m 0) x)
+        ((or (char? x) (jsurr? x)) (if (not (fx=? 0 (fxand m 1))) x fail))
+        ((and (number? x) (exact? x) (integer? x)
+              (<= -9223372036854775808 x 9223372036854775807))
+         (cond ((not (fx=? 0 (fxand m 4))) x)
+               ((not (fx=? 0 (fxand m 2))) (jvm-wrap x 32))
+               (else fail)))
+        ((or (flonum? x) (jfloat? x)) (if (not (fx=? 0 (fxand m 8))) x fail))
+        (else fail)))
+;; The call past the fast path: every guarded argument through the match, then
+;; the shim with what the match made of them.
+(define (host-prim-slow member f masks args)
+  (let ((fail (list 'fail)))
+    (let loop ((as args) (ms masks) (acc '()))
+      (if (null? as)
+          (apply f (reverse acc))
+          (let ((v (host-prim-fit (car as) (car ms) fail)))
+            (if (eq? v fail)
+                (host-nil-prim-refuse member (length args))
+                (loop (cdr as) (cdr ms) (cons v acc))))))))
+;; The member as registration stores it, keeping its arity mask. The one- to
+;; three-argument calls test their positions without consing an argument list:
+;; Math/max and Character/isDigit are hot on an untyped argument. One wrapper per
+;; procedure and member, as for host-arity-declared: the FQN and the simple name
+;; hand the same procedure over twice, and must store the same value.
+(define host-nil-prim-wrappers (make-weak-eq-hashtable))   ; f -> ((key . wrapper) ...)
+(define (host-nil-prim-declared key member f)
+  (let ((guards (and (procedure? f)
+                     (hashtable-ref host-static-nil-prims (string-append key "/" member) #f))))
+    (if (not guards)
+        f
+        (let* ((rk (string-append key "/" member))
+               (known (hashtable-ref host-nil-prim-wrappers f '()))
+               (hit (assoc rk known)))
+          (if hit
+              (cdr hit)
+              (let* ((masks (lambda (n)       ; the kinds mask of each position at count n
+                              (let ((g (assv n guards)))
+                                (let loop ((i (fx- n 1)) (acc '()))
+                                  (if (fx<? i 0)
+                                      acc
+                                      (loop (fx- i 1)
+                                            (cons (let ((p (and g (assv i (cdr g))))) (if p (cdr p) 0)) acc)))))))
+                     (m1 (masks 1)) (m2 (masks 2)) (m3 (masks 3))
+                     (k10 (car m1)) (k20 (car m2)) (k21 (cadr m2))
+                     (k30 (car m3)) (k31 (cadr m3)) (k32 (caddr m3))
+                     (mask (procedure-arity-mask f))
+                     ;; a member of one fixed count is wrapped by a lambda of that
+                     ;; count, which has its mask already: no arity wrapper
+                     ;; between the call and the test
+                     (w (case mask
+                          ((2) (lambda (a)
+                                 (if (host-prim-fast? k10 a) (f a) (host-prim-slow member f m1 (list a)))))
+                          ((4) (lambda (a b)
+                                 (if (and (host-prim-fast? k20 a) (host-prim-fast? k21 b))
+                                     (f a b)
+                                     (host-prim-slow member f m2 (list a b)))))
+                          (else
+                        (make-arity-wrapper-procedure
+                          (case-lambda
+                            ((a)
+                             (if (host-prim-fast? k10 a) (f a) (host-prim-slow member f m1 (list a))))
+                            ((a b)
+                             (if (and (host-prim-fast? k20 a) (host-prim-fast? k21 b))
+                                 (f a b)
+                                 (host-prim-slow member f m2 (list a b))))
+                            ((a b c)
+                             (if (and (host-prim-fast? k30 a) (host-prim-fast? k31 b) (host-prim-fast? k32 c))
+                                 (f a b c)
+                                 (host-prim-slow member f m3 (list a b c))))
+                            (args
+                             (let ((n (length args)))
+                               (if (assv n guards)
+                                   (host-prim-slow member f (masks n) args)
+                                   (apply f args)))))
+                          mask #f)))))
+                (hashtable-set! host-nil-prim-wrappers f (cons (cons rk w) known))
+                w))))))
+
 ;; ---- what a static site may cache ------------------------------------------
 ;; A `Class/member` site caches what the name resolved to (host-static-site
 ;; below). That answer holds until the registry changes, and the registry changes
@@ -691,6 +1013,28 @@
 ;; members: list of (str . val/proc)
 (define (class-statics-merge! name members)
   (class-statics-write! name members #t))
+;; A deftype's or defrecord's own statics (create, getBasis), under its
+;; "ns.Name" tag in a table of its own. class-statics-merge! looks the tag up,
+;; misses, and merges into whatever the SIMPLE name already holds: a second
+;; ns's R took the first's table and replaced its create, so (a1.R/create m)
+;; built an a2.R, and a type named like a host class added its members to that
+;; class. The simple name follows the ctor table's rule (protocols.ss): it
+;; points at the newest user type's table, never over a host class's statics.
+(define user-type-statics-tables (make-weak-eq-hashtable))
+(define (user-type-statics-merge! tag members)
+  (jolt-with-mutex host-registry-mu
+    (let* ((short (short-class-name tag))
+           (h (or (hashtable-ref class-statics-tbl tag #f)
+                  (let ((h (make-hashtable string-hash string=?)))
+                    (hashtable-set! user-type-statics-tables h #t)
+                    h)))
+           (sh (hashtable-ref class-statics-tbl short #f)))
+      (hashtable-set! class-statics-tbl tag h)
+      (when (and (not (string=? short tag))
+                 (or (not sh) (hashtable-ref user-type-statics-tables sh #f)))
+        (hashtable-set! class-statics-tbl short h))
+      (for-each (lambda (p) (hashtable-set! h (car p) (cdr p))) members)
+      (host-static-epoch-bump!))))
 ;; Replace members as they are (class-model.ss promotes Long/TYPE from a name to
 ;; the class token): not a second registration, so not reported as one.
 (define (class-statics-replace! name members)
@@ -708,7 +1052,9 @@
       (unless (string=? name short)
         (hashtable-set! class-statics-tbl short h))
       (for-each (lambda (p)
-                  (let ((v (host-arity-declared host-static-arities short (car p) (cdr p) #f))
+                  (let ((v (host-nil-prim-declared
+                             short (car p)
+                             (host-arity-declared host-static-arities short (car p) (cdr p) #f)))
                         (old (hashtable-ref h (car p) #f)))
                     (when (and old report?) (registry-collision! "static" name (car p) old v))
                     (hashtable-set! h (car p) v)))
@@ -921,6 +1267,67 @@
                             (walk (fx+ i 1) seen acc)
                             (walk (fx+ i 1) (cons n seen)
                                   (cons (cons n (vector-ref procs i)) acc))))))))))))
+
+;; ---- bean properties ---------------------------------------------------------
+;; clojure.core/bean reads a value's JavaBean properties: each no-arg getX/isX
+;; method, keyed by the decapitalized rest (getStackTrace -> :stackTrace), plus
+;; :class. A jhost's members are data already (host-method-entries); a value
+;; whose methods are a dispatch over the receiver (a throwable) declares its
+;; getters by class name here instead, and every class on its ancestry
+;; contributes, as a superclass's getters are the subclass's properties.
+(define bean-getter-tbl (make-hashtable string-hash string=?))   ; fqn -> names
+(define (register-bean-getters! fqn names)
+  (host-registry-write!
+   (lambda () (hashtable-set! bean-getter-tbl fqn
+                              (append names (hashtable-ref bean-getter-tbl fqn '()))))))
+;; java.beans.Introspector's rule: getX or isX, X starting uppercase; getClass is
+;; the :class property, read separately.
+(define (bean-getter-property name)
+  (let ((n (string-length name)))
+    (define (prop i)
+      (and (fx<? i n) (char-upper-case? (string-ref name i))
+           (let ((rest (substring name i n)))
+             ;; Introspector.decapitalize: URL stays URL, Message becomes message
+             (if (and (fx>? (string-length rest) 1) (char-upper-case? (string-ref rest 1)))
+                 rest
+                 (string-append (string (char-downcase (string-ref rest 0)))
+                                (substring rest 1 (string-length rest)))))))
+    (cond ((string=? name "getClass") #f)
+          ((and (fx>? n 3) (string=? (substring name 0 3) "get")) (prop 3))
+          ((and (fx>? n 2) (string=? (substring name 0 2) "is")) (prop 2))
+          (else #f))))
+;; {property-keyword -> no-arg fn reading it from X}. The fns are called only when
+;; a property is read: bean is lazy on the JVM, and some getters change state
+;; (getAndIncrement) or block.
+(define (jolt-bean-getters x)
+  (let ((acc (make-hashtable string-hash string=?)))
+    (define (add! name thunk)
+      (let ((p (bean-getter-property name)))
+        (when (and p (not (hashtable-ref acc p #f))) (hashtable-set! acc p thunk))))
+    (when (jhost? x)
+      (for-each (lambda (e)
+                  (let ((f (cdr e)))
+                    ;; a getter takes the receiver alone
+                    (when (and (procedure? f) (logbit? 1 (procedure-arity-mask f)))
+                      (add! (car e) (lambda () (f x))))))
+                (host-method-entries (jhost-tag x))))
+    (let ((c (jolt-class x)))
+      (when (jclass? c)
+        (for-each (lambda (cn)
+                    ;; registered by full name or simple name
+                    (for-each (lambda (m)
+                                (add! m (lambda () (record-method-dispatch x m jolt-nil))))
+                              (append (hashtable-ref bean-getter-tbl cn '())
+                                      (let ((sn (jch-last-segment cn)))
+                                        (if (string=? sn cn) '()
+                                            (hashtable-ref bean-getter-tbl sn '()))))))
+                  (cons (jclass-name c) (jch-closure (jclass-name c))))))
+    (hashtable-set! acc "class" (lambda () (jolt-class x)))
+    (let-values (((ks vs) (hashtable-entries acc)))
+      (let loop ((i 0) (m (jolt-hash-map)))
+        (if (fx=? i (vector-length ks)) m
+            (loop (fx+ i 1) (jolt-assoc m (keyword #f (vector-ref ks i)) (vector-ref vs i))))))))
+(def-var! "jolt.host" "bean-getters" jolt-bean-getters)
 
 (define (lookup-class h-tbl name)
   (or (hashtable-ref h-tbl name #f)
@@ -1197,6 +1604,25 @@
                 (set! class-arms-last (cons k e))
                 n)))))))
 
+;; Object's instance methods on a Class object that the class table does not
+;; carry: (.equals String String), (.hashCode Long). A call on a class token
+;; reaches here only after the class table missed, and is read as a static of
+;; the named class first; when that class registers no static of the name taking
+;; this many arguments, the Class object answers it, as the JVM's compiler does
+;; for (.equals String String). The hash is the one hash answers, so
+;; (= (hash Long) (.hashCode Long)).
+(define class-object-methods
+  (list (cons "equals" (lambda (self o) (jolt=2 self o)))
+        (cons "hashCode" (lambda (self) (nm-hash self)))))
+(define (class-object-method cls name nargs)
+  (let ((m (assoc name class-object-methods)))
+    (and m
+         (host-arity-ok? (cdr m) nargs #t)
+         (let* ((h (lookup-class class-statics-tbl cls))
+                (v (and h (hashtable-ref h name #f))))
+           (not (and (procedure? v) (host-arity-ok? v nargs #f))))
+         (cdr m))))
+
 ;; record-method-dispatch (records.ss) gets a jhost arm: dispatch (.method obj a*)
 ;; through the tag's method table.
 (define host-type-arm
@@ -1236,8 +1662,10 @@
                                    (char=? (string-ref method-name 0) #\-))
                               (substring method-name 1 (string-length method-name))
                               method-name))
-                   (v (host-static-ref (jclass-name obj) mname)))
-              (cond ((procedure? v) (apply v args))
+                   (om (class-object-method (jclass-name obj) mname (length args)))
+                   (v (if om om (host-static-ref (jclass-name obj) mname))))
+              (cond (om (apply om obj args))
+                    ((procedure? v) (apply v args))
                     ((null? args) v)
                     (else (throw-jvm (quote IllegalArgumentException)
                             (string-append (jclass-name obj) "/" mname
@@ -1471,6 +1899,11 @@
     (cond ((string=? name "matcher") (and (fx=? n 1) jolt-re-matcher))
           ((string=? name "pattern") (and (fx=? n 0) regex-t-source))
           (else #f))))
+;; For a pmap, dot-coll-method answers (.valAt m k) with (jolt-get m k).
+;; Cache that procedure so repeated lookups skip the argument vector and arm walk.
+(register-record-method-resolver! (record-type-descriptor pmap)
+  (lambda (name n)
+    (and (fx=? n 1) (string=? name "valAt") jolt-get)))
 (define (jolt-host-site-call0 site obj name) (host-site-call site obj name ()))
 (define (jolt-host-site-call1 site obj name a) (host-site-call site obj name (a)))
 (define (jolt-host-site-call2 site obj name a b) (host-site-call site obj name (a b)))
@@ -1547,32 +1980,8 @@
     ("longValue" (num-integral n 64))
     ("doubleValue" (or (num-flo n) (inexact (jolt-need-num n))))
     ("floatValue" (make-jfloat (flsingle (or (num-flo n) (inexact (jolt-need-num n))))))
-    ;; Comparable.compareTo: -1/0/1, a double by Double.compare (NaN above
-    ;; everything, -0.0 below 0.0). Long, Double and Float compare only to their
-    ;; own class, and the reflector's cast of the argument is what raises; a Ratio
-    ;; takes any number (Numbers.compare). jolt's one integer answers for a Long.
-    ("compareTo"
-     (begin
-     (let ((o (car args)))
-       (unless (or (num-ratio? n)
-                   (cond ((jfloat? n) (jfloat? o))
-                         ((flonum? n) (flonum? o))
-                         (else (num-exact-integer? o))))
-         (throw-jvm 'ClassCastException
-                    (string-append "Cannot cast " (jolt-class-name o) " to "
-                                   (cond ((jfloat? n) "java.lang.Float")
-                                         ((flonum? n) "java.lang.Double")
-                                         (else "java.lang.Long"))))))
-     (let ((a (or (num-flo n) n)) (b (let ((o (car args))) (or (num-flo o) (jolt-need-num o)))))
-       (if (or (flonum? a) (flonum? b))
-           (let ((x (inexact a)) (y (inexact b)))
-             (cond ((nan? x) (if (nan? y) 0 1))
-                   ((nan? y) -1)
-                   ((fl< x y) -1) ((fl> x y) 1)
-                   ;; equal, so only the sign of a zero tells them apart
-                   ((and (fl= x 0.0) (not (eqv? x y))) (if (eqv? x -0.0) -1 1))
-                   (else 0)))
-           (cond ((< a b) -1) ((> a b) 1) (else 0))))))
+    ;; Comparable.compareTo, shared with the Gambit host (records-interop.ss)
+    ("compareTo" (jolt-num-compare-to n (car args)))
     ("numerator" (if (num-ratio? n) (numerator n) (dispatch-miss n "numerator" args)))
     ("denominator" (if (num-ratio? n) (denominator n) (dispatch-miss n "denominator" args)))
     ;; .toString(radix) — BigInteger/Integer render in a base, lowercase like the
@@ -1581,7 +1990,11 @@
     ;; it follows BigInteger: a radix outside 2..36 renders in base 10 rather than
     ;; raising, and a double has no such overload.
     ("toString"
-     (cond ((null? args) (jolt-num->string n))
+     ;; Double.toString spells the non-finite values Infinity and NaN; the
+     ;; ##Inf spelling is the reader's, which jolt-num->string renders for pr.
+     ;; cl-format's ~f reads its digits off this.
+     (cond ((and (null? args) (flonum? n) (not (finite? n))) (jolt-str-render-one n))
+           ((null? args) (jolt-num->string n))
            ((and (exact? n) (integer? n))
             (let ((radix (jnum->exact (car args))))
               (string-downcase
@@ -1714,7 +2127,9 @@
               "java.net.Inet6Address" "java.net.InterfaceAddress"
               "java.net.NetworkInterface" "java.net.Socket"
               "java.net.ServerSocket" "java.net.InetSocketAddress"
-              "java.net.StandardSocketOptions"))
+              "java.net.StandardSocketOptions" "java.net.UnixDomainSocketAddress"
+              "java.nio.channels.SocketChannel" "java.nio.channels.ServerSocketChannel"
+              "java.nio.channels.Channels"))
            (box #f))))
 (define lib-class-providers core-class-providers)
 

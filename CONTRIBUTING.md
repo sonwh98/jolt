@@ -18,13 +18,17 @@ the second Scheme backend, and the test gates. For using jolt, see
 
 ## Build from source
 
-Running from source has no build step. The bootstrap seed
-(`host/chez/seed/{prelude,image}.ss`) is checked in, so a fresh clone runs
-immediately:
+Running from source needs one step after cloning: `make seed` builds the
+patched Chez (as `make deps` does) and mints the bootstrap seed,
+`host/chez/seed/{prelude,image}.ss`. The seed is generated, not tracked: it is
+built from the pinned stage0 seed (`host/chez/stage0.lock`, fetched once into
+`.cache/stage0/` and checked against its sha256) by running
+`host/chez/bootstrap.ss` until it reproduces itself, about 20 s per pass.
 
 ```bash
 git clone --recurse-submodules https://github.com/jolt-lang/jolt.git
 cd jolt
+make seed
 bin/jolt -e '(+ 1 2)'        # => 3
 ```
 
@@ -41,14 +45,17 @@ GitHub's auto-generated "Source code (zip/tar.gz)" archives on the releases page
 do **not** contain submodules, so they can't run or build — clone the repo
 instead.
 
-`bin/jolt` needs a **threaded Chez Scheme 10.x** on `PATH` as `chez` or
-`chezscheme`; set `JOLT_CHEZ` to point at a specific one. `make` uses a Chez on
-`PATH` at or above its pinned version as-is, and provisions its own 10.4.1 only
-when nothing qualifies. It exports `JOLT_CHEZ` so both halves of a build agree —
-running `bin/jolt` by hand against a 9.x picks up whatever primitive that
-release predates (`variable flvector? is not bound`) — and, when provisioning
-did run, `JOLT_CC` too, so the standalone binary links with the same GCC that
-built Chez instead of whatever `cc` happens to resolve to.
+jolt runs on a threaded Chez Scheme 10.x that carries its kernel patches
+(`host/chez/chez-patches`). `make deps` builds the pinned 10.4.1 with them into
+`.cache/local`; a Chez on `PATH` is never used, since nothing says it is
+patched. `bin/jolt` takes `JOLT_CHEZ` when set, else the Chez that built the dev
+image (`target/dev/flat.chez`), else the one `make` provisioned. `make` exports
+`JOLT_CHEZ` so both halves of a build agree, and `JOLT_CC`, so the standalone
+binary links with the compiler that built Chez. An explicit `CHEZ=` without the
+patches (Homebrew's, a distro's) still runs jolt, with the degradations
+`ci/apply-chez-patches.sh` lists. The gates that test a patch report and pass on
+it, unless `JOLT_REQUIRE_LOCKFREE_CHEZ=1` says the kernel must be patched, as CI
+does.
 
 `make build` provisions [Chez Scheme](https://cisco.github.io/ChezScheme/) and a
 C compiler locally through [Makes](https://github.com/makeplus/makes), then
@@ -62,25 +69,33 @@ but running jolt does not.
 
 After changing a compiler source — the reader (`host/chez/reader.ss`), the
 analyzer/IR/backend (`jolt-core/jolt/*.clj`), or the `clojure.core` overlay
-(`jolt-core/clojure/core/*.clj`) — re-mint the seed:
+(`jolt-core/clojure/core/*.clj`) — the seed has to be re-minted. Every make
+target that loads the seed does it first: `make seed` compares a hash of the
+seed's inputs with `host/chez/seed/.stamp` and re-mints when they differ (also
+after a pull that changed them). To force it:
 
 ```bash
 make remint                   # iterates host/chez/bootstrap.ss to a byte-fixpoint,
-                              # then cross-mints host/gambit/seed/ from the result
+                              # then checks the Gambit seed still mints from it
 ```
 
-A change that is not followed by `make remint` silently does nothing: the
-checked-in seed still carries the old code, and rebuilding the binary alone does
-not help. Both seeds travel together — `make gambitseedcheck` (in `make ci`)
-holds `host/gambit/seed/` to the same sources, so commit what `remint` wrote
-under both `host/chez/seed/` and `host/gambit/seed/`.
+`bin/jolt` run directly does not check: after an edit it runs the old seed
+until a make target (or `make seed`) re-mints it. There is nothing to commit:
+neither seed is tracked. The Gambit seed, `host/gambit/seed/`, is minted from
+the Chez seed by the Gambit gates before they run, and `make gambitseedcheck`
+(in `make ci`) checks that it still mints on a machine without Gambit.
+
+When the sources stop building from stage0 (a change the old compiler cannot
+compile), `make selfhost` fails; bump the pin with `sh tools/stage0-bump.sh`,
+which publishes the current seed as a `stage0-*` prerelease and rewrites
+`host/chez/stage0.lock`.
 
 That trap extends past `jolt-core/`. `ei-prelude-ns-files` in
 `host/chez/emit-image.ss` also compiles seven `stdlib/` namespaces into the seed
 — `clojure.string`, `clojure.walk`, `clojure.template`, `clojure.edn`,
 `clojure.set`, `clojure.pprint`, `clojure.repl`. At runtime a `require` of any of
 them no-ops, because the vars are already in the image, so an edit to one is
-invisible until the seed is re-minted. Every other `stdlib/` namespace loads off
+invisible to a direct `bin/jolt` until the seed is re-minted. Every other `stdlib/` namespace loads off
 the source roots and needs no re-mint.
 
 ## Standalone jolt binary
@@ -125,10 +140,10 @@ source roots below are split by *when* they load:
   for libraries such as muuntaja that are written against it. They aren't part of
   the language, so they stay out of `stdlib/`.
 
-`bin/jolt` loads the checked-in seed and the spine, then compiles and evaluates on
-Chez (read → analyze → IR → emit → eval). `host/chez/bootstrap.ss` rebuilds that
-seed from source on pure Chez; the build is a self-hosting fixpoint (a rebuild
-reproduces the checked-in seed byte-for-byte).
+`bin/jolt` loads the seed and the spine, then compiles and evaluates on Chez
+(read → analyze → IR → emit → eval). `host/chez/bootstrap.ss` rebuilds that seed
+from source on pure Chez; the build is a self-hosting fixpoint (a rebuild
+reproduces the seed byte-for-byte).
 
 `host/gambit/` is the same overlay on a second Scheme — its own adapter, kernel,
 and cross-minted seed. See [Scheme backends](#scheme-backends).
@@ -165,7 +180,8 @@ make gambitunbound            # gate: every Scheme global the boot references is
 make gambitvars               # gate: every var the boot interns is bound
 make gambitstatics            # gate: every Class/member and (new Class) the seed emits resolves
 make gambittwins              # gate: every call-position macro has an eval twin (grep only)
-make gambitseed               # re-mint host/gambit/seed/ (runs on Chez, after a seed change)
+make gambitseed               # mint host/gambit/seed/ for running a gsi script by hand
+                              # (runs on Chez; the gates mint it themselves)
 make gambitweb                # => target/gambit/jolt-web.js, the browser bundle
 make gambitweb PROFILE=repl   # a smaller bundle (see Build profiles below)
 make gambitprofile            # gate: reduced profile runs, excluded features report
@@ -266,7 +282,7 @@ calls into Scheme.
 make test                     # the full gate
 make corpus                   # conformance corpus vs the JVM-sourced spec
 make unit                     # host-specific unit cases
-make selfhost                 # bootstrap fixpoint (rebuild == checked-in seed)
+make selfhost                 # bootstrap fixpoint: rebuilt from stage0 == host/chez/seed
 make smoke                    # bin/jolt CLI smoke
 make errorreport              # what a failing program PRINTS, pinned per case
 make sci                      # load borkdude/sci's source through jolt (compat stress)

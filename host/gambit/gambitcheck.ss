@@ -150,7 +150,18 @@
     sa-ufx* sa-ufxior sa-ufxsra sa-ufxsll sa-ustring-set!
     sa-uflvector-ref sa-uflvector-set!
     sa-ubytevector-ieee-single-native-ref sa-ubytevector-ieee-single-native-set!
-    sa-ubytevector-ieee-double-native-ref sa-ubytevector-ieee-double-native-set!))
+    sa-ubytevector-ieee-double-native-ref sa-ubytevector-ieee-double-native-set!
+    sa-ubytevector-u16-ref sa-ubytevector-s16-ref sa-ubytevector-u16-set!
+    sa-ubytevector-u32-ref sa-ubytevector-s32-ref sa-ubytevector-u32-set!
+    sa-ubytevector-u64-ref sa-ubytevector-s64-ref sa-ubytevector-u64-set! sa-ubytevector-s64-set!
+    sa-ubytevector-ieee-single-ref sa-ubytevector-ieee-single-set!
+    sa-ubytevector-ieee-double-ref sa-ubytevector-ieee-double-set!
+    ;; define-syntax here: only Chez's annotations carry source positions
+    sa-define-sourced-syntax))
+
+;; a macro defined through the seam behaves as define-syntax's would
+(sa-define-sourced-syntax gc-sourced-probe
+  (syntax-rules () ((_ a b) (let ((x a)) (list x b)))))
 
 (define (bound? s)
   (or (guard (e (#t #f)) (eval s (interaction-environment)) #t)
@@ -219,9 +230,44 @@
     (hashtable-set! h 'b 2)
     (check "CONTRACT misc hashtable-values" (list-sort < (vector->list (hashtable-values h))) '(1 2))
     (check "CONTRACT misc hashtable-cells" (length (hashtable-cells h)) 2))
+  ;; a non-eq table is a bucketed jht (prelude-shims.ss): equal-but-not-eq keys
+  ;; meet, a colliding hash keeps keys apart, delete/clear/size/copy hold
   (let ((h (make-hashtable string-hash string=?)))
     (hashtable-set! h "k" 1)
-    (check "make-hashtable (hash+equiv dropped, equal? test)" (hashtable-ref h "k" #f) 1))
+    (check "make-hashtable string=? ref" (hashtable-ref h (string-append "" "k") #f) 1)
+    (hashtable-set! h (string #\k) 2)
+    (check "make-hashtable string=? overwrite keeps one entry" (hashtable-size h) 1)
+    (hashtable-set! h "j" 3)
+    (let ((c (hashtable-copy h)))
+      (hashtable-delete! h "k")
+      (check "make-hashtable delete" (list (hashtable-ref h "k" #f) (hashtable-size h)) '(#f 1))
+      (check "make-hashtable copy is independent" (list (hashtable-ref c "k" #f) (hashtable-size c)) '(2 2))
+      (hashtable-set! c "j" 4)
+      (check "make-hashtable copy's cells are fresh" (hashtable-ref h "j" #f) 3))
+    (hashtable-clear! h)
+    (check "make-hashtable clear" (list (hashtable-size h) (hashtable-contains? h "j")) '(0 #f)))
+  (let ((h (make-hashtable (lambda (k) 7) equal?)))
+    (hashtable-set! h '(1) 'a)
+    (hashtable-set! h '(2) 'b)
+    (hashtable-delete! h (list 1))
+    (check "make-hashtable colliding hash" (list (hashtable-ref h '(1) #f) (hashtable-ref h (list 2) #f)
+                                                 (vector->list (hashtable-keys h)))
+           '(#f b ((2)))))
+  (let ((h (make-hashtable (lambda (k) (expt 2 40)) equal?)))
+    (hashtable-set! h "big" 1)
+    (check "make-hashtable bignum hash" (hashtable-ref h "big" #f) 1))
+  (let ((h (make-eqv-hashtable)))
+    (hashtable-set! h (expt 2 70) 'big)
+    (hashtable-set! h 1.5 'fl)
+    (check "eqv-hashtable bignum and flonum keys" (list (hashtable-ref h (expt 2 70) #f) (hashtable-ref h 1.5 #f)) '(big fl)))
+  ;; equal-hash through both arms: the native equal?-hash (gsi) and the
+  ;; object->string fold the js target falls back to
+  (let ((h (make-hashtable equal-hash equal?)))
+    (hashtable-set! h (list "a" 1) 'x)
+    (hashtable-set! h (cons "fqn" 12) 'y)
+    (check "equal-hash table, equal keys" (list (hashtable-ref h (list "a" 1) #f) (hashtable-ref h (cons "fqn" 12) #f)) '(x y)))
+  (check "string fold agrees on equal keys"
+         (= (%string-fold-hash (object->string (list "a" 1))) (%string-fold-hash (object->string (list "a" 1)))) #t)
   (let ((w (make-weak-eq-hashtable)))
     (let ((k (list 1)))
       (hashtable-set! w k 'v)
@@ -262,6 +308,20 @@
          (let ((bv (make-u8vector 8 0))) (sa-ubytevector-ieee-double-native-set! bv 0 -0.1)
            (list (u8vector-ref bv 7) (sa-ubytevector-ieee-double-native-ref bv 0)))
          (list #xbf -0.1))
+  (check "sa-ubytevector endian s64/ieee-double round-trip"
+         (let ((bv (make-u8vector 20 0)))
+           (sa-ubytevector-s64-set! bv 1 -9223372036854775808 'big)
+           (sa-ubytevector-ieee-double-set! bv 9 -2.5 'little)
+           (list (u8vector-ref bv 1)
+                 (sa-ubytevector-s64-ref bv 1 'big)
+                 (sa-ubytevector-ieee-double-ref bv 9 'little)))
+         (list #x80 -9223372036854775808 -2.5))
+  (check "sa-flonum->s64 / sa-s64->flonum / f32-bits"
+         (list (sa-flonum->s64 -0.0)
+               (eqv? (sa-s64->flonum -9223372036854775808) -0.0)
+               (sa-flonum->f32-bits 1.5)
+               (sa-f32-bits->flonum #x3fc00000))
+         (list -9223372036854775808 #t #x3fc00000 1.5))
   (check "sa-vector-copy-range! (R7RS shape)"
          (let ((to (make-vector 5 0))) (sa-vector-copy-range! to 1 (vector 7 8 9) 1 3) to)
          (vector 0 8 9 0 0))
@@ -317,6 +377,8 @@
     (mutex-unlock! m)
     (check-true "condition-wait timeout returns, mutex re-acquired"
                 (< (- (sa-real-time-ms) t0) 5000)))
+  (check "sa-define-sourced-syntax defines a working macro"
+         (gc-sourced-probe 1 2) '(1 2))
   ;; with-mutex macro: body value + no deadlock
   (check "with-mutex returns body value"
          (with-mutex (make-mutex) 42) 42)
@@ -430,7 +492,9 @@
   (check "sa-block-profile-load-unit! -> #f" (sa-block-profile-load-unit! '() "x.ss") #f)
   (check "sa-stack-walk -> #f" (sa-stack-walk #f 1 (lambda (c o f) #t)) #f)
   (check "sa-frame-source-pair -> #f" (sa-frame-source-pair #f) #f)
+  (check "sa-frame-inspector -> #f" (sa-frame-inspector #f) #f)
   (check "sa-code-name -> #f" (sa-code-name #f) #f)
+  (check "sa-procedure-code -> #f" (sa-procedure-code car) #f)
   (check "sa-thread-cpu-nanos -> 0" (sa-thread-cpu-nanos) 0)
   (check "sa-baked-global -> #f always" (sa-baked-global 'jolt-baked-version-early) #f)
   (check "sa-gc-collect no-ops" (sa-gc-collect) #f)
@@ -465,6 +529,8 @@
                        "ffi is unsupported on the gambit target")
   (check-raise-message "sa-compile-file" (lambda () (sa-compile-file "a.ss" "a.so" #f))
                        "native compilation is unsupported on the gambit target")
+  (check "sa-compile-settings (degraded)" (sa-compile-settings) '())
+  (check "sa-call-with-compile-settings (degraded)" (sa-call-with-compile-settings '() (lambda () 7)) 7)
   (check-raise-message "sa-make-boot-file" (lambda () (sa-make-boot-file "out.boot" '()))
                        "native compilation is unsupported on the gambit target")
   (check-raise-message "sa-fasl-write" (lambda () (sa-fasl-write 42 (open-output-string)))

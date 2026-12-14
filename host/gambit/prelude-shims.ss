@@ -87,7 +87,9 @@
 ;; ============================================================================
 
 (define jolt-record-table (make-table test: eq?))     ;; type-name sym -> rtd
-(define jolt-record-id-table (make-table test: eqv?)) ;; id fixnum -> rtd
+;; eq?, not eqv?: the ids are fixnums, and on the js target only an eq? table
+;; hashes (see the hashtable section below) — hasheq.ss reads this per record.
+(define jolt-record-id-table (make-table test: eq?))  ;; id fixnum -> rtd
 (define jolt-record-counter 0)
 
 ;; rtd = #(id parent-name nfields field-name-list)
@@ -270,59 +272,140 @@
 ;; hashtable? are NOT used in the subset — deliberately not shimmed.
 ;;
 ;; make-hashtable is always called with a hash function + equiv predicate
-;; (e.g. (make-hashtable string-hash string=?)). Gambit tables hash internally
-;; (equal?-consistent), so the hash argument is accepted and DROPPED — every
-;; table operation is behaviorally identical; the hash function is only an
-;; internal implementation detail. string-hash is provided so the argument
-;; expression evaluates.
+;; (e.g. (make-hashtable string-hash string=?)). An eq? equivalence is a plain
+;; eq? table. Any other is kept here as a "jht": an eq? table from the key's
+;; hash (a fixnum) to a bucket, a list of mutable (key . value) pairs compared
+;; with the equivalence.
+;;
+;; Why not (make-table test: equiv): Gambit's universal (js) backend keeps every
+;; table in a JS Map, and only an eq? table hashes into it — for any other test
+;; table-ref and table-set! list every key and scan them (lib/_system.scm,
+;; ##table-find-key). Each lookup was O(n), so interning into var-table,
+;; keyword-table and the class tables was O(n^2), and the boot interns thousands
+;; of vars and keywords: over a second of the browser bundle's load went to it.
+;; Fixnum hashes keep the bucket table on the Map's fast path on that target and
+;; on the hashed path on gsi.
 ;; ============================================================================
 
-(define (string-hash s) (equal?-hash s))
+;; Gambit's own string hash: FNV-1a, always a fixnum, string=?-consistent.
+(define (string-hash s) (string=?-hash s))
 
 (define (make-eq-hashtable . rest) (make-table test: eq?))
-(define (make-eqv-hashtable . rest) (make-table test: eqv?))
 (define (make-weak-eq-hashtable) (make-table test: eq? weak-keys: #t))
 ;; Chez's ephemeron table: a key-weak table whose values may hold their key.
 ;; Gambit's weak-keys table is the closest it has; a value that refers back to
 ;; its key may keep that entry alive here (jutil-colls.ss's view cache).
 (define (make-ephemeron-eq-hashtable) (make-table test: eq? weak-keys: #t))
-(define (make-hashtable hash-fn equiv) (make-table test: equiv))
 
-(define (hashtable-ref t k d) (table-ref t k d))
-(define (hashtable-set! t k v) (table-set! t k v))
+(define-structure jht hash equiv buckets size)
+(define (make-hashtable hash-fn equiv)
+  (if (or (eq? equiv eq?) (eq? equiv ##eq?))
+      (make-table test: eq?)
+      (make-jht hash-fn equiv (make-table test: eq?) 0)))
+(define (make-eqv-hashtable . rest) (make-jht eqv?-hash eqv? (make-table test: eq?) 0))
+
+;; A caller's hash function may answer a bignum (a 32-bit hash is one on the js
+;; target's narrower fixnums) or a negative number; the bucket key must be a
+;; fixnum so the eq? table finds it again.
+(define (jht-key t k)
+  (let ((h ((jht-hash t) k)))
+    (if (fixnum? h) h (bitwise-and h #x1FFFFFFF))))
+
+;; the (key . value) pair for K in BUCKET, or #f
+(define (jht-cell t bucket k)
+  (let ((equiv (jht-equiv t)))
+    (let loop ((b bucket))
+      (cond ((null? b) #f)
+            ((equiv (caar b) k) (car b))
+            (else (loop (cdr b)))))))
+
+(define (jht-ref t k d)
+  (let ((bucket (table-ref (jht-buckets t) (jht-key t k) #f)))
+    (if bucket
+        (let ((c (jht-cell t bucket k))) (if c (cdr c) d))
+        d)))
+
+(define (jht-set! t k v)
+  (let* ((h (jht-key t k))
+         (buckets (jht-buckets t))
+         (bucket (table-ref buckets h '()))
+         (c (jht-cell t bucket k)))
+    (if c
+        (set-cdr! c v)
+        (begin (table-set! buckets h (cons (cons k v) bucket))
+               (jht-size-set! t (+ (jht-size t) 1))))))
+
+(define (jht-delete! t k)
+  (let* ((h (jht-key t k))
+         (buckets (jht-buckets t))
+         (bucket (table-ref buckets h #f))
+         (c (and bucket (jht-cell t bucket k))))
+    (when c
+      (let ((rest (let loop ((b bucket))
+                    (cond ((null? b) '())
+                          ((eq? (car b) c) (cdr b))
+                          (else (cons (car b) (loop (cdr b))))))))
+        (if (null? rest) (table-set! buckets h) (table-set! buckets h rest)))
+      (jht-size-set! t (- (jht-size t) 1)))))
+
+;; every (key . value) pair, freshly consed
+(define (jht->list t)
+  (let ((out '()))
+    (table-for-each
+     (lambda (h bucket)
+       (for-each (lambda (c) (set! out (cons (cons (car c) (cdr c)) out))) bucket))
+     (jht-buckets t))
+    out))
+
+(define (hashtable-ref t k d)
+  (if (jht? t) (jht-ref t k d) (table-ref t k d)))
+(define (hashtable-set! t k v)
+  (if (jht? t) (jht-set! t k v) (table-set! t k v)))
 ;; Gambit deletion is (table-set! t k) with no value (G0 probe: delete = set!
 ;; with no value; there is no table-delete!).
 (define (hashtable-clear! t)
-  (for-each (lambda (kv) (table-set! t (car kv))) (table->list t)))
-(define (hashtable-delete! t k) (table-set! t k))
-(define (hashtable-size t) (table-length t))
+  (if (jht? t)
+      (begin (jht-buckets-set! t (make-table test: eq?)) (jht-size-set! t 0))
+      (for-each (lambda (kv) (table-set! t (car kv))) (table->list t))))
+(define (hashtable-delete! t k)
+  (if (jht? t) (jht-delete! t k) (table-set! t k)))
+(define (hashtable-size t)
+  (if (jht? t) (jht-size t) (table-length t)))
 
 (define %hashtable-missing (gensym 'hashtable-missing))
 (define (hashtable-contains? t k)
-  (not (eq? (table-ref t k %hashtable-missing) %hashtable-missing)))
+  (not (eq? (hashtable-ref t k %hashtable-missing) %hashtable-missing)))
+
+(define (hashtable-cells t)
+  (if (jht? t) (jht->list t) (table->list t)))
 
 ;; R6RS hashtable-keys returns a VECTOR.
 (define (hashtable-keys t)
-  (list->vector (map car (table->list t))))
+  (list->vector (map car (hashtable-cells t))))
 
 ;; R6RS hashtable-entries returns TWO values: keys vector, values vector.
 (define (hashtable-entries t)
-  (let ((cells (table->list t)))
+  (let ((cells (hashtable-cells t)))
     (values (list->vector (map car cells))
             (list->vector (map cdr cells)))))
 
-;; CONTRACT misc: hashtable-values (vector of values), hashtable-cells (list of
-;; (key . value) pairs).
+;; CONTRACT misc: hashtable-values (vector of values).
 (define (hashtable-values t)
-  (list->vector (map cdr (table->list t))))
-
-(define (hashtable-cells t)
-  (table->list t))
+  (list->vector (map cdr (hashtable-cells t))))
 
 ;; R6RS (hashtable-copy t [mutable?]) over table-copy, which keeps the source's
 ;; test and weakness — records.ss copies the weak deftype-ctor-tag table on
-;; every deftype and expects the copy to stay weak.
-(define (hashtable-copy t . mutable?) (table-copy t))
+;; every deftype and expects the copy to stay weak. A jht's buckets are copied
+;; pair by pair: they are mutated in place.
+(define (hashtable-copy t . mutable?)
+  (if (jht? t)
+      (let ((buckets (make-table test: eq?)))
+        (table-for-each
+         (lambda (h bucket)
+           (table-set! buckets h (map (lambda (c) (cons (car c) (cdr c))) bucket)))
+         (jht-buckets t))
+        (make-jht (jht-hash t) (jht-equiv t) buckets (jht-size t)))
+      (table-copy t)))
 
 ;; ============================================================================
 ;; fx spelling aliases.
@@ -344,21 +427,29 @@
 ;; The NATIVE fx ops carry the same ~30-bit ceiling — host code runs 32-bit
 ;; hash intermediates through fx+/fx*/fxand (146/10/26 sites), so those shadow
 ;; to generic arithmetic too. Same correctness-over-speed call as the aliases.
-(define (fx+ . xs) (apply + xs))
-(define (fx- . xs) (apply - xs))
-(define (fx* . xs) (apply * xs))
-(define (fxand . xs) (apply bitwise-and xs))
-(define (fxior . xs) (apply bitwise-ior xs))
+;;
+;; The variadic ones are macros, not (define (fx+ . xs) (apply + xs)): that consed
+;; a rest list and went through apply on every call, and these sit in the hash
+;; and HAMT inner loops. A macro call is the generic op itself, which gsc
+;; open-codes under the boot's standard-bindings declaration. Nothing in the
+;; boot takes them as values (define-width-op and seq.ss's define-l-* expand
+;; them in call position). Code the emitter writes at run time and hands to
+;; eval cannot see a unit macro, so eval-fns.ss defines same-named procedures.
+(define-syntax fx+ (syntax-rules () ((_ a ...) (+ a ...))))
+(define-syntax fx- (syntax-rules () ((_ a ...) (- a ...))))
+(define-syntax fx* (syntax-rules () ((_ a ...) (* a ...))))
+(define-syntax fxand (syntax-rules () ((_ a ...) (bitwise-and a ...))))
+(define-syntax fxior (syntax-rules () ((_ a ...) (bitwise-ior a ...))))
+(define-syntax fxxor (syntax-rules () ((_ a ...) (bitwise-xor a ...))))
+(define-syntax fxmax (syntax-rules () ((_ a ...) (max a ...))))
+(define-syntax fxmin (syntax-rules () ((_ a ...) (min a ...))))
+(define-syntax fxlogand (syntax-rules () ((_ a ...) (bitwise-and a ...))))
+(define-syntax fxlogor (syntax-rules () ((_ a ...) (bitwise-ior a ...))))
+(define-syntax fxlogxor (syntax-rules () ((_ a ...) (bitwise-xor a ...))))
 (define (fxnot x) (bitwise-not x))
-(define (fxmax . xs) (apply max xs))
-(define (fxmin . xs) (apply min xs))
 (define (fxquotient a b) (quotient a b))
 (define (fxmodulo a b) (modulo a b))
 (define (fxbit-count x) (bit-count x))
-(define (fxxor . xs) (apply bitwise-xor xs))
-(define (fxlogand . xs) (apply bitwise-and xs))
-(define (fxlogor . xs) (apply bitwise-ior xs))
-(define (fxlogxor . xs) (apply bitwise-xor xs))
 (define (fxzero? x) (zero? x))
 (define (fxsrl x n) (arithmetic-shift (bitwise-and x #xFFFFFFFFFFFFFFFF) (- n)))
 (define (fxarithmetic-shift-right x n) (arithmetic-shift x (- n)))
@@ -656,8 +747,11 @@
 
 ;; Chez's equal-hash. Gambit's equal?-hash exists in gsi but is NOT linked
 ;; into a gsc -target js exe (void at runtime — the let-values class, runtime
-;; edition). Guarded: native when linked, else a portable object->string fold
-;; (equal? values print identically for the key shapes the host hashes).
+;; edition). Native when linked, else a portable object->string fold (equal?
+;; values print identically for the key shapes the host hashes). Which one is
+;; settled once here: calling the void and catching the raise cost an exception
+;; per hash on the js target, where make-hashtable now calls this on every
+;; lookup into an equal? table.
 (define (%string-fold-hash s)
   (let ((n (string-length s)))
     (let loop ((i 0) (h 0))
@@ -665,9 +759,12 @@
           (loop (+ i 1)
                 (bitwise-and (+ (* h 31) (char->integer (string-ref s i)))
                              #x3FFFFFFF))))))
+(define %native-equal?-hash (and (procedure? equal?-hash) equal?-hash))
 (define (equal-hash x)
-  (guard (e (#t (%string-fold-hash (object->string x))))
-    (equal?-hash x)))
+  (if %native-equal?-hash
+      (guard (e (#t (%string-fold-hash (object->string x))))
+        (%native-equal?-hash x))
+      (%string-fold-hash (object->string x))))
 
 ;; CONTRACT: format is the ~a ~s ~d ~% ~~ subset (SRFI-28); printf/fprintf are
 ;; format to the current/given output port. Gambit binds NONE of these natively
@@ -742,6 +839,8 @@
 (define (flonum->fixnum x) (##flonum->fixnum x))
 (define (most-positive-fixnum) (- (expt 2 (- (##fixnum-width) 1)) 1))
 (define (most-negative-fixnum) (- (expt 2 (- (##fixnum-width) 1))))
+;; Chez's (fixnum-width); fx-digits.ss picks its divide by it (#2068)
+(define (fixnum-width) (##fixnum-width))
 
 ;; R6RS char-general-category backs the \p{L}-style classes in
 ;; regex-translate.ss. Gambit exposes no Unicode general categories, so such a
@@ -847,7 +946,14 @@
 ;; A throwable's own frames (source-registry.ss on Chez, which this boot does not
 ;; load): the degraded introspection mode -- no frames, and printStackTrace
 ;; prints the throwable line alone.
-(define (jolt-throwable-stack-trace v) (jolt-vector))
+;; A throwable record here has no capture slot (rt-core.ss), so the one capture
+;; that exists without frames -- the elements setStackTrace installed
+;; (records-interop.ss), ('elements . vec) -- is kept beside it, weakly.
+(define throwable-capture-tbl (make-weak-eq-hashtable))
+(define (jolt-ex-info-record-capture-set! v cap) (table-set! throwable-capture-tbl v cap))
+(define (jolt-throwable-stack-trace v)
+  (let ((cap (table-ref throwable-capture-tbl v #f)))
+    (if (and (pair? cap) (eq? (car cap) 'elements)) (cdr cap) (jolt-vector))))
 (define (jolt-throwable-backtrace-string v) #f)
 
 ;; locks.ss's explicit acquire/release pair, for the paths that hold a mutex
@@ -894,6 +1000,8 @@
 ;; them. bigint is the unbounded parse, so there is no width to name and only the
 ;; ordinary "For input string:" message can come out.
 (define (parse-int-or-throw s radix type)
+  (when (jolt-nil-t? s)
+    (jolt-throw (jolt-host-throwable "java.lang.NumberFormatException" "Cannot parse null string")))
   (let* ((str (if (string? s) s (jolt-str-render-one s)))
          (v (java-int-parse str radix #f #f)))
     (if (symbol? v)
@@ -932,6 +1040,21 @@
 ;; boot has no provider registry to ask — records-dispatch.ss's defrecord
 ;; `create` takes the merge, so the name has to exist.
 (define (class-statics-merge! name members) (register-class-statics! name members))
+;; A user type's own statics table, as host-static.ss keeps it on Chez: under
+;; its tag, never merged into what its simple name already holds.
+(define user-type-statics-tables (make-weak-eq-hashtable))
+(define (user-type-statics-merge! tag members)
+  (let* ((short (short-class-name tag))
+         (h (or (hashtable-ref class-statics-tbl tag #f)
+                (let ((h (make-hashtable string-hash string=?)))
+                  (hashtable-set! user-type-statics-tables h #t)
+                  h)))
+         (sh (hashtable-ref class-statics-tbl short #f)))
+    (hashtable-set! class-statics-tbl tag h)
+    (when (and (not (string=? short tag))
+               (or (not sh) (hashtable-ref user-type-statics-tables sh #f)))
+      (hashtable-set! class-statics-tbl short h))
+    (for-each (lambda (p) (hashtable-set! h (car p) (cdr p))) members)))
 ;; Chez gives a checked member wrapper the arities of the procedure it wraps
 ;; (make-arity-wrapper-procedure), so a reflective arity probe sees the JVM's.
 ;; Gambit has no arity masks and its static sites do not probe one: the

@@ -69,7 +69,9 @@
 (define (jolt-bit-not a)       (bitwise-not (->int a)))
 (define (jolt-bit-shift-left x n)  (wrap64 (bitwise-arithmetic-shift-left (->int x) (shift-mask n))))
 (define (jolt-bit-shift-right x n) (wrap64 (bitwise-arithmetic-shift-right (->int x) (shift-mask n))))
-(define (bit-mask n) (bitwise-arithmetic-shift-left 1 (->int n)))
+;; the index is a shift count, so it is masked the same way: the JVM's 1L << n
+;; makes (bit-set 0 64) 1 and (bit-test -1 -1) a test of bit 63
+(define (bit-mask n) (bitwise-arithmetic-shift-left 1 (shift-mask n)))
 ;; set/flip can turn on bit 63, producing 2^63 (out of long range) — wrap to
 ;; 64-bit signed so (bit-set 0 63) is Long/MIN, like the JVM. clear only turns
 ;; bits off, so it stays in range.
@@ -85,11 +87,13 @@
 ;; unsigned-bit-shift-right: LOGICAL right shift over a 64-bit long (Java >>>),
 ;; so a negative operand shifts in zeros from its 64-bit two's-complement window
 ;; ((>>> -1 1) = 2^63-1), not the sign. The shift count is taken mod 64.
-;; wrap64 the result: a zero shift leaves bit 63 set, so the unsigned window
-;; must read back as the signed long ((>>> -1 0) = -1, not 2^64-1).
+;; A zero shift preserves the signed input. A positive shift clears the
+;; sign bit, so the result already fits a signed long.
 (define (jolt-unsigned-bit-shift-right x n)
-  (wrap64 (bitwise-arithmetic-shift-right (bitwise-and (->int x) #xFFFFFFFFFFFFFFFF)
-                                          (shift-mask n))))
+  (let ((v (->int x)) (count (shift-mask n)))
+    (if (zero? count) v
+        (bitwise-arithmetic-shift-right
+          (if (negative? v) (+ v #x10000000000000000) v) count))))
 
 ;; ---- string->scalar parsers -------------------------------------------------
 (define (ascii-digit? c) (and (char>=? c #\0) (char<=? c #\9)))

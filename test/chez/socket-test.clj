@@ -940,7 +940,11 @@
 ;; millisecond rounded up from now, so with the wake latency on top the read took
 ;; ~2.4ms where the JDK's takes ~1.2. Timed interleaved with a (Thread/sleep 1)
 ;; from this run, so load stretches both; a round that noise puts behind is
-;; retried, and the rounding shows in every round.
+;; retried, and the rounding shows in every round. Each round starts after
+;; 100ms of busy work: the sleeps above let a frequency-scaling governor
+;; (schedutil) clock the core down, which slows the read's wake path (the
+;; poller's wake, then the reader's) far more than one sleep's, ~0.35ms here.
+;; That is the clock, not the deadline this asks about.
 (defn- median-ns [xs] (nth (sort xs) (quot (count xs) 2)))
 (defn- time-ns [f] (let [t (System/nanoTime)] (f) (- (System/nanoTime) t)))
 (with-pair
@@ -948,13 +952,15 @@
     (.setSoTimeout client 1)
     (let [in (.getInputStream client)
           rd #(try (.read in) (catch java.net.SocketTimeoutException _ nil))
-          sl #(Thread/sleep 1)]
+          sl #(Thread/sleep 1)
+          busy #(let [t (System/nanoTime)] (while (< (- (System/nanoTime) t) 100000000)))]
       (rd) (sl)
       (check-eq "a 1ms read timeout never fires early"
                 (every? #(>= % 1000000) (repeatedly 5 #(time-ns rd))) true)
       (check-eq "a 1ms read timeout costs a sleep(1), not two ticks"
                 (boolean
                   (some (fn [_]
+                          (busy)
                           (let [pairs (doall (repeatedly 21 #(vector (time-ns rd) (time-ns sl))))
                                 r (median-ns (map first pairs)) s (median-ns (map second pairs))]
                             (<= r (+ (* 5/4 s) 100000))))
@@ -1386,6 +1392,24 @@
 
 (defn- port-free [s port] (str/replace s (str port) "P"))
 
+;; An explicitly bound listener hands its accepted sockets their local address
+;; without asking the kernel, but each gets its own InetAddress: getHostName
+;; caches the name it finds in the object, so a shared one would leak one
+;; socket's lookup into every later socket's toString.
+(let [ss   (java.net.ServerSocket. 0 50 (by-name "127.0.0.1"))
+      port (.getLocalPort ss)
+      c1   (java.net.Socket. "127.0.0.1" port)
+      a1   (.accept ss)
+      _    (.getHostName (.getLocalAddress a1))
+      c2   (java.net.Socket. "127.0.0.1" port)
+      a2   (.accept ss)]
+  (try
+    (check-eq "accepted sockets do not share a local InetAddress"
+              [(str (.getLocalAddress a2)) (= port (.getLocalPort a2))
+               (identical? (.getLocalAddress a1) (.getLocalAddress a2))]
+              ["/127.0.0.1" true false])
+    (finally (doseq [x [c1 a1 c2 a2 ss]] (.close x)))))
+
 (when v6-loopback?
   (let [ss   (java.net.ServerSocket. 0 50 (by-name "::1"))
         port (.getLocalPort ss)
@@ -1503,10 +1527,16 @@
           msg (byte-array 120)
           buf (byte-array 65536)
           one (fn [] (.write out msg) (.read in buf 0 65536))]
-      (dotimes [_ 50] (one))
-      (let [m (prof/measure (dotimes [_ 200] (one)))]
+      ;; past Tier-0's tier-up threshold (1000 calls), so no compile of a hot
+      ;; site lands inside the measured window
+      (dotimes [_ 1100] (one))
+      ;; The count is the process's, and a Tier-0 tier-up compile can still land
+      ;; in a window (the measured loop's own site, about 22 MB once): the least
+      ;; of five windows is the reads' own cost, which a 64 KB copy per read
+      ;; would put in every window.
+      (let [per-read (fn [] (quot (:allocated-bytes (prof/measure (dotimes [_ 200] (one)))) 200))]
         (check-eq "a 120-byte read into 64 KB allocates for what arrived"
-                  (< (quot (:allocated-bytes m) 200) 16384) true)))))
+                  (< (reduce min (repeatedly 5 per-read)) 16384) true)))))
 
 ;; A read asking for more than the kept buffer holds still lands its bytes at
 ;; the offset, and the whole payload arrives intact across short reads.
@@ -1630,6 +1660,447 @@
 (let [p (promise)]
   (fib/spawn (fn [] (deliver p (late-connect))))
   (check-eq "…on a fiber too" (deref p 5000 :hung) :connected))
+
+;; -- Channels/newInputStream over a generic ReadableByteChannel ---------------
+;; Libraries such as Teensyp expose a channel with reify, rather than a Jolt
+;; SocketChannel. The adapter must use the interface, preserve the caller's
+;; destination range, and close the channel it wraps.
+(defn- readable-bytes [data zero-first?]
+  (let [pos       (atom 0)
+        open?     (atom true)
+        zero-next (atom zero-first?)
+        closes    (atom 0)]
+    [(reify java.nio.channels.ReadableByteChannel
+       (read [_ dst]
+         (when-not @open?
+           (throw (java.nio.channels.ClosedChannelException.)))
+         (if (compare-and-set! zero-next true false)
+           0
+           (let [left (- (alength data) @pos)]
+             (if (zero? left)
+               -1
+               (let [n (min left (.remaining dst))]
+                 (.put dst data @pos n)
+                 (swap! pos + n)
+                 n)))))
+       (isOpen [_] @open?)
+       (close [_]
+         (swap! closes inc)
+         (reset! open? false)))
+     open? closes]))
+
+(let [[ch open? closes] (readable-bytes
+                          (byte-array [65 (unchecked-byte 255) 66 67]) false)
+      in (java.nio.channels.Channels/newInputStream ch)
+      dst (byte-array [9 9 9 9])]
+  (check-eq "a generic channel produces an InputStream"
+            (instance? java.io.InputStream in) true)
+  (check-eq "generic channel scalar read is unsigned" (.read in) 65)
+  (check-eq "generic channel ranged read returns its count" (.read in dst 1 2) 2)
+  (check-eq "generic channel ranged read preserves bytes outside its window"
+            (vec dst) [9 -1 66 9])
+  (check-eq "generic channel zero-length read is zero" (.read in dst 4 0) 0)
+  (check-eq "generic channel has no available estimate" (.available in) 0)
+  (check-eq "generic channel supports inherited readAllBytes"
+            (vec (.readAllBytes in)) [67])
+  (check-eq "generic channel EOF is -1" (.read in) -1)
+  (.close in)
+  (check-eq "closing the stream closes its generic channel" [@open? @closes]
+            [false 1])
+  (check-eq "a read after close keeps the channel's exception"
+            (try (.read in) :read
+                 (catch java.nio.channels.ClosedChannelException _ :closed))
+            :closed))
+
+;; ChannelInputStream.read() performs one channel read. OpenJDK treats a
+;; zero-progress result from that one-byte read like EOF; the next invocation
+;; can still make progress.
+(let [[ch _ _] (readable-bytes (byte-array [88]) true)
+      in (java.nio.channels.Channels/newInputStream ch)]
+  (try
+    (check-eq "generic scalar read matches OpenJDK on zero progress" (.read in) -1)
+    (check-eq "generic scalar read can progress after zero" (.read in) 88)
+    (finally (.close in))))
+
+(check-eq "generic Channels/newInputStream rejects nil"
+          (try (java.nio.channels.Channels/newInputStream nil) :made
+               (catch NullPointerException _ :npe))
+          :npe)
+
+(let [position (atom 0)
+      size (+ Integer/MAX_VALUE 10)
+      ch (reify java.nio.channels.SeekableByteChannel
+           (read [_ _] -1)
+           (isOpen [_] true)
+           (close [_] nil)
+           (size [_] size)
+           (position [_] @position)
+           (position [this offset] (reset! position offset) this))]
+  (with-open [in (java.nio.channels.Channels/newInputStream ch)]
+    (check-eq "seekable channel available caps the remaining size"
+              (.available in) Integer/MAX_VALUE)
+    (.position ch (- size 7))
+    (check-eq "seekable channel available uses the current position"
+              (.available in) 7)
+    (.position ch (inc size))
+    (check-eq "seekable channel available is zero beyond EOF"
+              (.available in) 0)))
+
+;; Closing an adapter delegates immediately to the channel. Interruptible
+;; channels may throw AsynchronousCloseException; a library-defined channel may
+;; instead wake its reader and report EOF, as this one does.
+(let [started (promise)
+      closed  (promise)
+      ch      (reify java.nio.channels.ReadableByteChannel
+                (read [_ _]
+                  (deliver started true)
+                  @closed
+                  -1)
+                (isOpen [_] (not (realized? closed)))
+                (close [_] (deliver closed true)))
+      in      (java.nio.channels.Channels/newInputStream ch)
+      reading (future (.read in))]
+  (check-eq "generic channel read started before asynchronous close"
+            (deref started 5000 :hung) true)
+  (.close in)
+  (check-eq "generic stream close wakes a channel-defined blocked read"
+            (deref reading 5000 :hung) -1))
+
+;; -- unix-domain sockets and NIO socket channels (jolt-lang/jolt#1911) ---------
+;; UnixDomainSocketAddress and SocketChannel/ServerSocketChannel over AF_UNIX:
+;; bind in a temp directory, connect, a line each way through Channels' streams,
+;; close, remove the path. The class must resolve for a capability probe before
+;; anything has named it.
+(check-eq "Class/forName finds UnixDomainSocketAddress"
+          (str (Class/forName "java.net.UnixDomainSocketAddress"))
+          "class java.net.UnixDomainSocketAddress")
+(check-eq "Class/forName finds SocketChannel"
+          (str (Class/forName "java.nio.channels.SocketChannel"))
+          "class java.nio.channels.SocketChannel")
+
+;; A fresh directory for unix socket paths. sun_path holds 104 bytes on macOS, so
+;; a long temp directory (make exports one under the checkout) cannot hold a
+;; socket; /tmp stands in for it then.
+(defn- uds-dir []
+  (let [t (System/getProperty "java.io.tmpdir")
+        d (io/file (if (< (count t) 60) t "/tmp")
+                   (str "jolt-uds-" (System/nanoTime) "-" (rand-int 100000)))]
+    (.mkdirs d)
+    d))
+
+(let [dir    (uds-dir)
+      path   (str dir "/s.sock")
+      addr   (java.net.UnixDomainSocketAddress/of path)
+      server (java.nio.channels.ServerSocketChannel/open java.net.StandardProtocolFamily/UNIX)]
+  (try
+    (check-eq "an unbound unix listener" (str server) "sun.nio.ch.ServerSocketChannelImpl[unbound]")
+    (.bind server addr)
+    (check-eq "getLocalAddress is the bound path" (str (.getLocalAddress server)) path)
+    (check-eq "the path is a file once bound" (.exists (io/file path)) true)
+    (let [served (future
+                   (let [peer (.accept server)]
+                     (try
+                       (let [in  (io/reader (java.nio.channels.Channels/newInputStream peer))
+                             out (io/writer (java.nio.channels.Channels/newOutputStream peer))
+                             line (.readLine in)]
+                         (.write out (str "echo:" line "\n"))
+                         (.flush out)
+                         [line (str (.getRemoteAddress peer))])
+                       (finally (.close peer)))))
+          client (java.nio.channels.SocketChannel/open addr)]
+      (try
+        (check-eq "a connected unix channel" (.isConnected client) true)
+        (check-eq "its remote address is the listener's path" (.getRemoteAddress client) addr)
+        (let [out (io/writer (java.nio.channels.Channels/newOutputStream client))
+              in  (io/reader (java.nio.channels.Channels/newInputStream client))]
+          (.write out "hello\n")
+          (.flush out)
+          (check-eq "the reply crosses back" (.readLine in) "echo:hello")
+          (check-eq "the server read the line; an unbound client is unnamed"
+                    (deref served 5000 :hung) ["hello" ""])
+          (check-eq "EOF once the peer closed" (.readLine in) nil))
+        (finally (.close client))))
+    (check-eq "the listener is still open" (.isOpen server) true)
+    (check-eq "binding a path that exists fails like the JDK"
+              (let [s2 (java.nio.channels.ServerSocketChannel/open java.net.StandardProtocolFamily/UNIX)]
+                (try (.bind s2 addr) :bound
+                     (catch java.net.BindException e (.getMessage e))
+                     (finally (.close s2))))
+              "Address already in use")
+    (check-eq "binding twice is AlreadyBoundException"
+              (try (.bind server addr) :bound
+                   (catch java.nio.channels.AlreadyBoundException _ :already-bound))
+              :already-bound)
+    (finally (.close server)))
+  (check-eq "closing the listener leaves its path" (.exists (io/file path)) true)
+  (check-eq "connecting to a path nothing listens on is refused"
+            (try (java.nio.channels.SocketChannel/open (java.net.UnixDomainSocketAddress/of path)) :connected
+                 (catch java.net.ConnectException e :refused))
+            :refused)
+  (io/delete-file path)
+  (check-eq "connecting to a missing path fails"
+            (try (java.nio.channels.SocketChannel/open (java.net.UnixDomainSocketAddress/of path)) :connected
+                 (catch java.net.SocketException e :failed))
+            :failed)
+  (check-eq "a path over the platform's sun_path limit fails clearly"
+            (let [s (java.nio.channels.ServerSocketChannel/open java.net.StandardProtocolFamily/UNIX)]
+              (try (.bind s (java.net.UnixDomainSocketAddress/of (str dir "/" (apply str (repeat 120 "x")))))
+                   :bound
+                   (catch java.net.SocketException e (.getMessage e))
+                   (finally (.close s))))
+            "Unix domain path too long")
+  (io/delete-file dir))
+
+(check-eq "UnixDomainSocketAddress is a value"
+          (let [a (java.net.UnixDomainSocketAddress/of "/x/y")]
+            [(= a (java.net.UnixDomainSocketAddress/of "/x/y")) (hash a) (str (.getPath a))
+             (instance? java.net.SocketAddress a)])
+          [true (hash (java.net.UnixDomainSocketAddress/of "/x/y")) "/x/y" true])
+(check-eq "a unix channel takes no inet address"
+          (let [c (java.nio.channels.SocketChannel/open java.net.StandardProtocolFamily/UNIX)]
+            (try (.connect c (java.net.InetSocketAddress. "127.0.0.1" 1)) :connected
+                 (catch java.nio.channels.UnsupportedAddressTypeException _ :unsupported)
+                 (finally (.close c))))
+          :unsupported)
+;; bind(null) names its listener socket_<n> in jdk.net.unixdomain.tmpdir when
+;; that is set, else in /tmp (java.io.tmpdir on Windows), as the JDK does
+(defn- bind-null-path []
+  (let [s (java.nio.channels.ServerSocketChannel/open java.net.StandardProtocolFamily/UNIX)]
+    (try (.bind s nil)
+         (let [p (str (.getLocalAddress s))] (io/delete-file p) p)
+         (catch java.net.SocketException e (.getMessage e))
+         (finally (.close s)))))
+(check-eq "bind(null) names a unix listener in jdk.net.unixdomain.tmpdir"
+          (let [d (uds-dir)]
+            (System/setProperty "jdk.net.unixdomain.tmpdir" (str d))
+            (try (let [p (bind-null-path)]
+                   [(str/starts-with? p (str d "/socket_"))
+                    (boolean (re-matches #"\d+" (subs p (count (str d "/socket_")))))])
+                 (finally (System/clearProperty "jdk.net.unixdomain.tmpdir")
+                          (io/delete-file d))))
+          [true true])
+(check-eq "bind(null) names a unix listener in /tmp otherwise, whatever java.io.tmpdir says"
+          (let [win? (str/starts-with? (System/getProperty "os.name") "Windows")
+                p (bind-null-path)]
+            (str/starts-with? p (if win? (System/getProperty "java.io.tmpdir") "/tmp/socket_")))
+          true)
+
+;; the same channels over TCP, with ByteBuffer reads and writes, the accept
+;; parked on a fiber
+(let [server (java.nio.channels.ServerSocketChannel/open)]
+  (try
+    (.bind server (java.net.InetSocketAddress. "127.0.0.1" 0))
+    (let [p (promise)]
+      (fib/spawn
+       (fn []
+         (deliver p (let [peer (.accept server) bb (java.nio.ByteBuffer/allocate 16)
+                          n (.read peer bb)]
+                      (.flip bb)
+                      (.write peer bb)
+                      (.close peer)
+                      n))))
+      (let [c (java.nio.channels.SocketChannel/open (.getLocalAddress server))]
+        (try
+          (.write c (java.nio.ByteBuffer/wrap (.getBytes "ping")))
+          (let [bb (java.nio.ByteBuffer/allocate 16) n (.read c bb)]
+            (check-eq "a TCP channel echoes through ByteBuffers" (String. (.array bb) 0 n) "ping"))
+          (check-eq "the accept parked on a fiber" (deref p 5000 :hung) 4)
+          (check-eq "EOF is -1" (.read c (java.nio.ByteBuffer/allocate 4)) -1)
+          (finally (.close c)))
+        (check-eq "a closed channel refuses a read"
+                  (try (.read c (java.nio.ByteBuffer/allocate 1)) :read
+                       (catch java.nio.channels.ClosedChannelException _ :closed))
+                  :closed)))
+    (finally (.close server))))
+
+;; SocketChannel's GatheringByteChannel overloads. The current implementation
+;; deliberately coalesces one bounded prefix before its single send; these
+;; checks pin the public API and cursor rules so a later sendmsg/WSASend backend
+;; can replace that fallback without changing observable semantics.
+(let [server (java.nio.channels.ServerSocketChannel/open)]
+  (try
+    (.bind server (java.net.InetSocketAddress. "127.0.0.1" 0))
+    (let [received (promise)
+          reader (future
+                   (let [peer (.accept server)
+                         bb (java.nio.ByteBuffer/allocate 128)]
+                     (try
+                       (loop [n 0]
+                         (if (= n 12)
+                           (do (.flip bb)
+                               (let [a (byte-array n)]
+                                 (.get bb a)
+                                 (deliver received (String. a "UTF-8"))))
+                           (let [r (.read peer bb)]
+                             ;; EOF before all 12 bytes: report it rather than
+                             ;; looping forever on a shrinking count.
+                             (if (neg? r)
+                               (deliver received [:eof-after n])
+                               (recur (+ n r))))))
+                       (finally (.close peer)))))
+          c (java.nio.channels.SocketChannel/open (.getLocalAddress server))]
+      (try
+        (check-eq "SocketChannel implements GatheringByteChannel"
+                  (instance? java.nio.channels.GatheringByteChannel c) true)
+        (let [a (java.nio.ByteBuffer/wrap (.getBytes "xxhead" "UTF-8"))
+              _ (.position a 2)
+              empty (java.nio.ByteBuffer/allocate 0)
+              b (.asReadOnlyBuffer
+                 (java.nio.ByteBuffer/wrap (.getBytes "body" "UTF-8")))
+              buffers (into-array java.nio.ByteBuffer [a empty b])]
+          (check-eq "gather write returns the bytes accepted"
+                    (.write c buffers) 8)
+          (check-eq "gather write advances every consumed source"
+                    [(.position a) (.position empty) (.position b)] [6 0 4]))
+        (let [guard (java.nio.ByteBuffer/wrap (.getBytes "NO" "UTF-8"))
+              a (doto (java.nio.ByteBuffer/allocateDirect 4)
+                  (.put (.getBytes "left" "UTF-8"))
+                  (.flip))
+              b (java.nio.ByteBuffer/wrap (.getBytes "over" "UTF-8"))
+              buffers (into-array java.nio.ByteBuffer [guard a b])]
+          (check-eq "gather range writes only the selected buffers"
+                    (.write c buffers 1 1) 4)
+          (check-eq "gather range leaves buffers outside it untouched"
+                    [(.position guard) (.position a) (.position b)] [0 4 0]))
+        (check-eq "gathered bytes arrive in segment order"
+                  (deref received 5000 :hung) "headbodyleft")
+        @reader
+        (finally (.close c))))
+    (finally (.close server))))
+
+;; A gathering write blocked behind a full send buffer owns the descriptor
+;; through io-call, just like a scalar channel write. Close must wake it, and it
+;; must not retry on a descriptor number the OS may already have recycled.
+(let [server (java.nio.channels.ServerSocketChannel/open)]
+  (try
+    (.bind server (java.net.InetSocketAddress. "127.0.0.1" 0))
+    (let [accepted (future (.accept server))
+          c (java.nio.channels.SocketChannel/open (.getLocalAddress server))
+          peer @accepted
+          a (java.nio.ByteBuffer/allocate 32768)
+          b (java.nio.ByteBuffer/allocate 32768)
+          buffers (into-array java.nio.ByteBuffer [a b])
+          result (promise)]
+      (try
+        (future
+          (deliver result
+                   (try
+                     (loop []
+                       (when-not (or (.hasRemaining a) (.hasRemaining b))
+                         (.rewind a) (.rewind b))
+                       (.write c buffers)
+                       (recur))
+                     (catch java.nio.channels.AsynchronousCloseException _ :async-close)
+                     (catch java.nio.channels.ClosedChannelException _ :closed))))
+        (Thread/sleep 200)
+        (.close c)
+        (check-eq "close wakes a blocked gathering write"
+                  (contains? #{:async-close :closed} (deref result 5000 :hung)) true)
+        (finally (.close c) (.close peer))))
+    (finally (.close server))))
+
+(let [server (java.nio.channels.ServerSocketChannel/open)]
+  (try
+    (.bind server (java.net.InetSocketAddress. "127.0.0.1" 0))
+    (let [drained (promise)
+          reader (future
+                   (let [peer (.accept server)
+                         bb (java.nio.ByteBuffer/allocate 8192)]
+                     (try
+                       (loop [n 0]
+                         (if (= n 80000)
+                           (deliver drained n)
+                           (let [r (.read peer bb)]
+                             (.clear bb)
+                             (if (neg? r)
+                               (deliver drained [:eof-after n])
+                               (recur (+ n r))))))
+                       (finally (.close peer)))))
+          c (java.nio.channels.SocketChannel/open (.getLocalAddress server))]
+      (try
+        (let [a (java.nio.ByteBuffer/wrap (byte-array 40000))
+              b (.asReadOnlyBuffer (java.nio.ByteBuffer/wrap (byte-array 40000)))
+              buffers (into-array java.nio.ByteBuffer [a b])
+              first-n (.write c buffers)]
+          ;; The fallback copies at most 64 KiB, so one call can never take
+          ;; all 80000 bytes. The kernel may accept less than that (a small
+          ;; send buffer), so pin the bound, not an exact count.
+          (check-eq "the bounded gather fallback makes partial progress"
+                    (<= 1 first-n 65536) true)
+          (check-eq "partial gather progress is distributed in order"
+                    [(.position a) (.position b)]
+                    [(min 40000 first-n) (max 0 (- first-n 40000))])
+          (loop [n first-n]
+            (if (= n 80000)
+              (check-eq "repeated gathers finish the remaining suffix" n 80000)
+              (recur (+ n (.write c buffers)))))
+          (check-eq "the peer receives the whole gathered stream"
+                    (deref drained 5000 :hung) 80000))
+        (finally (.close c) @reader)))
+    (finally (.close server))))
+
+(let [server (java.nio.channels.ServerSocketChannel/open)]
+  (try
+    (.bind server (java.net.InetSocketAddress. "127.0.0.1" 0))
+    (let [peer (future (.accept server))
+          c (java.nio.channels.SocketChannel/open (.getLocalAddress server))
+          p @peer]
+      (try
+        (let [good (java.nio.ByteBuffer/wrap (byte-array [1]))
+              with-nil (into-array java.nio.ByteBuffer [good nil])]
+          (check-eq "a nil gathering array is rejected"
+                    (try (.write c nil) :wrote (catch NullPointerException _ :npe)) :npe)
+          (check-eq "a nil selected buffer is rejected before cursors move"
+                    [(try (.write c with-nil) :wrote (catch NullPointerException _ :npe))
+                     (.position good)]
+                    [:npe 0])
+          (check-eq "a bad gathering range is rejected"
+                    (try (.write c (into-array java.nio.ByteBuffer [good]) 1 1) :wrote
+                         (catch IndexOutOfBoundsException _ :range))
+                    :range))
+        (finally (.close c) (.close p))))
+    (finally (.close server))))
+
+(let [server (java.nio.channels.ServerSocketChannel/open)]
+  (try
+    (.bind server (java.net.InetSocketAddress. "127.0.0.1" 0))
+    (let [payload (byte-array 80000)
+          _ (dotimes [i (alength payload)]
+              (aset payload i (unchecked-byte (mod (+ i 17) 251))))
+          reader (future
+                   (with-open [peer (.accept server)]
+                     (let [received (byte-array (alength payload))
+                           dst (java.nio.ByteBuffer/wrap received)]
+                       (while (.hasRemaining dst)
+                         (when (neg? (.read peer dst))
+                           (throw (java.io.EOFException. "truncated gather"))))
+                       (java.util.Arrays/equals payload received))))]
+      (with-open [ch (java.nio.channels.SocketChannel/open (.getLocalAddress server))]
+        (let [guard (java.nio.ByteBuffer/allocate 1)
+              a (.slice (java.nio.ByteBuffer/wrap payload 0 40000))
+              b (.slice (java.nio.ByteBuffer/wrap payload 40000 40000))
+              buffers (into-array java.nio.ByteBuffer [guard a b])]
+          (loop [written 0]
+            (when (< written (alength payload))
+              (let [n (.write ch buffers 1 2)]
+                (when-not (<= 1 n (- (alength payload) written))
+                  (throw (ex-info "Unexpected gather progress" {:written n})))
+                (let [sent (+ written n)
+                      expected-a (min sent 40000)]
+                  (check-eq "a two-slice gather advances the selected positions"
+                            [(.position guard) (.position a) (.position b)]
+                            [0 expected-a (- sent expected-a)])
+                  (recur sent)))))
+          (check-eq "a two-slice gather with one backing array writes every byte"
+                    (deref reader 5000 :hung) true))))
+    (finally (.close server))))
+
+(check-eq "channels are blocking only"
+          (let [c (java.nio.channels.SocketChannel/open)]
+            (try [(.isBlocking c) (try (.configureBlocking c false) :ok
+                                       (catch UnsupportedOperationException _ :refused))]
+                 (finally (.close c))))
+          [true :refused])
 
 (if (empty? @failures)
   (println "SOCKET-TEST OK")

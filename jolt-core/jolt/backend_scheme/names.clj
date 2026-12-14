@@ -1,10 +1,27 @@
 (ns jolt.backend-scheme.names
   "How the Scheme back end spells what it writes: Chez string literals, the
   injective munging of a Clojure name into a Scheme identifier (and the names it
-  must stay clear of), and the direct-link binding name of a var. Pure text — no
-  emit-session state — so every other back-end namespace can lean on it."
+  must stay clear of), the direct-link binding name of a var, and the per-target
+  facts that change a spelling. Pure text — no emit-session state but the
+  unit's target, which munge-name reads — so every other back-end namespace can
+  lean on it."
   (:require [clojure.string :as str]
             [jolt.op-registry :as op-registry]))
+
+;; TARGET PRIMITIVES. A target port swaps THIS table, never the emitter: each
+;; key is a MEANING, and every site that spells it reads the table.
+;; :unsafe-prefix — the back end emits the #3% unsafe variants of a few runtime
+;;   ops (vector-ref, fx=, the flonum arithmetic ops) that the PIC inline-cache
+;;   probe and the proven-:double/:long emit sites rely on; all seven emission
+;;   sites derive their spelling from this prefix + the safe op name. A target
+;;   without unsafe variants leaves it out (session.clj unsafe-prefix answers
+;;   nil, spelled "") — every derived spelling degrades to the checked op,
+;;   safe-and-slower, never wrong.
+;; :unhygienic-syntax-rules? — the target expands syntax-rules without hygiene,
+;;   as Gambit's does; munge-name then prefixes every local (see there).
+(def target-prims
+  {:chez {:unsafe-prefix "#3%"}
+   :gambit {:unhygienic-syntax-rules? true}})
 
 ;; A Chez string literal. Every char outside printable ASCII becomes a
 ;; codepoint hex escape \x<cp>; ; the named escapes (\n \t \r \" \\) match what
@@ -19,8 +36,46 @@
     (and (>= cp 32) (< cp 127)) (str (char cp))
     :else (str "\\x" (format "%x" cp) ";")))
 
+;; A string with nothing to escape, the common case, is quoted as is rather
+;; than rebuilt a char at a time.
+(defn- str-lit-plain? [s]
+  (let [n (count s)]
+    (loop [i 0]
+      (if (= i n)
+        true
+        (let [cp (int (nth s i))]
+          (if (and (>= cp 32) (< cp 127) (not= cp 34) (not= cp 92))
+            (recur (inc i))
+            false))))))
+;; A bounded memo of a pure string -> string spelling (chez-str-lit,
+;; munge-name). The back end spells the same few names over and over -- every
+;; call site of a var munges its ns and name, every traced site quotes the same
+;; site and callee strings -- and the spelling walked the string a char at a time
+;; each time (#2167: ~15% of emitting a namespace on an AOT cache miss). Cleared
+;; whole when full, so a long REPL session's gensym'd names cannot grow it
+;; without bound. A lost race between two threads drops an entry, nothing else:
+;; the value is the same whichever thread computed it.
+(def ^:private spelling-memo-limit 16384)
+(defn- spelling-memo [memo k compute]
+  (let [m @memo]
+    (or (get m k)
+        (let [v (compute)]
+          (if (< (count m) spelling-memo-limit)
+            (swap! memo assoc k v)
+            (reset! memo {k v}))
+          v))))
+(declare chez-str-lit*)
+(def ^:private str-lit-memo (atom {}))
+;; a literal long enough to be text rather than a name is spelled each time:
+;; keeping it would hold a docstring per entry
 (defn chez-str-lit [s]
-  (str "\"" (apply str (map (fn [c] (char-escape (int c))) s)) "\""))
+  (if (< (count s) 128)
+    (spelling-memo str-lit-memo s (fn [] (chez-str-lit* s)))
+    (chez-str-lit* s)))
+(defn- chez-str-lit* [s]
+  (if (str-lit-plain? s)
+    (str "\"" s "\"")
+    (str "\"" (apply str (map (fn [c] (char-escape (int c))) s)) "\"")))
 ;; --- identifier munging ------------------------------------------------------
 ;; Every Clojure name the emitter writes as a Scheme IDENTIFIER — a local, a
 ;; param, a fn's letrec self-name, a direct-link binding — goes through
@@ -61,10 +116,15 @@
         (= cp 124) "$V"
         :else (str "$U" (format "%x" cp) "$")))
 (defn munge-chars [s]
-  ;; a name with nothing to escape (nearly all of them) is returned as-is
-  (if (some (fn [c] (munge-unsafe? (int c))) s)
-    (apply str (map (fn [c] (let [cp (int c)] (if (munge-unsafe? cp) (munge-char cp) c))) s))
-    s))
+  ;; a name with nothing to escape (nearly all of them) is returned as-is,
+  ;; found by an index walk rather than a seq over the string's chars
+  (let [n (count s)]
+    (loop [i 0]
+      (cond
+        (= i n) s
+        (munge-unsafe? (int (nth s i)))
+        (apply str (map (fn [c] (let [cp (int c)] (if (munge-unsafe? cp) (munge-char cp) c))) s))
+        :else (recur (inc i))))))
 ;; Scheme syntactic keywords. A jolt local with one of these names would, when
 ;; emitted verbatim, shadow the Scheme form in operator position (a local named
 ;; `if` would turn the special form (if …) the back end emits into a call), so
@@ -97,16 +157,13 @@
 (def ^:private rt-emitted-names
   (let [from-registry op-registry/registry-emitted-names
         helpers #{"jolt-nil" "jolt-invoke" "jolt-invoke0" "jolt-invoke1"
-                  "jolt-loop-map-update?" "jolt-loop-map-memo" "jolt-loop-map-value" "jolt-loop-map-save!"
-                  "jolt-loop-map-standard-seq?"
-                  ;; the fused assoc-in and reduce-kv lowerings (fused.clj);
-                  ;; into/filter/map's heads are listed with the pvec helpers
-                  "jolt-assoc-in-original" "jolt-assoc-in-map-edit" "jolt-assoc-in-leaf-edit"
-                  "jolt-assoc-in-apply"
+                  "jolt-loop-map-update?" "jolt-loop-map-standard-seq?"
+                  ;; the fused reduce-kv lowering (fused.clj); into/filter/map's
+                  ;; heads are listed with the pvec helpers
                   "jolt-reduce-kv-builder-source?" "jolt-reduce-kv-build" "jolt-reduce-kv-collect"
                   "jolt-invoke2" "jolt-invoke3" "jolt-invoke4"
                   "jolt-invoke-t0" "jolt-invoke-t1" "jolt-invoke-t2" "jolt-invoke-t3" "jolt-invoke-t4"
-                  "jolt-var-fn" "jolt-site-kept" "jolt-guard-body" "jolt-caught?" "jolt-caught-val" "call/1cc" "jolt-wind-inline"
+                  "jolt-var-fn" "jolt-site-kept" "jolt-guard-body" "jolt-caught?" "jolt-caught-val" "jolt-lex-bt" "jolt-sentinel-exception?" "call/1cc" "jolt-wind-inline"
                   "var-deref" "list->cseq" "cseq->list"
                   "jolt-rest-seq" "jolt-register-variadic!"
                   "make-jrec" "jrec-field-at" "jrec-field-set!"
@@ -209,6 +266,8 @@
                   ;; (fx= fl+ fl- vector-ref) on a target with no unsafe prefix.
                   ;; (let [fx+ 1] (try 1 (finally nil))) called the local.
                   "+" "=" "not" "eq?" "null?" "procedure?" "string?"
+                  ;; a defn's self-call guard (calls/defn-self-call)
+                  "jolt-var-root" "jolt-self-root?"
                   "car" "cdr" "cons" "vector" "vector-ref" "vector-set!"
                   ;; debug locals (*dbg-scope*): every tail leaf and recur
                   "keep-live"
@@ -218,10 +277,17 @@
                   ;; runtime helpers emitted bare at boxed-float, record-field,
                   ;; PIC, ffi, def, and image sites.
                   "make-jfloat" "jfloat?" "jfloat-fl" "jfloat-unbox" "jnum->exact"
-                  "jrec-field-site-make" "jrec-field-site-ref" "jrec-field-site-ref/i" "jolt=2/i" "jolt-char-pred/i" "jolt-zero?/i" "jolt-pos?/i" "jolt-neg?/i" "jolt-str1/i" "jolt-nth/i" "jolt-kw-get-site/i" "jolt-instance-site/i" "str-index-of-any/i" "jolt-pic-host-key/i" "host-new-site/i" "host-new-site-make" "jrec-own-field" "jolt-set-own-field!" "jrec-pic-desc" "jrec-pic-desc/i" "jrdesc-vtable-ref" "jrec-slot/u" "jrec-slot-set!/u" "jrec*-slot/u" "jrec*-slot-set!/u" "intern-pm-key" "protocol-direct-impl" "protocol-direct-impl/site" "protocol-fn-of" "jrec?" "jrec-desc"
-                  "jrec-own-slot-miss" "jrec-own-slot-set-miss!" "jrec*-vals" "unbox" "pvec-in-range/i" "jrec-self-site-fill!" "jrec-field"
+                  "jrec-field-site-make" "jrec-field-site-ref" "jrec-field-site-ref/i" "jolt=2/i" "jolt-char-pred/i" "jolt-zero?/i" "jolt-pos?/i" "jolt-neg?/i" "jolt-str1/i" "jolt-nth/i" "jolt-kw-get-site/i" "jolt-instance-site/i" "str-index-of-any/i" "jolt-pic-host-key/i" "host-new-site/i" "host-new-site-make" "jrec-own-field" "jolt-set-own-field!" "jrec-pic-desc" "jrec-pic-desc/i" "jrdesc-vtable-ref" "jrec-slot/u" "jrec-slot-set!/u" "jrec-wide/i" "intern-pm-key" "protocol-direct-impl" "protocol-direct-impl/site" "protocol-fn-of" "jrec?" "jrec-desc"
+                  "jrec-own-slot-miss" "jrec-own-slot-set-miss!" "jrec*-vals" "unbox" "pvec-in-range/i" "jrec-self-site-fill!" "jrec-field" "jolt-psite-make" "jolt-psite-tick!" "jolt-spec-const" "image-register-fn-pos!"
                   "jolt-atom-new" "jolt-atom-val" "jolt-atom-cas!"
                   "pvec?" "pvec-cnt" "pvec-nth-in-range" "fx<?"
+                  ;; jolt.passes.edit-chains' entry guards
+                  "jolt-edit-chain-safe?" "jolt-edit-key-safe?" "jolt-assoc-in-root?"
+                  "jolt-update-root?"
+                  ;; ... and the edits of its fused cond-> chains
+                  "jolt-assoc-when" "jolt-dissoc-when"
+                  ;; ... and of its same-key update chains
+                  "jolt-edit-slot-safe?" "jolt-edit-fresh"
                   ;; The guarded into/filter/map lowering keeps these runtime
                   ;; entries visible even when a user local has the same name.
                   "pvec-ent" "jolt-vector-filter-map-comp" "jolt-vector-filter-map" "td-filter" "td-map"
@@ -294,9 +360,29 @@
 ;; munge can start with $R (an unprefixed $ is always $$/$P/$H/$V/$U), so the
 ;; prefix keeps munge-name injective. A $ -> $$ still leaves the jv$/jolt-
 ;; prefix tests true, and those runtime names never reach munge-name.
-(defn munge-name [s]
+;;
+;; On a target whose syntax-rules is not hygienic (target-prims
+;; :unhygienic-syntax-rules?, Gambit's) EVERY name takes the prefix. The host
+;; macros the emitter calls (seq.ss's jolt-n<, the spliced predicates, ...)
+;; expand in the same unit as the code it writes, and without hygiene a name
+;; the template binds captures an operand that mentions it: jolt-n<'s variadic
+;; rule binds a and b around its remaining operands, so (< 0 x a) read the
+;; macro's a. The other way round, a local named like a global the template
+;; calls (number?) is read in its place. Which names those are is whatever host
+;; code happens to write, so no list could keep up; hand-written host code never
+;; spells a $R name, so with every local prefixed neither can happen. The
+;; emitter's own temporaries do not come through here: its fresh labels (_a$12)
+;; are spellings host code never uses either, and the few bare binders
+;; (emitted-heads-check.clj's :binder entries) hold no user form in their scope.
+(defn- unit-target []
+  ;; the unit in VALUE position, as jolt.passes.inline reads it; no unit yet
+  ;; means the default a new one gets
+  (let [u @jolt.op-registry/current-unit-box]
+    (if (some? u) @(:target u) :chez)))
+(defn- munge-name* [s target]
   (let [s (munge-chars s)]
-    (if (or (zero? (count s))
+    (if (or (get-in target-prims [target :unhygienic-syntax-rules?])
+            (zero? (count s))
             (contains? scheme-reserved s)
             (contains? bare-native-names s)
             (contains? rt-emitted-names s)
@@ -304,6 +390,14 @@
             (.startsWith ^String s "jv$")
             (number-lookalike? s))
       (str "$R" s) s)))
+;; per target: Gambit prefixes every local, Chez only the ones that collide
+(def ^:private munge-memo {:chez (atom {}) :gambit (atom {})})
+(defn munge-name [s]
+  (let [t (unit-target)
+        memo (get munge-memo t)]
+    (if memo
+      (spelling-memo memo s (fn [] (munge-name* s t)))
+      (munge-name* s t))))
 
 ;; A direct-link Scheme binding name for a var: jv$ + the munged fqn (ns/name),
 ;; the same identity the direct-link registry keys on (dl-fqn), so two distinct

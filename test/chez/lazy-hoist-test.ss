@@ -32,11 +32,18 @@
 (define pure-calls
   '(cons list list* vector append + - * / quotient remainder expt ash logor logand
     eq? eqv? equal? not and or if let let* cond case
+    ;; a cond / case clause's keyword, not a call
+    else
+    ;; interns a keyword: the same value whenever it is asked
+    keyword
     make-mutex make-condition make-hashtable make-eq-hashtable make-eqv-hashtable
     make-weak-eq-hashtable make-guardian box string-append string->symbol
     ;; foreign entry points and the adapter queries behind them: a lookup in
     ;; the C symbol table, the same answer whenever it is asked
-    jolt-foreign-proc-safe jolt-foreign-proc-blocking sa-os-family sa-foreign-sizeof
+    jolt-foreign-proc-safe jolt-foreign-proc-blocking jolt-foreign-proc-collect-safe
+    sa-os-family sa-foreign-sizeof
+    ;; a calling-convention token inside a foreign-procedure form, not a call
+    __varargs_after
     ;; record constructors of host records loaded before any lazy file
     make-jhost
     ;; higher-order calls: what they run is checked as well (calling-ops)

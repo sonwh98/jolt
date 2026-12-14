@@ -18,6 +18,7 @@ array-value?
 as-subvec
 available-processors
 backtrace-string
+bean-getters
 block-sigint
 build-binary
 build-compile-worker
@@ -31,6 +32,7 @@ call-on-main-thread-async
 call-with-capture
 call-with-read-opts
 callable-host?
+capture-binding-frame-without
 catvec
 chez-number-literal
 class-ancestors
@@ -43,6 +45,7 @@ class-supers
 class-value?
 comparator->cmp
 compile-ns
+compiler-back-loaded?
 condition-message
 content-key
 counted?
@@ -55,6 +58,8 @@ debug-call-with-break
 debug-frames
 defer-natives!
 deftype-ctor-class
+deftype-value-fields
+deftype-value-tag
 delete-file!
 delete-tree!
 directory?
@@ -62,6 +67,7 @@ dispatch-macros
 embed-plan
 embedded-resource-names
 embedded-resource?
+emit-line-base
 empty-coll-arm
 enable-trace!
 entry-at
@@ -109,6 +115,7 @@ form-bigdec-source
 form-bigdec-value-source
 form-bigdec-value?
 form-bigdec?
+form-cache-stats
 form-char-code
 form-char?
 form-class-value-name
@@ -154,6 +161,7 @@ form-var-value-ns
 form-var-value?
 form-vec-items
 form-vec?
+frequencies
 gc-bytes
 gc-count
 gc-cpu-nanos
@@ -184,6 +192,7 @@ image-write!
 inference-enabled?
 inline-enabled?
 inline-ir
+install-root?
 instance-of
 interpolate-parts
 interrupt!
@@ -195,6 +204,8 @@ java-hashcode
 jolt-class-for
 jolt-version
 jrec-method?
+json-generate-string
+json-parse-string
 late-bind?
 late-bound-namespace?
 list-dir
@@ -211,8 +222,15 @@ make-proxy-in
 make-sorted
 make-thread-local
 map-entry
+map-for-each
+mark-loaded!
 mark-spliced!
 maximum-memory-bytes
+method-instance-overload-entry
+method-overload-entry
+method-param-classes
+method-return-class
+method-sig-registered?
 mkdirs!
 monitor-enter
 monitor-exit
@@ -220,7 +238,9 @@ mono-nanos
 multi-threaded?
 munge-name
 mutex-allocations
+name-frame-next!
 namespace-for
+note-resource-probe!
 ns-shaped-name?
 ns-source
 park-until-interrupt
@@ -257,12 +277,15 @@ read-all-stdin
 real-nanos
 rec-type?
 record-ctor-key
+record-field-kw?
 record-shapes
 record-type?
+record-value-tag
 ref-get
 ref-put!
 refine-extension!
 regex-compiled?
+regex-search-plan
 register-class-provider!
 register-class-supers!
 register-enum!
@@ -304,6 +327,7 @@ sh
 sh-out
 site-const-salt
 slice
+sort-by
 sorted-cmp
 sorted-cmp-fn
 sorted-cnt
@@ -317,6 +341,7 @@ source-roots
 stack-limit
 stash-inline!
 static-member
+static-memory-bytes
 stop-main-pump
 symlink?
 table?
@@ -338,6 +363,7 @@ term-size
 term-write!
 thread-id
 throwable
+tierup-count
 timer-at!
 timer-cancel!
 transient-associative?
@@ -345,6 +371,7 @@ try-set-difference
 type-satisfies?
 tz-backend
 tz-offset-seconds
+tz-tzif-offset-seconds
 unchecked-math?
 unmark-loaded!
 var-dynamic?

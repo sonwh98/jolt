@@ -7,17 +7,17 @@
   access, fixnum bit ops, static host calls. Each takes its operands already
   emitted, through an order-args fn of the caller's."
   (:require [clojure.string :as str]
-            [jolt.host :refer [seed-callable? record-shapes]]
+            [jolt.host :refer [seed-callable? record-field-kw?]]
             [jolt.ir :as ir]
             [jolt.op-registry :as op-registry]
             [jolt.backend-scheme.names :refer [chez-str-lit munge-name]]
             [jolt.backend-scheme.session :as session
-             :refer [*array-vecs* *self-wrap* *site-call* *trace-self* *trace-site*
+             :refer [*array-vecs* *self-wrap* *site-call* *trace-self* *trace-site* with-site
                      clone-site? ctor-shapes direct-link? fresh-label marker-safe-fqn?
                      note-tail-call! seed-mint? target trace-frames? unsafe-prefix var-cache?]]
             [jolt.backend-scheme.hoist
              :refer [*cache-cells* *const-pool* cached-tag-desc
-                     hoist-const hoist-const-per-site hoist-seed-root]]))
+                     hoist-const hoist-const-per-site hoist-seed-root site-line-text]]))
 
 ;; The op-registry tables the call heads read, bound to local names as
 ;; jolt.backend-scheme binds them (qualified refs, not :refer — see the note
@@ -37,7 +37,7 @@
 ;; and a tail call to one leaves only the fn's own site pair behind
 ;; (*self-wrap*).
 (def ^:private no-jolt-call-procs
-  (let [preds #{"nil?" "some?" "identical?" "not" "zero?" "pos?" "neg?" "even?" "odd?"
+  (let [preds #{"nil?" "some?" "double?" "identical?" "not" "zero?" "pos?" "neg?" "even?" "odd?"
                 "chunked-seq?" "identity"}]
     ;; the array access helpers: each coerces a number or throws, and reads or
     ;; writes the backing -- nothing a jolt fn can run under
@@ -98,6 +98,28 @@
   (let [e (count (remove side-effect-free? nodes))]
     (and (>= e 1)
          (>= (+ e (count (filter order-sensitive-read? nodes))) 2))))
+
+;; Does a host call's evaluation order show? Clojure evaluates the target, then
+;; each arg, left to right, and a hinted arg is cast as soon as it is evaluated;
+;; Chez applies operands in no fixed order (right to left at optimize-level 3),
+;; so (.put m (f) (g)) ran (g) first. The caller marks such a node :order? and
+;; cast-call binds the target and each (cast) arg in sequence.
+(defn host-call-order? [node]
+  (let [operands (cons (:target node) (:args node))]
+    (or (needs-order? operands)
+        (and (some (fn [p] (and p (not= p "java.lang.Object"))) (:arg-casts node))
+             (some (fn [n] (not (side-effect-free? n))) operands)))))
+
+;; The enclosing defn's *defn-self*, when FNODE is that defn's var and one of
+;; its arities takes N args (a wrong count goes through the var, which raises
+;; the ArityException naming the fn). Marks it :used, so its :me is bound.
+(defn defn-self-of [fnode n]
+  (let [ds session/*defn-self*]
+    (when (and ds (= :var (:op fnode)) (= (:ns fnode) (:ns ds)) (= (:name fnode) (:name ds))
+               (some (fn [a] (if (:rest a) (>= n (count (:params a))) (= n (count (:params a)))))
+                     (:arities ds)))
+      (reset! (:used ds) true)
+      ds)))
 
 ;; Build a call from operand strings, forcing left-to-right evaluation when
 ;; needed. `nodes`/`strs` are the operands (parallel); `build` receives the
@@ -255,19 +277,11 @@
 ;; The keyword-site head for key KW (#1713). Chez open-codes the record-cache hit
 ;; (rt.ss jolt-kw-get-site/i), which saves a defrecord field read ~12 ns but costs
 ;; every other receiver -- a map, nil, a vector -- ~2 ns for the test, so it is
-;; emitted only for a key some defrecord declares as a field. The host's shapes
-;; map is cached until a type is defined, so the field set is rebuilt only when
-;; the map is a new one. A record defined after this site was compiled leaves the
-;; site on the procedure, whose own record cache still serves it.
-(def ^:private record-field-kws (atom nil))
-(defn- record-field-kw? [kw]
-  (let [m (record-shapes nil) memo @record-field-kws]
-    (contains? (if (and memo (identical? m (nth memo 0)))
-                 (nth memo 1)
-                 (let [s (into #{} (comp (filter :record) (mapcat :fields)) (vals m))]
-                   (reset! record-field-kws [m s])
-                   s))
-               kw)))
+;; emitted only for a key some defrecord has ever declared as a field. The host
+;; keeps an append-only set of defrecord field keywords (records.ss
+;; chez-record-field-kw-tbl) so each site checks membership in O(1) without
+;; rebuilding the shapes map. A record defined after this site was compiled leaves
+;; the site on the procedure, whose own record cache still serves it.
 (defn kw-site-head [kw]
   (if (and (not= :gambit (session/target)) (record-field-kw? kw))
     "(jolt-kw-get-site/i "
@@ -281,8 +295,9 @@
             (= (nth shape i) kw) i
             :else (recur (inc i))))))
 ;; the direct per-arity slot accessor (jrecN-fI) for a field at idx in `shape`, or
-;; nil when there is no per-arity accessor (>8 fields spill into jrec*, which stores
-;; fields in a vector, not inline slots). Sound only for a proven-non-nil receiver.
+;; nil when there is no per-arity accessor (a type wider than 8 has none: its fields
+;; are slots of a record type made at run time, read through jrec-field-at; on
+;; Gambit, a value vector). Sound only for a proven-non-nil receiver.
 (defn direct-field-accessor [shape idx]
   (let [n (count shape)]
     (when (<= n 8)
@@ -343,15 +358,18 @@
 ;; erased frame, and a fn clause unboxes it at entry (lambda.clj site-entry). The
 ;; constant is built once, when the code loads, so a tail site still stores
 ;; without allocating.
+;; The line is relative where the site's registrations are (calls.clj
+;; site-line-text); the snapshot a throw takes adds the base back.
 (defn site-literal [site-qname line inl-chain]
-  (str (if (= :chez (target)) "'#&(" "'(") (chez-str-lit site-qname) " . "
-       (if (seq inl-chain)
-         (str "#(" line " ("
-              (str/join " " (map (fn [e] (str "(" (chez-str-lit (nth e 0))
-                                              " . " (nth e 1) ")")) inl-chain))
-              "))")
-         (str line))
-       ")"))
+  (let [lt (site-line-text site-qname line)]
+    (str (if (= :chez (target)) "'#&(" "'(") (chez-str-lit site-qname) " . "
+         (if (seq inl-chain)
+           (str "#(" lt " ("
+                (str/join " " (map (fn [e] (str "(" (chez-str-lit (nth e 0))
+                                                " . " (nth e 1) ")")) inl-chain))
+                "))")
+           lt)
+         ")")))
 ;; The inline chain a node carries, when every fn in it can be named by a marker.
 (defn node-inline-chain [node]
   (let [c (get node :inline-chain)]
@@ -444,6 +462,44 @@
        (site-restore (plain-call callee operand-strs))
        :else (plain-call callee operand-strs)))))
 
+;; A call through a var, open-coded (#1713; why: backend_scheme, above
+;; var-cell-deref-re).
+(defn emit-open-call [c fn-expr operands invoker]
+  (let [tail? (:tail? c)
+        vf (fresh-label "_vf$")
+        ts (mapv (fn [_] (fresh-label "_va$")) (rest operands))
+        binds (apply str (map (fn [t a] (str " (" t " " a ")")) ts (rest operands)))
+        direct (emit-call tail? vf ts (:tl c) (:ich c))
+        direct (if (or tail? (trace-frames?)) direct (str "(jolt-site-kept " direct ")"))]
+    (str "(let* ((" vf " " fn-expr ")" binds ")"
+         " (if (procedure? " vf ") " (with-site (:node c) direct)
+         " " (emit-call tail? invoker (cons vf ts) (:tl c) (:ich c)) "))")))
+
+;; A defn's call to itself whose fn position is its var's cell PCELL (backend
+;; emit-jolt-invoke), or nil. Neither a spec fallback site nor a protocol site
+;; is one. The var's root is read raw, as the JVM's getRawRoot for a var that
+;; is not dynamic; while it is the fn's :me the call is the direct self-call a
+;; named fn makes, and otherwise it goes through the root, after learning :me
+;; when the root is this fn or the stand-in or Tier-0 arity wrapper around it
+;; (rt.ss jolt-self-root?). An eq? test on a variable: ~5% on fib, where
+;; comparing the root with the procedure and then looking inside a wrapper on
+;; every call cost 3.5x.
+(defn defn-self-call [c pcell via pk _fsrc args callee]
+  (when-let [ds (and pcell (not via) (not pk) (defn-self-of (:fnode c) (count args)))]
+    (let [tail? (:tail? c)
+          self (:proc ds)
+          me (:me ds)
+          vr (fresh-label "_vr$")
+          ts (mapv (fn [_] (fresh-label "_va$")) args)
+          binds (apply str (map (fn [t a] (str " (" t " " a ")")) ts args))
+          direct (emit-call tail? vr ts (:tl c) (:ich c))
+          direct (if (or tail? (trace-frames?)) direct (str "(jolt-site-kept " direct ")"))]
+      (str "(let* ((" vr " (jolt-var-root " pcell "))" binds ")"
+           " (if (eq? " vr " " me ") " (emit-call tail? self ts (:tl c) (:ich c))
+           " (begin (if (jolt-self-root? " vr " " self ") (set! " me " " vr "))"
+           " (if (procedure? " vr ") " (with-site (:node c) direct)
+           " " (emit-call tail? callee (cons vr ts) (:tl c) (:ich c)) "))))"))))
+
 ;; A record's positional constructor, inlined: the native per-arity ctor
 ;; (make-jrecN) applied to the descriptor (a per-site cell after warmup), no
 ;; extension map, and one inline slot per field — no var deref, no rest list, no
@@ -497,9 +553,16 @@
     (ordered-call arg-nodes args (fn [as]
                   (let [n (count as)
                         as (vec (map coerce-arg arg-tags arg-nodes as))]
-                    (if (<= n 8)
+                    (cond
+                      (<= n 8)
                       (str "(make-jrec" n " " cached-desc " jolt-nil 0 jolt-nil"
                            (when (pos? n) (str " " (str/join " " as))) ")")
+                      ;; wider: Chez allocates the width's record type inline
+                      ;; (rt.ss jrec-wide/i); Gambit's wide layout is a value
+                      ;; vector, which make-jrec builds from one
+                      (not= :gambit (session/target))
+                      (str "(jrec-wide/i " n " " cached-desc " " (str/join " " as) ")")
+                      :else
                       (str "(let ((v (vector " (str/join " " as) "))) (make-jrec " cached-desc " v jolt-nil))")))))))
 
 ;; A protocol call devirtualized to one record type.
@@ -649,23 +712,29 @@
    "isLowerCase" "lower" "isLetter" "letter" "isLetterOrDigit" "letter-or-digit"})
 
 ;; A host static method call, through a per-site cache inside a pool.
-(defn emit-host-static-call [tail? fnode order-args]
-  (if (do (note-tail-call! tail?) (and *const-pool* (var-cache?)))
-    (let [site (hoist-const-per-site "(host-static-site-make)")
-          proc (fn [n] (str "(" (if (= :gambit (session/target)) "host-static-proc-site" "host-static-proc-site/i")
-                            " " site " " (chez-str-lit (:class fnode)) " "
-                            (chez-str-lit (:member fnode)) " " n ")"))
-          intrinsic (and (not= :gambit (session/target))
-                         (#{"Character" "java.lang.Character"} (:class fnode))
-                         (char-pred-intrinsics (:member fnode)))]
+;; A host static method call, through a per-site cache inside a pool. A call the
+;; analyzer resolved to one overload casts its arguments first (:arg-casts,
+;; interop.clj cast-call, handed in: this namespace loads before that one) and calls the overload's own member when it has one
+;; (:entry on the head).
+(defn emit-host-static-call [tail? fnode order-args node cast-call]
+  (let [member (or (:entry fnode) (:member fnode))
+        order-args (fn [f] (order-args (fn [as] (cast-call node nil as (fn [_ as] (f as))))))]
+    (if (do (note-tail-call! tail?) (and *const-pool* (var-cache?)))
+      (let [site (hoist-const-per-site "(host-static-site-make)")
+            proc (fn [n] (str "(" (if (= :gambit (session/target)) "host-static-proc-site" "host-static-proc-site/i")
+                              " " site " " (chez-str-lit (:class fnode)) " "
+                              (chez-str-lit member) " " n ")"))
+            intrinsic (and (not= :gambit (session/target))
+                           (#{"Character" "java.lang.Character"} (:class fnode))
+                           (char-pred-intrinsics member))]
+        (order-args (fn [as]
+                      (if (and intrinsic (= 1 (count as)))
+                        (str "(jolt-char-pred/i " intrinsic " " (first as) " " (proc 1) ")")
+                        (str "(" (proc (count as))
+                             (if (empty? as) "" (str " " (str/join " " as))) ")")))))
       (order-args (fn [as]
-                    (if (and intrinsic (= 1 (count as)))
-                      (str "(jolt-char-pred/i " intrinsic " " (first as) " " (proc 1) ")")
-                      (str "(" (proc (count as))
-                           (if (empty? as) "" (str " " (str/join " " as))) ")")))))
-    (order-args (fn [as]
-                  (str "(host-static-call " (chez-str-lit (:class fnode)) " " (chez-str-lit (:member fnode))
-                       (if (empty? as) "" (str " " (str/join " " as))) ")")))))
+                    (str "(host-static-call " (chez-str-lit (:class fnode)) " " (chez-str-lit member)
+                         (if (empty? as) "" (str " " (str/join " " as))) ")"))))))
 
 ;; jolt.host/rec-type?, answered from the record type the inference proved.
 (defn emit-rec-type-check [node arg-nodes order-args]

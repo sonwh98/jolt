@@ -1,8 +1,9 @@
 # jolt — Clojure on Chez Scheme. Single substrate, no Janet.
 #
-# bin/jolt runs jolt directly off the checked-in seed (host/chez/seed/).
-# `make build` builds the standalone binary, `make test` is the full gate, and
-# `make remint` rebuilds the seed after a source change.
+# bin/jolt runs jolt directly off the bootstrap seed (host/chez/seed/), which
+# `make seed` mints from the pinned stage0 (host/chez/stage0.lock) and re-mints
+# when its sources change. `make build` builds the standalone binary, `make test`
+# is the full gate, and `make remint` re-mints the seed on demand.
 
 R := https://github.com/makeplus/makes
 M ?= .cache/makes
@@ -113,21 +114,21 @@ endif
 
 JOLT-TARGETS-NEEDING-DEPS := \
   aotcacheperf aotcachesmoke aotfingerprint asynctimer buildlibsmoke buildsmoke reprobuildsmoke profilebuildsmoke embeddedresources \
-  aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke compilepathsmoke contagion corpus cts dcerefs depssmoke depsunit devboot \
-  readscaling vecscaling pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling applyscaling zipmemory lazyscaling \
-  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform poolshape coreproc grenadine \
-  gateboot gatebootsmoke gosm hasheq httpsfetch infer inferscaling inline inline-body guardedinline irvalidate statlayout \
-  jolt jolt-debug jolt-release joltsmoke libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy stacklimit lazyretain \
+  aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aottwostagesmoke compilepathsmoke contagion corpus cts dcerefs depssmoke depsunit devboot \
+  corpustraced unittraced unitcompiled readscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling applyscaling zipmemory lazyscaling \
+  devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable formcache deferredfn tier0seam tier0 tier0census tier0parity expandpreempt poolshape coreproc grenadine sentinelthrow \
+  gateboot gatebootsmoke gosm hasheq httpsfetch infer inferscaling inline inline-body guardedinline specialize specializeratio irvalidate statlayout \
+  jolt jolt-debug jolt-release joltsmoke lazyunits libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy cleaner stacklimit lazyretain \
   deadhost recordshadow emittedheads mirrordrift mirrordrift-regen regexdfacheck regexdfacheck-regen regexdfa regexanchor regexanchorprims regexanchorcheck regexsyntax regexbacktrack \
-  hostarity enummodel enumregistrymodel cowpublishmodel doseqperf failfastmodel imagecoverage lazyshims narrow narrowhash numeric numwp oparity s64wrap toplevelinline pic protoret printperf remint sbperf sci selfhost shakelocal \
+  hostarity hostnilprim enummodel comparablemodel enumregistrymodel cowpublishmodel doseqperf failfastmodel imagecoverage lazyshims narrow narrowhash numeric numwp oparity arithsource loopsource inspectorsexpr rettype s64wrap toplevelinline pic protoret printperf remint sbperf sci selfhost shakelocal \
   traceemit tracecompilecost vfaslceiling \
   shakesmoke smoke sortedcoll staticnativesmoke stateimage test testbin transient unit unitcontext zlibregistersmoke zlibnativesmoke noexecsmoke \
   threadsafety maskedacquire ioerrno values wp ci
 
 # Only mark PHONY targets for names that have file system conflicts:
-.PHONY: nsaudit kondocheck build install test ci mirlib bionic-ci ci-shard ci-shard-list gate-run-test gate-run-ci gate-run-bionic-ci gate-run-ci-shard gate-status hooks attributioncheck noticecheck monitormodel \
+.PHONY: seed nsaudit fuzz fuzzcheck kondocheck build install test ci mirlib bionic-ci ci-shard ci-shard-list gate-run-test gate-run-ci gate-run-bionic-ci gate-run-ci-shard gate-status hooks attributioncheck noticecheck monitormodel \
         gambitcheck gambitkernel gambiteval gambitseed gambitweb gambitprofile \
-        gambitgen gambitgencheck gambitseedcheck gambitunbound gambitunbound-regen \
+        gambitgen gambitgencheck gambitseedcheck gambit-seed-fresh gambitunbound gambitunbound-regen gambitwebcheck gambithashjs \
         gambitvars gambitvars-regen gambitstatics gambitstatics-regen gambittwins grenadinecheck \
         fibersbench dynbench \
         fibersresidue
@@ -176,17 +177,35 @@ install: build
 # naming the covered tree is written ONLY on a complete pass. `make gate-status`
 # answers "is this working tree gated?" — which is not something to remember.
 
-CI-GATES := submodules values flonumprint recordinline corpus nsaudit unit documented grenadine clishim mvnhttp readscaling gcpolicy stacklimit footprint lazyretain compilescaling applyscaling lazyscaling vecscaling pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait completionssmoke depscpcache depsunit \
-  smoke tracesmoke errorreport errorkinds buildsmoke embeddedresources reprobuildsmoke profilebuildsmoke buildlibsmoke staticnativesmoke zlibregistersmoke sci scifunctional cts loaderconf loadercache ffi ffidupsym ffiloadfail continuations stdlibfasl zlibunit depsnounzip zlibnativesmoke zipmemory noexecsmoke \
+CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaudit unit unittraced unitcompiled documented grenadine clishim sentinelthrow mvnhttp readscaling gcpolicy cleaner stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait watchsmoke fifofallback completionssmoke depscpcache depsunit \
+  smoke tracesmoke errorreport errorkinds buildsmoke embeddedresources reprobuildsmoke profilebuildsmoke buildlibsmoke staticnativesmoke zlibregistersmoke sci scifunctional cts loaderconf loadercache ffi ffidupsym ffiloadfail continuations stdlibfasl lazyunits zlibunit depsnounzip zlibnativesmoke zipmemory noexecsmoke \
   transient sortedcoll rrbprop rrbscaling stateimage infer inferscaling wp devirt fieldread numwp fieldnum fieldjoin contagion \
-  hasheq narrowhash \
-  protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity s64wrap toplevelinline mathfl flonumdisp flarr \
-  fnform poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
-  inline inline-body guardedinline dcerefs shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry hostarity enummodel imagecoverage lazyshims foreignhandles dispatchalloc hostsite regexmatcher winpath winplatform winparity statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck irvalidate seeddefs devbootsmoke \
-  gatebootsmoke aotcachesmoke aotworkersmoke aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotfingerprint vfaslceiling vfaslstrings buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke attributioncheck noticecheck \
+  hasheq narrowhash instancemiss constinline \
+  protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity arithsource loopsource inspectorsexpr rettype s64wrap toplevelinline mathfl flonumdisp flarr \
+  fnform deferredfn tier0seam tier0 tier0census tier0parity expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
+  inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc hostsite regexmatcher winpath winplatform winparity statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck irvalidate seeddefs devbootsmoke \
+  gatebootsmoke aotcachesmoke aotworkersmoke formcacheworker aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aottwostagesmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke attributioncheck noticecheck \
   systemstreams closedstdout stderrsplit filelock deleteonclose userdirpaths mimetypes utf8decode \
   certify gambitcheck gambitkernel gambitgencheck gambitseedcheck gambitboot gambiteval gambitunbound gambitvars gambitstatics gambittwins gambitprofile grenadinecheck fibers fiberspoll gosm asynctimer ticks interruptnest monitorescape windescape threadsafety maskedacquire ioerrno cas flow native nativesan nativebuild
 TEST-GATES := submodules selfhost ci
+
+# The bootstrap seed (host/chez/seed/) is generated, not tracked (#2110). A
+# checkout with none mints it from the pinned stage0 (host/chez/stage0.lock,
+# fetched into .cache/stage0/); one whose seed is older than its sources
+# re-mints it from that seed. seed/.stamp records the inputs it was minted from,
+# so this is a ~50 ms check when nothing changed. Every target that loads the
+# seed, directly or through bin/jolt, waits on it; SEED-FREE are the static
+# checks that read neither, and the Gambit gates, which skip without Gambit
+# and otherwise reach the seed through gambit-seed-fresh: one that waited on
+# `seed` would demand a provisioned Chez just to print its skip line.
+seed: | submodules $(JOLT-CHEZ)
+	@sh host/chez/remint.sh --if-stale
+SEED-FREE := submodules seed remint shelloutcheck attributioncheck noticecheck readmecheck portcheck lockcheck \
+  gambit-seed-fresh gambitcheck gambitkernel gambitgencheck gambitboot gambiteval gambitunbound gambitvars \
+  gambitstatics gambittwins gambitprofile gambitweb gambitwebcheck gambithashjs
+SEED-USERS := $(filter-out $(SEED-FREE),$(sort $(JOLT-TARGETS-NEEDING-DEPS) $(CI-GATES) $(TEST-GATES) gambitseed \
+  bionic-ci census documented-record dynbench fibersbench fibersresidue fuzz fuzzcheck nativeemitgate regexanchorcheck-regen))
+$(SEED-USERS): | seed
 
 GATE-RECEIPT := target/gate-receipt
 
@@ -246,10 +265,9 @@ endef
 test:
 	$(call run-gate,test,$(TEST-GATES))
 
-# CI gate: behavior only. The checked-in seed is a minted artifact (like a
-# lockfile) — it RUNS correctly on any Chez, but `selfhost` rebuilds it and a
-# different Chez version may emit byte-different (gensym/order) output, so the
-# byte-fixpoint is a dev-machine check, not a CI one (jolt-8479).
+# CI gate: behavior only, without selfhost (jolt-8479: it once compared a seed
+# minted on one Chez with a rebuild on another). The seed is now minted on the
+# Chez that runs the gate, so selfhost holds anywhere; `test` runs it.
 ci:
 	$(call run-gate,ci,$(CI-GATES))
 
@@ -278,7 +296,18 @@ bionic-ci:
 # the whole boot peaks at ~14GB on the 16GB runner (main and branches alike,
 # measured 2026-11-24), so a neighbour's binary build landing on that peak ran
 # the runner out of memory and GitHub reported it lost, with no log.
-QUIET-GATES := fastpathratio stdlibratio pmoverhead gambitunbound
+QUIET-GATES := fastpathratio stdlibratio specializeratio pmoverhead gambitunbound
+
+# Gates a pull request does not run; main runs them on every push, so a change
+# that breaks one shows on main's next run instead of on the PR. In the
+# month to 2026-12-02 (300 failed runs mined) these were either never the
+# failure, or failed as often on unrelated branches and on main as anywhere —
+# noise that held PRs. The QUIET-GATES are here too: they run one at a time
+# at the end of a shard, so on a PR they cost more wall time than any other
+# gate, and fastpathratio was the most frequent single failure in that month
+# (21 runs, 4 of them main). gambitunbound failed on branches that never
+# touched the Gambit backend (14GB peak, see above).
+PR-SKIP-GATES := $(QUIET-GATES)
 # Runs the QUIET-GATES of $(1) one at a time. -j1 takes the sub-make off the
 # jobserver, so nothing else this make started is running beside them.
 define run-quiet
@@ -303,17 +332,52 @@ gate-run-bionic-ci: $(filter-out $(QUIET-GATES),$(CI-GATES))
 SHARD ?= 1
 SHARDS ?= 1
 SHARD-SET ?= test
-SHARD-POOL = $(sort $(filter-out ci,$(if $(filter ci,$(SHARD-SET)),$(CI-GATES),$(TEST-GATES) $(CI-GATES))))
-SHARD-GATES = $(shell printf '%s\n' $(SHARD-POOL) | awk -v i='$(SHARD)' -v n='$(SHARDS)' '(NR - 1) % n == i - 1')
+# SHARD-TIER=pr leaves out PR-SKIP-GATES: what a pull request runs (ci/plan.sh
+# decides). full, the default, is what a push to main and a merge group run.
+SHARD-TIER ?= full
+# SHARD-PR-KEEP: comma-separated PR-SKIP-GATES the pr tier runs anyway, because
+# the PR touches what they measure (ci/plan.sh prgates). Commas, so the list
+# passes through the Termux harness's sh -c as one word.
+SHARD-PR-KEEP ?=
+shard-comma := ,
+SHARD-PR-SKIP = $(filter-out $(subst $(shard-comma), ,$(SHARD-PR-KEEP)),$(PR-SKIP-GATES))
+SHARD-POOL = $(sort $(filter-out ci $(if $(filter pr,$(SHARD-TIER)),$(SHARD-PR-SKIP)),$(if $(filter ci,$(SHARD-SET)),$(CI-GATES),$(TEST-GATES) $(CI-GATES))))
+SHARD-GATES = $(shell printf '%s\n' $(SHARD-POOL) | sh tools/shard-gates.sh '$(SHARD)' '$(SHARDS)' '$(SHARD-WEIGHTS)' '$(QUIET-GATES)' 4)
+# What each gate cost in CI, seconds, for the deal above. The deal used to be
+# every SHARDS-th name of the sorted list, which put selfhost, certify, cts and
+# sci in one shard: it ran 27-38 minutes while another finished in 10-15. Refresh
+# it from a run's "gate times" lines (each shard prints its own) when a gate's
+# cost moves a lot; a stale or missing line only unbalances, it never drops a gate.
+SHARD-WEIGHTS := ci/gate-times.txt
+# Each shard times its gates (GATE-TIMING=1, which reaches the quiet sub-make
+# too): their recipe lines run through tools/gate-timer.sh,
+# which appends "<gate> <seconds>" per line to GATE-TIMES, and ci-shard prints
+# the per-gate sums when it finishes, pass or fail.
+#
+# A shard also builds the dev boot cache before any of its gates starts. Most
+# gates drive bin/jolt, and with no fresh target/dev/flat.so every bin/jolt
+# call compiles the runtime from source (~10 s, more on a loaded runner). A
+# fresh CI checkout has none, and only a shard that happened to hold
+# devbootsmoke built it, so in the others systemstreams (~80 calls) took 20
+# minutes and aotcachesmoke 23. devboot costs ~70 s, once per shard.
+GATE-TIMES := $(CURDIR)/target/gate-times
+ifeq (1,$(GATE-TIMING))
+$(SHARD-GATES): SHELL = /bin/sh $(CURDIR)/tools/gate-timer.sh $@ $(GATE-TIMES)
+$(filter-out submodules,$(SHARD-GATES)): | devboot
+endif
 ci-shard:
 	@case '$(SHARD-SET)' in test|ci) ;; *) echo "ci-shard: SHARD-SET must be test or ci, not '$(SHARD-SET)'"; exit 2;; esac
+	@case '$(SHARD-TIER)' in full|pr) ;; *) echo "ci-shard: SHARD-TIER must be full or pr, not '$(SHARD-TIER)'"; exit 2;; esac
 	@if ! [ '$(SHARDS)' -ge 1 ] 2>/dev/null || ! [ '$(SHARD)' -ge 1 ] 2>/dev/null || [ '$(SHARD)' -gt '$(SHARDS)' ]; then \
 	  echo "ci-shard: need 1 <= SHARD <= SHARDS, got SHARD=$(SHARD) SHARDS=$(SHARDS)"; exit 2; fi
-	@echo "ci-shard: $(SHARD-SET) shard $(SHARD)/$(SHARDS), $(words $(SHARD-GATES)) of $(words $(SHARD-POOL)) gates"
-	+@if $(MAKE) --no-print-directory gate-run-ci-shard; then \
+	@echo "ci-shard: $(SHARD-SET) ($(SHARD-TIER) tier) shard $(SHARD)/$(SHARDS), $(words $(SHARD-GATES)) of $(words $(SHARD-POOL)) gates"
+	@mkdir -p target && rm -f '$(GATE-TIMES)'
+	+@if $(MAKE) --no-print-directory gate-run-ci-shard GATE-TIMING=1; then \
+	  $(MAKE) --no-print-directory gate-times; \
 	  echo "OK: $(SHARD-SET) shard $(SHARD)/$(SHARDS) passed ($(words $(SHARD-GATES)) targets)"; \
 	else \
 	  st=$$?; \
+	  $(MAKE) --no-print-directory gate-times; \
 	  echo "FAILED: $(SHARD-SET) shard $(SHARD)/$(SHARDS) did not complete — targets after the failure never ran,"; \
 	  echo "        so nothing here is evidence the rest of the shard passes."; \
 	  exit $$st; \
@@ -322,6 +386,12 @@ gate-run-ci-shard: $(filter-out $(QUIET-GATES),$(SHARD-GATES))
 	$(call run-quiet,$(SHARD-GATES))
 ci-shard-list:
 	@printf '%s\n' $(SHARD-GATES)
+# The last shard's per-gate seconds, heaviest first, in SHARD-WEIGHTS' format.
+# A prerequisite such as testbin is timed under its own name, once.
+gate-times:
+	@echo "gate times (seconds, this shard):"
+	@if [ -f '$(GATE-TIMES)' ]; then \
+	  awk '{ s[$$1] += $$2 } END { for (g in s) print g, s[g] }' '$(GATE-TIMES)' | sort -k2,2nr -k1,1; fi
 
 # Is THIS working tree covered by a complete gate run? A subset run leaves the
 # receipt absent (the wrapper clears it) and any edit since changes the tree hash.
@@ -337,7 +407,8 @@ gate-status:
 	 fi; \
 	 echo "GATED: $$(sed -n 's/^gate: //p' '$(GATE-RECEIPT)') gate passed on this exact tree"
 
-# Self-host fixpoint: bootstrap.ss rebuild == checked-in seed.
+# Self-host fixpoint: bootstrap.ss run from the pinned stage0 converges to the
+# seed the tree runs on (host/chez/selfcheck.sh says why from stage0).
 selfhost:
 	@sh host/chez/selfcheck.sh
 
@@ -347,9 +418,11 @@ values:
 
 # A double's printed form: number-print.ss's flonum fast path (short decimals)
 # against the host's shortest digits, pinned Double.toString text, and the fast
-# path's speed as a ratio of the host path's in one process.
+# path's speed as a ratio of the host path's in one process. fx-digits-width
+# checks the digit helpers' 30-bit build (#2068): no multiply-shift divide there.
 flonumprint:
 	@$(CHEZ) --script test/chez/flonum-print-test.ss
+	@$(CHEZ) --script test/chez/fx-digits-width-test.ss
 
 # Record predicates/accessors/mutators/constructors are open-coded: the
 # define-record-type in scheme-adapter-runtime.ss binds them as syntax over the
@@ -373,10 +446,13 @@ hasheq:
 # generic twins under the JVM-pinned hash goldens, the value-model suite and the
 # transient HAMT suite on ordinary hardware. Slower than `hasheq`: the knob is
 # read during expansion, so gate-boot has to compile the preamble from source.
+# flonum-print-narrow runs number-print.ss's narrow double printer under 30-bit
+# checked fixnum ops against the wide one (it sets the knob itself).
 narrowhash:
 	@JOLT_NARROW_HASH=1 $(CHEZ) --script test/chez/hasheq-test.ss
 	@JOLT_NARROW_HASH=1 $(CHEZ) --script test/chez/values-test.ss
 	@JOLT_NARROW_HASH=1 $(CHEZ) --script test/chez/transient-test.ss
+	@$(CHEZ) --script test/chez/flonum-print-narrow-test.ss
 
 # Fibers R1 (epic jolt-nvpr.2): the fiber primitive + single-carrier scheduler
 # behind the CONTRACT.txt coroutines tier. Correctness (round trip, completion,
@@ -423,8 +499,11 @@ fibers:
 	@$(CHEZ) --script test/chez/fibers-state-test.ss
 	@$(CHEZ) --script test/chez/fibers-chan-test.ss
 	@$(CHEZ) --script test/chez/fibers-go-test.ss
+	@$(CHEZ) --script test/chez/go-backend-default-test.ss
 	@$(CHEZ) --script test/chez/fibers-pool-test.ss
 	@$(CHEZ) --script test/chez/fibers-io-test.ss
+	@$(CHEZ) --script test/chez/fiber-force-test.ss
+	@$(CHEZ) --script test/chez/collect-safe-syscall-test.ss
 	@$(CHEZ) --script test/chez/fibers-process-io-test.ss
 	@$(CHEZ) --script test/chez/fibers-sm-test.ss
 	@$(CHEZ) --script test/chez/fibers-preempt-test.ss
@@ -435,6 +514,9 @@ fibers:
 	@out="$$($(CHEZ) --script host/chez/cli.ss test/chez/sync-classes-test.clj 2>&1)"; \
 	  if printf '%s' "$$out" | grep -q 'SYNC-CLASSES-TEST OK'; then echo "fibers: sync-classes-test OK"; \
 	  else printf '%s\n' "$$out" | tail -20; echo "fibers: sync-classes-test FAILED"; exit 1; fi
+	@out="$$($(CHEZ) --script host/chez/cli.ss test/chez/async-executor-factory-test.clj 2>&1)"; \
+	  if printf '%s' "$$out" | grep -q 'EXECUTOR-FACTORY-TEST OK'; then echo "fibers: async-executor-factory-test OK"; \
+	  else printf '%s\n' "$$out" | tail -20; echo "fibers: async-executor-factory-test FAILED"; exit 1; fi
 
 # The one (timeout ms) timer thread (jolt-pe84): a timeout closes on its own
 # deadline however far away the pending ones are, and the thread is forked once.
@@ -488,13 +570,32 @@ fibersresidue:
 	@$(CHEZ) --script bench/fibers/residue.ss
 	@$(CHEZ) --script bench/fibers/churn.ss
 
-# Corpus conformance vs JVM-sourced expecteds (allowlist + floor).
+# Corpus conformance vs JVM-sourced expecteds (allowlist + floor), run on
+# Tier-0 like every eval, with its punt census; corpustraced runs it traced
+# (JOLT_TRACE=1). Compiled-path parity on the corpus is tier0census's sample.
 corpus:
 	@$(CHEZ) --script host/chez/run-corpus.ss
 
-# Host-specific unit cases.
+corpustraced:
+	@JOLT_TRACE=1 $(CHEZ) --script host/chez/run-corpus.ss
+
+# Host-specific unit cases, on Tier-0 with its punt census. A private clean
+# cache, so every namespace a row requires misses and runs on Tier-0 with the
+# emit-only tee (a warm cache would only hit). unittraced: the same, traced.
+# unitcompiled runs the rows on the compiled back end instead (run-unit.ss
+# --compiled): the code a warm cache hit runs, which the Tier-0 run only emits.
 unit:
-	@$(CHEZ) --script host/chez/run-unit.ss
+	@cache=$$(mktemp -d); rc=0; \
+	  JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$$cache" $(CHEZ) --script host/chez/run-unit.ss || rc=$$?; \
+	  rm -rf "$$cache"; exit $$rc
+
+unittraced:
+	@cache=$$(mktemp -d); rc=0; \
+	  JOLT_TRACE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$$cache" $(CHEZ) --script host/chez/run-unit.ss || rc=$$?; \
+	  rm -rf "$$cache"; exit $$rc
+
+unitcompiled:
+	@$(CHEZ) --script host/chez/run-unit.ss --compiled
 
 # The jolt half of the known-divergences :documented gate: every entry's :check
 # must render exactly its recorded :jolt value, its :jvm and :jolt must differ,
@@ -556,7 +657,7 @@ errorkinds:
 irvalidate:
 	@sh host/chez/ir-validate-smoke.sh
 
-# Every var the checked-in seed defines exists after the seed loads. The seed's
+# Every var the minted seed defines exists after the seed loads. The seed's
 # forms are emitted guard-wrapped so the MINT can skip one that fails to compile
 # (remint.sh fails on a nonzero skip count); the same guard is in the emitted
 # text, so it equally swallows a form that raises when the seed LOADS, and that
@@ -586,6 +687,11 @@ buildsmoke: testbin
 # worker to spawn.
 aotworkersmoke: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh test/chez/aot-worker-cleanup-smoke.sh
+
+# The per-form compile cache's stores run in the AOT worker: two loads queue,
+# a new run then hits, traced and untraced. Needs a built binary.
+formcacheworker: testbin
+	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh test/chez/form-cache-worker-smoke.sh
 
 embeddedresources: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/embedded-resource-smoke.sh
@@ -671,6 +777,28 @@ libconformance: testbin
 	 JOLT_NO_USER_DEPS=1 target/release/jolt run test/conformance/libs/run.clj $(LIBS)
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/embedded-migratus-upstream-smoke.sh
 
+# OPT-IN: differential fuzzing against JVM Clojure. Generates forms from a
+# seed, runs each on jolt and on the oracle certify uses (the Clojure and JDK
+# test/conformance/profile.edn pins), and prints every high-severity divergence
+# that is neither documented (known-divergences.edn) nor already filed upstream;
+# exits 1 when there is one. Not in `make test` — needs the clojure launcher and
+# the pinned JDK, and is a search, not a pinned suite. Record in target/fuzz/.
+#   make fuzz FUZZ_SEED=7 FUZZ_BATCHES=20       ; a different or longer campaign
+#   make fuzz FUZZ_CMD=shrink                   ; minimal forms for the last run
+# See test/conformance/fuzz/README.md. `make fuzzcheck` runs its self-tests.
+FUZZ_CMD ?= fuzz
+FUZZ_SEED ?= 1
+FUZZ_BATCHES ?= 4
+FUZZ_SIZE ?= 400
+FUZZ_PARALLEL ?= 4
+fuzz: testbin
+	@if [ "$(FUZZ_CMD)" = fuzz ]; then \
+		sh test/conformance/fuzz/run.sh fuzz :seed $(FUZZ_SEED) :batches $(FUZZ_BATCHES) :size $(FUZZ_SIZE) :parallel $(FUZZ_PARALLEL); \
+	else sh test/conformance/fuzz/run.sh $(FUZZ_CMD); fi
+
+fuzzcheck: testbin
+	@sh test/conformance/fuzz/run.sh selftest
+
 # OPT-IN: time the same library suites per test on jolt and on JVM Clojure, and
 # list the tests more than JOLT_LIBPERF_THRESHOLD (default 5) times slower on
 # jolt. Needs the checkouts and a `clojure` CLI. Report in target/libperf/.
@@ -726,6 +854,13 @@ stacklimit: testbin
 footprint: testbin
 	@sh test/chez/footprint-test.sh target/release/jolt "$(CHEZ)"
 
+# java.lang.ref.Cleaner (host/chez/java/cleaner.ss): a live referent keeps its
+# action registered even when the Cleanable is dropped, clean runs it once
+# however explicit and GC-driven cleaning race, and a throwing or blocked
+# action leaves the shared daemon and later collections working.
+cleaner:
+	@$(CHEZ) --script host/chez/cli.ss test/chez/cleaner-test.clj
+
 # The nursery follows the collector's time share, bounded by the live set
 # (rt.ss jolt-install-gc-policy!): a churning program grows it past the 16MB floor
 # and no further than one checked probe past its live-set bound, the bound and
@@ -736,9 +871,18 @@ footprint: testbin
 # bounds the total heap (not only the live data) within the collector's working
 # room -- 10%: Chez cannot compact in place, so a full collection over live data
 # near the limit either copies (room for a second copy) or marks in place
-# (fragments that cannot go back to the OS) --
+# (fragments that cannot go back to the OS), and leaves out the boot image as
+# -Xmx leaves out code (a 96m ceiling holds data beside a 93MB image) --
 # JOLT_MAX_RAM_PERCENTAGE sets the heap ceiling, and a bad value is refused by
-# name. Each mode is its own process, since the policy is per process.
+# name. The older generations' allowance and the nursery's bound are sized from
+# the program's live set, not one carrying the boot image: data that dies in
+# the oldest generation (a server's sessions) is collected within 64MB of the
+# live set, not the image's size plus it. The churn loop's live reading is its
+# last full collection's, which can land before the window is built and read a
+# few MB, so the bound its nursery is checked against is never under the floor,
+# as the policy's is. Each mode is its own process, since the policy is per process. The
+# ceiling cases run under 196m: the room 256m left beside the 60MB boot image
+# they were sized for, so they stay near the ceiling as the image grows.
 # Recipes run under bash -e (.cache/makes/init.mk), so a capture whose process is
 # meant to fail takes `|| true` and the check after it decides; without it the
 # recipe exits there with no FAIL line (macOS's make 3.81 ignores .SHELLFLAGS,
@@ -752,7 +896,7 @@ gcpolicy: testbin
 	 capped=$$(trip JOLT_MAX_NEW_SIZE=24m); \
 	 echo "gcpolicy: churn $$churn (live $$live), light $$light, pinned $$pinned, max-new-size 24m -> $$capped"; \
 	 [ -n "$$churn" ] && [ "$$churn" -gt "$$floor" ] || { echo "FAIL gcpolicy: a churning program kept the $$floor floor"; exit 1; }; \
-	 [ "$$live" -gt 0 ] && [ "$$churn" -le $$((live * 8)) ] || { echo "FAIL gcpolicy: a ~40MB-live loop grew its nursery to $$churn, past 8x its live set $$live (the bound is the live set at the default free ratio, and one checked growth past it reaches 8x)"; exit 1; }; \
+	 [ "$$live" -gt 0 ] && [ "$$churn" -le $$(((live > floor ? live : floor) * 8)) ] || { echo "FAIL gcpolicy: a ~40MB-live loop grew its nursery to $$churn, past 8x its bound, the larger of its live set $$live and the $$floor floor (the bound is the live set at the default free ratio, never under the floor, and one checked growth past it reaches 8x)"; exit 1; }; \
 	 paths=$$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=off $$j run $$t decide 2>&1 | sed -n 's/^path //p' | paste -sd' ' -); \
 	 echo "gcpolicy: nursery paths (MB) on supplied readings, 64MB live: $$paths"; \
 	 [ "$$paths" = "over-target 16,32,64 paid 16,32,64,128 costlier 16,32,64,128,512,64 big-window 16,32,64,128,512" ] || { echo "FAIL gcpolicy: the live-set bound or the check on growth past it decided differently on the same readings: collection over the target stops at the 64MB bound, a doubling past it that pays is kept, one that costs more jumps once to 8x, then comes back and holds unless that paid"; exit 1; }; \
@@ -762,27 +906,51 @@ gcpolicy: testbin
 	 full=$$(JOLT_NO_USER_DEPS=1 $$j -e '(print (.maxMemory (Runtime/getRuntime)))'); \
 	 tenth=$$(JOLT_NO_USER_DEPS=1 JOLT_MAX_RAM_PERCENTAGE=10 $$j -e '(print (.maxMemory (Runtime/getRuntime)))'); \
 	 [ $$((tenth * 25 / 10)) -le $$((full + 1)) ] && [ $$((tenth * 25 / 10)) -ge $$((full - 4)) ] || { echo "FAIL gcpolicy: JOLT_MAX_RAM_PERCENTAGE=10 gave $$tenth against $$full at the default 25"; exit 1; }; \
-	 out=$$(JOLT_NO_USER_DEPS=1 JOLT_GC_LOG=1 JOLT_MAX_HEAP=256m $$j run $$t ceiling 2>&1); \
+	 errf=$$(mktemp); \
+	 out=$$(JOLT_NO_USER_DEPS=1 JOLT_GC_LOG=1 JOLT_MAX_HEAP=196m $$j run $$t ceiling 2>"$$errf"); \
 	 set -- $$(printf '%s\n' "$$out" | sed -n 's/^peak //p'); pk=$$1; mx=$$3; \
-	 after=$$(printf '%s\n' "$$out" | sed -n 's/^gc: .* total \([0-9]*\)MB .*/\1/p' | sort -n | tail -1); \
-	 echo "gcpolicy: JOLT_MAX_HEAP=256m with ~100MB held -> total after collections $${after}MB, peak $$((pk / 1048576))MB, max $$((mx / 1048576))MB"; \
-	 [ -n "$$after" ] && [ $$((after * 1048576 * 10)) -le $$((mx * 11)) ] || { echo "FAIL gcpolicy: a collection left the total heap at $${after}MB, more than 10% over JOLT_MAX_HEAP=256m: the ceiling bounds the TOTAL heap, as -Xmx does, within the collector's working room"; exit 1; }; \
-	 [ -n "$$pk" ] && [ $$((pk * 10)) -le $$((mx * 11)) ] || { echo "FAIL gcpolicy: the total heap peaked at $$pk during collections, more than 10% over JOLT_MAX_HEAP=256m (v0.8.12 peaked 23% over)"; exit 1; }; \
+	 after=$$(sed -n 's/^gc: .* total \([0-9]*\)MB .*/\1/p' "$$errf" | sort -n | tail -1); rm -f "$$errf"; \
+	 echo "gcpolicy: JOLT_MAX_HEAP=196m with ~100MB held -> total after collections $${after}MB, peak $$((pk / 1048576))MB, max $$((mx / 1048576))MB"; \
+	 [ -n "$$after" ] && [ $$((after * 1048576 * 10)) -le $$((mx * 11)) ] || { echo "FAIL gcpolicy: a collection left the total heap at $${after}MB, more than 10% over JOLT_MAX_HEAP=196m: the ceiling bounds the TOTAL heap, as -Xmx does, within the collector's working room"; exit 1; }; \
+	 [ -n "$$pk" ] && [ $$((pk * 10)) -le $$((mx * 11)) ] || { echo "FAIL gcpolicy: the total heap peaked at $$pk during collections, more than 10% over JOLT_MAX_HEAP=196m (v0.8.12 peaked 23% over)"; exit 1; }; \
 	 fdir=$$(mktemp -d); \
-	 for pad in 0 1024 4096 8192; do \
-	   set -- $$(cd "$$fdir" && JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=256m "$(CURDIR)/$$j" run "$(CURDIR)/test/gc_ceiling_forced_test.clj" $$pad 2>&1 | sed -n 's/^peak //p'); pk=$$1; mx=$$3; \
+	 for pad in 0 512 1024 2048 4096 8192; do \
+	   set -- $$(cd "$$fdir" && JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=196m "$(CURDIR)/$$j" run "$(CURDIR)/test/gc_ceiling_forced_test.clj" $$pad 2>&1 | sed -n 's/^peak //p'); pk=$$1; mx=$$3; \
 	   echo "gcpolicy: a ceiling-forced full collection with ~140MB spread over the older generations, $${pad}KB more at boot -> peak $$(($${pk:-0} / 1048576))MB"; \
-	   [ -n "$$pk" ] && [ $$((pk * 10)) -le $$((mx * 11)) ] || { rmdir "$$fdir"; echo "FAIL gcpolicy: the heap peaked at $${pk:-?} near the ceiling with $${pad}KB more at boot, more than 10% over JOLT_MAX_HEAP=256m: a collection under the ceiling copied more than the room left (a whole generation beside its sources; sa-collect-young!, sa-collect-tight; jolt-exoj)"; exit 1; }; \
+	   [ -n "$$pk" ] && [ $$((pk * 10)) -le $$((mx * 11)) ] || { rmdir "$$fdir"; echo "FAIL gcpolicy: the heap peaked at $${pk:-?} near the ceiling with $${pad}KB more at boot, more than 10% over JOLT_MAX_HEAP=196m: a collection under the ceiling copied more than the room left (a whole generation beside its sources; sa-collect-young!, sa-collect-tight; jolt-exoj)"; exit 1; }; \
 	 done; rmdir "$$fdir"; \
+	 set -- $$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=96m $$j run $$t boot 2>&1 | sed -n 's/^boot held //p'); \
+	 echo "gcpolicy: JOLT_MAX_HEAP=96m beside a $$(($${3:-0} / 1048576))MB boot image held $${1:-nothing}, totalMemory $$(($${7:-0} / 1048576))MB of maxMemory $$(($${5:-0} / 1048576))MB"; \
+	 [ "$${1:-}" = 300000 ] && [ "$${5:-}" = 100663296 ] && [ $$(($${7:-0} * 10)) -le $$(($$5 * 11)) ] || { echo "FAIL gcpolicy: the ceiling counted the boot image: under JOLT_MAX_HEAP=96m a program could not hold ~50MB, or totalMemory went past maxMemory (the ceiling leaves the image out, as -Xmx leaves out code and metaspace)"; exit 1; }; \
+	 small=$$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=2m $$j -e '(dotimes [i 20] (count (mapv inc (range 20000)))) (println :ok)' 2>&1 | tail -1); \
+	 bare=$$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=2m $$j -e nil 2>&1; echo "exit $$?"); \
+	 echo "gcpolicy: JOLT_MAX_HEAP=2m, the smallest ceiling: jolt -e nil -> $$bare, a modest -e -> $$small"; \
+	 [ "$$bare" = "exit 0" ] && [ "$$small" = ":ok" ] || { echo "FAIL gcpolicy: jolt -e under JOLT_MAX_HEAP=2m, the floor the ceiling accepts, did not run (a collection during startup's own loading, whose live data passes 2MB for a moment, raised out of memory)"; exit 1; }; \
+	 for h in 4 8 16 32 64; do \
+	   set -- $$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=$${h}m $$j run $$t invariant 2>&1 | sed -n 's/^invariant //p'); \
+	   echo "gcpolicy: JOLT_MAX_HEAP=$${h}m, startup then holding data and churning: $${1:-?} readings broke totalMemory <= maxMemory or freeMemory <= totalMemory, largest total $$(($${5:-0} / 1024))KB"; \
+	   [ "$${1:-}" = 0 ] || { echo "FAIL gcpolicy: under JOLT_MAX_HEAP=$${h}m Runtime reported a totalMemory over maxMemory or a freeMemory over totalMemory: $$*"; exit 1; }; \
+	   [ $$h -lt 32 ] || [ "$${5:-0}" -lt "$${3:-0}" ] || { echo "FAIL gcpolicy: under JOLT_MAX_HEAP=$${h}m the total reached the ceiling ($$5): the total the policy holds counted the runtime's own memory again (gc-boot-overhead, the image in the reserve ratio or the pressure)"; exit 1; }; \
+	 done; \
 	 set -- $$(JOLT_NO_USER_DEPS=1 $$j run $$t refresh 2>&1 | sed -n 's/^growth //p'); \
 	 echo "gcpolicy: older generations' allowance with ~100MB held $$(($${1:-0} / 1048576))MB, after dropping it and System/gc $$(($${2:-0} / 1048576))MB"; \
-	 [ -n "$${2:-}" ] && [ "$$1" -gt 67108864 ] && [ "$$2" -ge 67108864 ] && [ $$(($$2 * 2)) -lt "$$1" ] || { echo "FAIL gcpolicy: System/gc did not re-measure the live set the older generations' allowance is sized from"; exit 1; }; \
+	 [ -n "$${2:-}" ] && [ "$$1" -gt $$((67108864 + 16777216)) ] && [ "$$2" = 67108864 ] || { echo "FAIL gcpolicy: System/gc did not re-measure the live set the older generations' allowance is sized from"; exit 1; }; \
+	 set -- $$(JOLT_NO_USER_DEPS=1 JOLT_GC_TRIP_BYTES=16777216 $$j run test/gc_old_growth_test.clj 2>&1 | sed -n 's/^allowance //p;s/^sessions //p'); al=$${1:-0}; pk=$${2:-0}; lv=$${3:-0}; \
+	 echo "gcpolicy: sessions that die in the oldest generation, 16MB nursery: allowance $$((al / 1048576))MB, heap peaked $$(((pk - lv) / 1048576))MB over the $$((lv / 1048576))MB live"; \
+	 [ "$$al" = 67108864 ] || { echo "FAIL gcpolicy: a near-empty program's older-generation allowance was $$al, not 64MB: the live set it is sized from counted the boot image, which no collection frees"; exit 1; }; \
+	 [ "$$lv" -gt 0 ] && [ $$((pk - lv)) -le $$((al + 2 * 16777216)) ] || { echo "FAIL gcpolicy: dead sessions in the oldest generation carried the heap $$((pk - lv)) past the live set, more than the allowance plus a nursery and slack (0.8.32 reached 130MB, the boot image's size over)"; exit 1; }; \
+	 set -- $$(JOLT_NO_USER_DEPS=1 JOLT_GC_TRIP_BYTES=16777216 $$j run test/gc_release_test.clj 2>&1 | sed -n 's/^release //p'); \
+	 echo "gcpolicy: a 50MB burst that dies young, then churn: held $$(($${1:-0} / 1048576))MB after it, $$(($${2:-0} / 1048576))MB later"; \
+	 [ -n "$${2:-}" ] && [ $$(($$2 * 2)) -le "$$1" ] || { echo "FAIL gcpolicy: the memory a burst made the heap hold was not given back at the young collections after it (it stays until a full collection, which a small live set never triggers; see sa-collect-young!)"; exit 1; }; \
 	 st=$$(JOLT_NO_USER_DEPS=1 $$j run $$t startup 2>&1 | sed -n 's/^trip //p'); \
 	 echo "gcpolicy: a sub-millisecond first reading then cheap collections -> nursery $$st"; \
 	 [ "$$st" = "$$floor" ] || { echo "FAIL gcpolicy: one collection right after startup grew the nursery to $${st:-?} (the share must weigh collections by their time, and wait for five)"; exit 1; }; \
-	 set -- $$(JOLT_NO_USER_DEPS=1 JOLT_GC_TRIP_BYTES=16m JOLT_GC_LOG=1 $$j run $$t walk 2>&1 | sed -n 's/^gc: .* heap \([0-9]*\)MB .*/\1/p' | sort -n | sed -n '1p;$$p'); \
+	 set -- $$(JOLT_NO_USER_DEPS=1 JOLT_GC_TRIP_BYTES=16m JOLT_GC_LOG=1 $$j run $$t walk 2>&1 >/dev/null | sed -n 's/^gc: .* heap \([0-9]*\)MB .*/\1/p' | sort -n | sed -n '1p;$$p'); \
 	 echo "gcpolicy: a lazy-seq walk's heap after each collection ranged $${1:-?}MB..$${2:-?}MB"; \
 	 [ -n "$${2:-}" ] && [ $$(($$2 - $$1)) -le 4 ] || { echo "FAIL gcpolicy: the heap after a lazy-seq walk's collections climbed from $${1:-?}MB to $${2:-?}MB: a dead promoted cell is rooting the cells realized after it (nepotism; see sa-collect-young!)"; exit 1; }; \
+	 lg=$$(JOLT_NO_USER_DEPS=1 JOLT_GC_LOG=1 timeout -s KILL 120 $$j run test/gc_log_stderr_test.clj 2>/dev/null | tail -1); \
+	 echo "gcpolicy: JOLT_GC_LOG=1 with four threads writing stderr while they allocate -> $${lg:-hung}"; \
+	 [ "$$lg" = "done 80000" ] || { echo "FAIL gcpolicy: under JOLT_GC_LOG=1 threads writing to stderr hung (the log line waited, inside the collect handler, on an error-port lock a stopped writer held; see gc-log-emit!)"; exit 1; }; \
 	 oh=$$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=1g JOLT_GC_TIME_LIMIT=0 JOLT_GC_HEAP_FREE_LIMIT=100 $$j run $$t churn 2>&1) || true; \
 	 case "$$oh" in *OutOfMemoryError*"GC overhead limit exceeded"*) ;; *) echo "FAIL gcpolicy: with every collection over the limits, the GC overhead limit did not raise: $$(printf '%s' "$$oh" | head -2)"; exit 1;; esac; \
 	 off=$$(JOLT_NO_USER_DEPS=1 JOLT_MAX_HEAP=1g JOLT_GC_TIME_LIMIT=0 JOLT_GC_HEAP_FREE_LIMIT=100 JOLT_GC_OVERHEAD_LIMIT=off $$j run $$t churn 2>&1 | sed -n 's/^trip //p'); \
@@ -800,6 +968,11 @@ gcpolicy: testbin
 # slow, and one shipped green through the whole gate (see the file).
 compilescaling: testbin
 	@JOLT_NO_USER_DEPS=1 target/release/jolt run test/compile_scaling_test.clj
+
+# One namespace's alias lookups cost the same beside 200 or 3200 other
+# namespaces: the alias and refer tables are keyed by namespace first.
+nsscaling: testbin
+	@JOLT_NO_USER_DEPS=1 target/release/jolt run test/ns_scaling_test.clj
 
 # apply must stream a variadic's rest, not materialize it: guards the
 # jolt-register-variadic! registration on the native + - * / min max and the
@@ -834,6 +1007,13 @@ lazyscaling: testbin
 # rrbscaling; this catches core falling back to an element-by-element rebuild.
 vecscaling: testbin
 	@JOLT_NO_USER_DEPS=1 target/release/jolt run test/vec_scaling_test.clj
+
+# A record or type costs about the same to build and assoc at 16 and 24 fields
+# as at 8: every width keeps its fields inline in one record (records.ss
+# define-jrec-family), as a JVM deftype class does. In-process ratio against
+# the 8-field arm, like vecscaling.
+recwidth: testbin
+	@JOLT_NO_USER_DEPS=1 target/release/jolt run test/record_width_scaling_test.clj
 
 # A piped-stream write costs O(1), not O(chunks-queued): the jpipe buffer was a
 # plain list re-copied per write, so piping N chunks cost O(N^2) cons work under
@@ -906,7 +1086,15 @@ fastpathratio: testbin
 # with var-cache off (every var ref looked up by name, 2-7x slower). A
 # QUIET-GATE: CI runs it after the rest of its shard, not beside it.
 stdlibratio: testbin
-	@JOLT_NO_USER_DEPS=1 target/release/jolt run test/stdlib_compile_ratio_test.clj
+	@if JOLT_NO_USER_DEPS=1 target/release/jolt run test/stdlib_compile_ratio_test.clj >target/stdlibratio.out 2>&1; then \
+	  cat target/stdlibratio.out; \
+	else \
+	  cat target/stdlibratio.out; \
+	  only=$$(sed -n 's/^  - \([^:]*\): ratio .*/\1/p' target/stdlibratio.out | paste -sd, -); \
+	  if [ -z "$$only" ]; then exit 1; fi; \
+	  echo; echo "stdlibratio: judging $$only again in a fresh process"; \
+	  STDLIBRATIO_ONLY="$$only" JOLT_NO_USER_DEPS=1 target/release/jolt run test/stdlib_compile_ratio_test.clj; \
+	fi
 
 # The 2026-08 sweep's remaining hot-path shapes in one gate: split-with-limit,
 # core.async timeout arming, ArrayDeque/StringTokenizer draining, ns-publics/
@@ -940,6 +1128,18 @@ scriptsmoke: testbin
 # each case's outcome was measured on JDK 21.
 exitwait: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/exit-wait-smoke.sh
+
+# `jolt watch`: a running program picks up each edit to the project's sources
+# through jolt.reload, and survives a broken one.
+watchsmoke: testbin
+	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/watch-smoke.sh
+
+# The unit gate's FIFO channel rows on the stock-Chez path, where no signal can
+# end a blocked read and the wait polls (JOLT_NO_INTERRUPT_SIGNAL=1 takes it on
+# a patched kernel). On it a read once ignored an interrupt for good
+# (jolt-k6met), and every CI Chez is patched, so nothing else runs it.
+fifofallback: testbin
+	@JOLT_NO_INTERRUPT_SIGNAL=1 "$${JOLT_BIN:-target/release/jolt}" test/chez/fifo-fallback-test.clj
 
 # `jolt completions`: the name/doc lines a completing shell asks for, and the
 # zsh/bash/fish snippets it installs — parsed by their own shells, and the bash
@@ -975,6 +1175,12 @@ depsunit:
 clishim:
 	@JOLT_NO_USER_DEPS=1 bin/jolt run test/cli_shim_test.clj
 
+# Lexical sentinel-throw lowering: soundness, tier-up, trace frames, and linear
+# emitted code size under nesting. Offline.
+sentinelthrow:
+	@JOLT_NO_USER_DEPS=1 JOLT_TIERUP_THRESHOLD=1 bin/jolt run test/sentinel_throw_test.clj
+	@JOLT_NO_USER_DEPS=1 JOLT_TIERUP_THRESHOLD=1 JOLT_TRACE=1 bin/jolt run test/sentinel_throw_test.clj
+
 # Vendored Grenadine core plus Jolt's effective-POM adapter. Offline.
 grenadine:
 	@JOLT_NO_USER_DEPS=1 bin/jolt run test/grenadine_test.clj
@@ -1005,6 +1211,13 @@ joltsmoke:
 # jolt-release having run.
 stdlibfasl: testbin
 	@sh host/chez/stdlib-fasl-smoke.sh
+
+# The seed's lazy units (#2196): the compiler's back half, which the binary
+# loads on its first compile, and pprint/clojure.repl/clojure.main, loaded on
+# first use. An eval-only run loads neither; tier-up, direct-linked eval, a
+# require, a qualified call and concurrent first uses all load them, once.
+lazyunits: testbin
+	@sh host/chez/lazy-units-smoke.sh
 
 # SCI conformance: load borkdude/sci's source through jolt (floor-gated).
 sci:
@@ -1075,6 +1288,7 @@ ffi:
 	@sh test/chez/ffi-callable-by-value-test.sh
 	@sh test/chez/ffi-stack-args-test.sh "$(CHEZ)"
 	@bin/jolt run test/chez/jolt-ffi-scoped-test.clj
+	@bin/jolt run test/chez/jolt-ffi-byte-array-pointer-test.clj
 	@bin/jolt run test/chez/jolt-ffi-arena-test.clj
 	@bin/jolt run test/chez/jolt-ffi-typed-array-test.clj
 	@bin/jolt run test/chez/jolt-ffi-callback-preempt-test.clj
@@ -1222,6 +1436,11 @@ infer:
 inferscaling:
 	@$(CHEZ) --script host/chez/run-infer-scaling.ss
 
+# A pass that changes nothing hands back the node it was given: every infer arm
+# and map-ir-children rebuild only around a changed child (jolt.ir assoc-ir).
+iridentity:
+	@$(CHEZ) --script host/chez/run-ir-identity.ss
+
 # Whole-program param-type fixpoint: record types flowing across fn boundaries
 # (a callee's param picks up its callers' ctor return types), the foundation the
 # bare-index field reads + protocol devirtualization build on.
@@ -1275,6 +1494,14 @@ cas:
 fieldread:
 	@$(CHEZ) --script host/chez/run-fieldread.ss
 
+# a form compiles to the same text whatever compiled before it (name frames)
+emitstable:
+	@$(CHEZ) --script host/chez/run-emit-stable.ss
+
+# the per-form compile cache: hits, admission, forged entries, traced lines
+formcache:
+	@$(CHEZ) --script host/chez/run-form-cache.ss
+
 # Inline method body field-read gate: when the optimize pipeline re-infers
 # defrecord/deftype inline method bodies with the receiver typed, field reads
 # must emit jrec-field-at (bare index) instead of jolt-get.
@@ -1288,11 +1515,30 @@ inline-body:
 guardedinline:
 	@$(CHEZ) --script host/chez/run-guarded-inline.ss
 
+# Runtime specialization of hot protocol sites (#1861): a monomorphic chain of
+# deftype reads is recompiled with the inner methods inlined behind a guard,
+# answers as before, takes its inlined arm, and takes the call again after a
+# redefined type, a redefined method or a with-redefs of the protocol fn.
+specialize:
+	@$(CHEZ) --script host/chez/run-specialize.ss
+
+# ...and its payoff, as a ratio in one process: tools.reader's indexing reader
+# (vendor/tools.reader) specialized against a verbatim copy run unspecialized.
+# Untraced, as `jolt run` must be to specialize. A QUIET-GATE.
+specializeratio: testbin
+	@JOLT_TRACE=0 JOLT_NO_USER_DEPS=1 target/release/jolt -Sdeps '{:paths ["vendor/tools.reader/src/main/clojure"]}' run test/specialize_ratio_test.clj
+
 # DCE reference collection (dce.ss): an app form's refs must union an IR walk
 # (:var/:the-var nodes) with a text scan of the emitted Scheme, so a macro-spliced
 # (var-deref "ns" "nm") with no :var node still roots its target. Pins both halves.
 dcerefs:
 	@$(CHEZ) --script host/chez/run-dce-refs.ss
+
+# The closed-world shake of the Scheme host half (host-dce.ss): which top-level
+# forms a reference keeps, the registrations a string can and cannot keep, and
+# the refusal when the program resolves Scheme names at run time.
+hostdce:
+	@$(CHEZ) --script test/chez/host-dce-test.ss
 
 # Hintless whole-program double inference: a fn whose every call site passes a
 # flonum has its param typed :double by the closed-world fixpoint and unboxed to
@@ -1402,6 +1648,17 @@ defmetacells:
 staticsite:
 	@$(CHEZ) --script host/chez/run-staticsite.ss
 
+# instance? misses on the runtime's own values stay on the site cache once a
+# library has registered an instance check, and an array or a bare Object has a
+# per-kind memo key (#2175; test/chez/instance-miss-test.ss).
+instancemiss:
+	@$(CHEZ) --script test/chez/instance-miss-test.ss
+
+# A scalar ^:const is written in at each reference, as the JVM does (#2176;
+# test/chez/const-inline-test.ss).
+constinline:
+	@$(CHEZ) --script test/chez/const-inline-test.ss
+
 # Array-mode maps are one flat k/v slot vector (PersistentArrayMap), their
 # transients a slot buffer, their seq views vector-backed; a hash map's seq view
 # is a lazy chunked walk of its trie (test/chez/arraymap-test.ss).
@@ -1471,6 +1728,79 @@ mintgate:
 fnform:
 	@$(CHEZ) --script test/chez/fnform-test.ss
 
+# A top-level fn def compiled on its first call (#1820): which defs the back end
+# marks (jolt-deferrable-fn), that a marked def stays uncompiled until it is
+# called, and that nothing a caller can see differs — arity, apply over an
+# infinite seq, throws, identity, concurrent first calls.
+deferredfn:
+	@$(CHEZ) --script test/chez/deferred-fn-test.ss
+
+# Tier-0 Chez interpreter seam, its compiled-only switch, mandatory punt
+# predicates, and gate-boot + CLI routing.
+tier0seam:
+	@$(CHEZ) --script test/chez/tier0-seam-test.ss
+	@out=$$(JOLT_TRACE=0 bin/jolt -e '(require (quote jolt.scheme)) (println (+ 1 2) (jolt.scheme/eval-string "(let* ((s (jolt-tier0-stats)) (rs (cdr (assq (quote by-reason) s))) (tf (assq (quote trace-frames) rs))) (format \"~a ~a ~a ~a\" (cdr (assq (quote attempts) s)) (cdr (assq (quote executed) s)) (cdr (assq (quote punted) s)) (if tf (cdr tf) 0)))"))' | tr -d '\r'); \
+	  set -- $$out; \
+	  if [ "$$#" -ne 5 ] || [ "$$1" != "3" ] || [ "$$2" -le 0 ] 2>/dev/null || [ "$$3" -le 0 ] 2>/dev/null || [ "$$(($$3 + $$4))" != "$$2" ] || [ "$$5" != "0" ]; then \
+	    echo "FAIL: tier0seam CLI (JOLT_TRACE=0): got '$$out', want '3 <a >0> <e >0> <p> 0' with e+p=a" >&2; exit 1; \
+	  fi; \
+	  echo "tier0-seam CLI (JOLT_TRACE=0): attempts=$$2 executed=$$3 punted=$$4 trace-frames=$$5"
+	@out=$$( (unset JOLT_TRACE; JOLT_AOT_CACHE=0 bin/jolt -e '(require (quote jolt.scheme)) (println (+ 1 2) (jolt.scheme/eval-string "(let* ((s (jolt-tier0-stats)) (rs (cdr (assq (quote by-reason) s))) (tf (assq (quote trace-frames) rs))) (format \"~a ~a ~a ~a\" (cdr (assq (quote attempts) s)) (cdr (assq (quote executed) s)) (cdr (assq (quote punted) s)) (if tf (cdr tf) 0)))"))') | tr -d '\r'); \
+	  set -- $$out; \
+	  if [ "$$#" -ne 5 ] || [ "$$1" != "3" ] || [ "$$2" -le 0 ] 2>/dev/null || [ "$$3" -le 0 ] 2>/dev/null || [ "$$(($$3 + $$4))" != "$$2" ] || [ "$$5" != "0" ]; then \
+	    echo "FAIL: tier0seam CLI (default trace): got '$$out', want '3 <a >0> <e >0> <p> 0' with e+p=a" >&2; exit 1; \
+	  fi; \
+	  echo "tier0-seam CLI (default trace): attempts=$$2 executed=$$3 punted=$$4 trace-frames=$$5"
+
+# Tier-0 Chez Scheme IR closure evaluator conformance, frame capture, and
+# edge-case gate (supports `--census` for corpus punt census).
+tier0:
+	@$(CHEZ) --script test/chez/tier0-test.ss
+
+# Tier-0 strict corpus parity census against the compiled path (sampled via
+# JOLT_CORPUS_LIMIT for CI speed; expected out-of-scope divergences allowlisted).
+tier0census:
+	@JOLT_CORPUS_LIMIT=500 $(CHEZ) --script test/chez/tier0-test.ss --census --strict
+
+# Representative clojure-test-suite slice for Tier-0 parity across control flow,
+# functions, collections, protocols/records/hierarchies, exceptions, interop,
+# and vars/namespaces/atoms/bindings.
+TIER0-CTS-SLICE := clojure.core-test.and,clojure.core-test.or,clojure.core-test.case,clojure.core-test.doseq,clojure.core-test.when-let,clojure.core-test.apply,clojure.core-test.partial,clojure.core-test.juxt,clojure.core-test.fnil,clojure.core-test.bound-fn,clojure.core-test.eval,clojure.core-test.assoc,clojure.core-test.dissoc,clojure.core-test.conj,clojure.core-test.get-in,clojure.core-test.group-by,clojure.core-test.reduce,clojure.core-test.lazy-seq,clojure.core-test.subvec,clojure.core-test.persistent-bang,clojure.core-test.empty,clojure.core-test.ifn-qmark,clojure.core-test.ancestors,clojure.core-test.descendants,clojure.core-test.derive,clojure.core-test.nth,clojure.core-test.assoc-bang,clojure.core-test.pop,clojure.core-test.parse-long,clojure.core-test.aclone,clojure.core-test.compare,clojure.core-test.format,clojure.edn-test.read-string,clojure.string-test.blank-qmark,clojure.core-test.binding,clojure.core-test.intern,clojure.core-test.var-qmark,clojure.core-test.atom,clojure.core-test.add-watch,clojure.core-test.with-out-str,clojure.core-test.transient,clojure.core-test.mod,clojure.core-test.quot
+
+# Tier-0 ecosystem & subsystem parity gate: sci, scifunctional, continuations,
+# transient, all Jolt-booting fibers tests, and the targeted CTS slice under
+# JOLT_TRACE=0 JOLT_AOT_CACHE=0, with non-vacuous Tier-0 execution
+# verified on every suite.
+tier0parity: testbin
+	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script host/chez/run-sci.ss
+	@JOLT_TIER0_CENSUS=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_NO_USER_DEPS=1 target/release/jolt -Sdeps '{:deps {borkdude/sci {:local/root "vendor/sci"}}}' run test/chez/sci-functional-test.clj
+	@JOLT_TIER0_CENSUS=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 bin/jolt run test/chez/continuations-test.clj
+	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/transient-test.ss
+	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/fibers-go-test.ss
+	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=150 $(CHEZ) --script test/chez/go-backend-default-test.ss
+	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=150 $(CHEZ) --script test/chez/fibers-pool-test.ss
+	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=500:45 $(CHEZ) --script test/chez/fibers-io-test.ss
+	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=150 $(CHEZ) --script test/chez/fiber-force-test.ss
+	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=4 $(CHEZ) --script test/chez/collect-safe-syscall-test.ss
+	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=500:45:94 $(CHEZ) --script test/chez/fibers-process-io-test.ss
+	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=150 $(CHEZ) --script test/chez/fibers-monitor-test.ss
+	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script test/chez/fibers-interrupt-test.ss
+	@JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_TIER0_EXIT_CENSUS=150 $(CHEZ) --script test/chez/async-io-thread-test.ss
+	@out="$$(JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script host/chez/cli.ss test/chez/sync-classes-test.clj 2>&1)"; rc=$$?; \
+	  if [ "$$rc" -eq 0 ] && printf '%s' "$$out" | grep -q 'SYNC-CLASSES-TEST OK'; then echo "tier0parity: sync-classes-test OK"; \
+	  else printf '%s\n' "$$out" | tail -20; echo "tier0parity: sync-classes-test FAILED (rc=$$rc)"; exit 1; fi
+	@out="$$(JOLT_TRACE=0 JOLT_AOT_CACHE=0 $(CHEZ) --script host/chez/cli.ss test/chez/async-executor-factory-test.clj 2>&1)"; rc=$$?; \
+	  if [ "$$rc" -eq 0 ] && printf '%s' "$$out" | grep -q 'EXECUTOR-FACTORY-TEST OK'; then echo "tier0parity: async-executor-factory-test OK"; \
+	  else printf '%s\n' "$$out" | tail -20; echo "tier0parity: async-executor-factory-test FAILED (rc=$$rc)"; exit 1; fi
+	@JOLT_TIER0_CENSUS=1 JOLT_TRACE=0 JOLT_AOT_CACHE=0 JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" JOLT_CTS_NS="$(TIER0-CTS-SLICE)" JOLT_CTS_STRICT=1 bash host/chez/cts.sh
+
+# A fiber is not preempted while Chez expands code (rt.ss sa-expand-around!):
+# 200 fibers at the tightest quantum each compile code that uses jolt's macros,
+# by a plain eval and by a deferred fn's first call, each case in its own process.
+expandpreempt:
+	@bin/jolt run test/chez/expand-preempt-test.clj eval
+	@bin/jolt run test/chez/expand-preempt-test.clj deferred
+
 # A constant pool's scope nesting does not grow with the pool (a let* pool is
 # quadratic in Chez's compile; see pool-layers in backend_scheme.clj).
 poolshape:
@@ -1497,6 +1827,27 @@ unitcontext:
 oparity:
 	@$(CHEZ) --script test/chez/op-arity-test.ss
 
+# Every numeric fast-path op keeps its call's source position: the calls a
+# macro's template makes carry the use's position, so a sampled frame stopped at
+# one reads at the arithmetic's line, not the fn's def line (jolt-1q1xz). Derived
+# from op-registry, and the annotated read must expand as the plain read does.
+arithsource:
+	@$(CHEZ) --script test/chez/arith-source-test.ss
+
+# A loop's interrupt check carries the position of the loop's jump back to its
+# head (chez-patches/0014), so a sampled loop with no out-of-line call reads at
+# a line in its body, not its fn's def line. Skips on a stock Chez unless
+# JOLT_REQUIRE_LOCKFREE_CHEZ=1 (CI).
+loopsource:
+	@$(CHEZ) --script test/chez/loop-source-test.ss
+
+# Inspector information asked for with procedure source information keeps the
+# source positions and drops the s-expressions Chez prints from the expanded
+# code (chez-patches/0015), which were most of a compiled namespace's heap.
+# Skips on a stock Chez unless JOLT_REQUIRE_LOCKFREE_CHEZ=1 (CI).
+inspectorsexpr:
+	@$(CHEZ) --script test/chez/inspector-sexpr-test.ss
+
 # Inlining through a top-level definition (chez-patches/0010): a callee defined
 # with sa-define-inlinable! is inlined into a guarded call compiled afterward,
 # the guard falls back, and a symbol is defined once. The inlining rows skip on
@@ -1514,6 +1865,13 @@ s64wrap:
 # lower arithmetic to Chez fl*/fx* ops; un-hinted integer code stays generic.
 numeric:
 	@$(CHEZ) --script test/chez/numeric-test.ss
+
+# The return-type claims the types pass and checker trust (op-registry
+# :num-result?/:bool?/:num-args?/:dbl-contagion?, lattice's vector-/str-ret
+# tables), run against the actual functions on representative values of every
+# lattice class. A wrong entry is a silent miscompile; see rettype-check.clj.
+rettype:
+	@$(CHEZ) --script test/chez/rettype-test.ss
 
 # java.lang.Math over proven flonum operands lowers to the native Chez flonum op
 # (flsqrt/flatan/…), result typed :double so flonum contagion holds; an untyped
@@ -1683,6 +2041,11 @@ normalizecheck:
 hostregistry:
 	@$(CHEZ) --script test/chez/host-registry-test.ss
 
+# The side tables a namespace load writes (class-graph name tables, callsite
+# membership, def-ordinal stamps) answer as the slower structures they replaced.
+loadtables:
+	@$(CHEZ) --script test/chez/load-tables-test.ss
+
 # Every host member answers the JVM's arities: a member that takes any count is
 # a JVM varargs member with a `varargs` row in host-static.ss, every arity row
 # names a registered member, and a fixed row narrowed its member. An open member
@@ -1691,11 +2054,23 @@ hostregistry:
 hostarity:
 	@$(CHEZ) --script test/chez/host-arity-test.ss
 
+# A nil where every overload of a static takes a primitive is the Reflector's
+# "No matching method", not a NullPointerException from the shim: each row of
+# host-static-nil-prim-rows names a registered member, and refuses (jolt#1928).
+hostnilprim:
+	@$(CHEZ) --script test/chez/host-nil-prim-test.ss
+
 # Every enum the runtime models is declared through the enum model
 # (java/enums.ss): no class reaches java.lang.Enum, or carries the ENUM modifier,
 # without values/valueOf, Class.isEnum, Enum/valueOf and Enum's methods.
 enummodel:
 	@$(CHEZ) --script test/chez/enum-model-test.ss
+
+# Every modelled class the JDK marks Comparable or Number is marked so in the
+# class graph, so the default comparator takes its values (sorted-set of a URI);
+# test/chez/jdk-comparable.txt is generated by tools/gen-jdk-comparable.clj.
+comparablemodel:
+	@$(CHEZ) --script test/chez/comparable-model-test.ss
 
 # Host shims that load on first reference (host/chez/lazy-shims.ss, #1517): the
 # index is current, every lazy file keeps the rules a late load needs (no
@@ -1825,6 +2200,12 @@ vfaslceiling:
 # kernel (or under JOLT_REQUIRE_LOCKFREE_CHEZ=1); a stock one reports and passes.
 vfaslstrings:
 	@$(CHEZ) --script test/chez/vfasl-shared-strings-test.ss
+
+# Negative bignum constants keep their value in a vfasl image (chez-patches/
+# 0012): stock Chez stored a negative bignum's two's-complement bits as its
+# magnitude, so a built binary printed -2^60-1 as -17293822569102704639.
+vfaslbignums:
+	@$(CHEZ) --script test/chez/vfasl-negative-bignum-test.ss
 
 # The build-side shapes `jolt build`'s back-end cost depends on (#1059): small
 # init procedures, the back end's collect trip, a failed vfasl that says so, and
@@ -1961,12 +2342,9 @@ hooks:
 # The oracle's Clojure version AND JDK are READ from the committed profile, which
 # certify.clj also checks the running oracle against — so each pin has one source,
 # and bumping the oracle is a profile edit rather than two edits that can drift
-# apart. The clojure launcher runs JAVA_CMD first, else whatever java is first on
-# PATH — on a machine with several JDKs that is rarely the pinned one, and a
-# mismatched JDK reports its own java.* changes as jolt divergences. With
-# JAVA_CMD unset, look for the pinned JDK in the usual places (Homebrew, the
-# Linux jvm directory, macOS java_home) and hand it to the launcher; certify.clj
-# still refuses whatever JDK actually runs if it is not the pinned one.
+# apart. With JAVA_CMD unset, test/conformance/oracle-java.sh finds the pinned
+# JDK and it is handed to the launcher; certify.clj still refuses whatever JDK
+# actually runs if it is not the pinned one.
 # The reference JVM renders locale-dependent text (zone names in SimpleDateFormat,
 # say) for its default locale, which it takes from the machine: on an en_AU Mac
 # "zzz" prints GMT-05:00 where en_US prints EST. Pin the locale the corpus was
@@ -1979,16 +2357,8 @@ certify:
 		if [ -z "$$v" ]; then echo "certify: no :clojure-version in test/conformance/profile.edn"; exit 1; fi; \
 		jdk=$$(sed -n 's/^ :oracle-jdk \([0-9]*\).*/\1/p' test/conformance/profile.edn); \
 		if [ -z "$$jdk" ]; then echo "certify: no :oracle-jdk in test/conformance/profile.edn"; exit 1; fi; \
-		if [ -z "$$JAVA_CMD" ]; then \
-			for c in /opt/homebrew/opt/openjdk@$$jdk/bin/java /usr/local/opt/openjdk@$$jdk/bin/java \
-			         /usr/lib/jvm/java-$$jdk-openjdk*/bin/java /usr/lib/jvm/temurin-$$jdk-jdk*/bin/java \
-			         /usr/lib/jvm/java-$$jdk-*/bin/java; do \
-				if [ -x "$$c" ]; then JAVA_CMD="$$c"; break; fi; \
-			done; \
-			if [ -z "$$JAVA_CMD" ] && [ -x /usr/libexec/java_home ]; then \
-				h=$$(/usr/libexec/java_home -v "$$jdk" 2>/dev/null) && [ -x "$$h/bin/java" ] && JAVA_CMD="$$h/bin/java"; \
-			fi; \
-			if [ -n "$$JAVA_CMD" ]; then echo "certify: JAVA_CMD=$$JAVA_CMD (profile pins JDK $$jdk)"; export JAVA_CMD; fi; \
+		if [ -z "$$JAVA_CMD" ] && JAVA_CMD=$$(sh test/conformance/oracle-java.sh); then \
+			echo "certify: JAVA_CMD=$$JAVA_CMD (profile pins JDK $$jdk)"; export JAVA_CMD; \
 		fi; \
 		deps="{:deps {org.clojure/clojure {:mvn/version \"$$v\"}}}"; \
 		clojure $(CERTIFY_JVM_OPTS) -Sdeps "$$deps" -M test/conformance/certify.clj --self-test && \
@@ -2069,24 +2439,36 @@ gambitgencheck:
 	  fi; \
 	  rm -f "$$out"
 
-# Gambit seed-mint gate: re-mint the gambit seed into a temp dir on Chez and
-# require it to match host/gambit/seed/ byte-for-byte. Fails when gen-seed.ss
-# itself cannot run (a chez-only construct reached the emission) or when the
-# chez seed was re-minted without `make gambitseed`. Runs on Chez alone, so it
-# gates in CI whether or not gambit is installed.
+# host/gambit/seed/ is generated, not tracked (#2110): gen-seed.ss mints it on
+# Chez from the Chez seed and the compiler sources. Every gate that boots or
+# reads it depends on gambit-seed-fresh, which mints it when its stamp (the
+# Chez seed's stamp and bytes, and gen-seed.ss: host/chez/seed-lib.sh) differs
+# from the one it was minted under, so it is never stale against the tree. About
+# 20 s when it mints, and only when gambit is installed: the gates it feeds skip
+# otherwise.
+gambit-seed-fresh:
+	@if [ -x "$(GAMBIT_GSI)" ] || [ -x "$(GAMBIT_GSC)" ]; then \
+	  sh host/chez/remint.sh --if-stale || exit 1; \
+	  want=$$(sh -c '. host/chez/seed-lib.sh && seed_gambit_stamp') || exit 1; \
+	  if [ ! -f host/gambit/seed/prelude.ss ] || [ ! -f host/gambit/seed/image.ss ] \
+	     || [ "$$(cat host/gambit/seed/.stamp 2>/dev/null)" != "$$want" ]; then \
+	    rm -f host/gambit/seed/.stamp; \
+	    $(CHEZ) --script host/gambit/gen-seed.ss && printf '%s\n' "$$want" > host/gambit/seed/.stamp; \
+	  fi; \
+	fi
+
+# Gambit seed-mint gate: mint the gambit seed into a temp dir on Chez. Fails
+# when gen-seed.ss cannot run, as when a chez-only construct reaches the
+# emission. Runs on Chez alone, so it gates in CI whether or not gambit is
+# installed.
 gambitseedcheck:
 	@out=$$(mktemp -d); \
-	  if ! GEN_SEED_OUT_DIR="$$out" $(CHEZ) --script host/gambit/gen-seed.ss > "$$out/mint.log" 2>&1; then \
-	    tail -20 "$$out/mint.log" >&2; \
-	    echo "gambitseedcheck: gen-seed.ss FAILED — the gambit seed cannot be minted from current sources" >&2; \
-	    rm -rf "$$out"; exit 1; \
-	  fi; \
-	  if diff -q "$$out/prelude.ss" host/gambit/seed/prelude.ss >/dev/null \
-	      && diff -q "$$out/image.ss" host/gambit/seed/image.ss >/dev/null; then \
-	    echo "gambitseedcheck: gambit seed is current with the sources"; \
+	  if GEN_SEED_OUT_DIR="$$out" $(CHEZ) --script host/gambit/gen-seed.ss > "$$out/mint.log" 2>&1; then \
+	    echo "gambitseedcheck: the gambit seed mints from the current sources"; \
 	    rm -rf "$$out"; \
 	  else \
-	    echo "gambitseedcheck: host/gambit/seed is STALE — run 'make gambitseed'" >&2; \
+	    tail -20 "$$out/mint.log" >&2; \
+	    echo "gambitseedcheck: gen-seed.ss FAILED — the gambit seed cannot be minted from current sources" >&2; \
 	    rm -rf "$$out"; exit 1; \
 	  fi
 
@@ -2100,7 +2482,7 @@ gambitcheck:
 # G2 kernel-test gate (jolt-mj95.4): the full booted manifest on native gsi,
 # driven through the real natives. Same detection-gated shape as gambitcheck;
 # a second on gsi. Run from the repo root (boot's irregex load is cwd-relative).
-gambitkernel:
+gambitkernel: gambit-seed-fresh
 	@if [ -x "$(GAMBIT_GSI)" ]; then \
 		"$(GAMBIT_GSI)" host/gambit/kernel-test.ss; \
 	else \
@@ -2112,7 +2494,7 @@ gambitkernel:
 # gated like gambitcheck. In the ci list: it is the only gate that runs
 # emitted code on gsi end to end, and while it sat outside ci every row failed
 # for two weeks (jolt-cw2p) with nothing red. Run from the repo root.
-gambiteval:
+gambiteval: gambit-seed-fresh
 	@if [ -x "$(GAMBIT_GSI)" ]; then \
 		"$(GAMBIT_GSI)" host/gambit/eval-test.ss; \
 	else \
@@ -2128,14 +2510,14 @@ gambiteval:
 # seed to js (text only, no C compiler, no node). Detection-gated. Ordered
 # after gambitboot: both regenerate boot-full.ss, and under -j a reader must
 # not open the file mid-rewrite.
-gambitunbound: gambitboot
+gambitunbound: gambitboot gambit-seed-fresh
 	@if [ -x "$(GAMBIT_GSC)" ]; then \
 		JOLT_GSC="$(GAMBIT_GSC)" sh host/gambit/unbound-check.sh; \
 	else \
 		$(GAMBIT-SKIP); \
 	fi
 
-gambitunbound-regen:
+gambitunbound-regen: gambit-seed-fresh
 	@JOLT_GSC="$(GAMBIT_GSC)" sh host/gambit/unbound-check.sh --regen
 
 # The jolt half of the same question: every var cell the boot interned is
@@ -2145,14 +2527,14 @@ gambitunbound-regen:
 # chunk-first, bound by the excluded natives-array.ss, is how every `defn`
 # died). Against host/gambit/unbound-vars-allowlist.txt; a stale line fails.
 # One gsi boot, a few seconds. Detection-gated.
-gambitvars:
+gambitvars: gambit-seed-fresh
 	@if [ -x "$(GAMBIT_GSI)" ]; then \
 		"$(GAMBIT_GSI)" host/gambit/unbound-vars.ss < /dev/null; \
 	else \
 		$(GAMBIT-SKIP); \
 	fi
 
-gambitvars-regen:
+gambitvars-regen: gambit-seed-fresh
 	@JOLT_GAMBITVARS=regen "$(GAMBIT_GSI)" host/gambit/unbound-vars.ss < /dev/null
 
 # The third question: every Class/member call and (new Class) the seed emits
@@ -2163,14 +2545,14 @@ gambitvars-regen:
 # every gate green). Reads the seed as text, boots, asks the registries; misses
 # against host/gambit/seed-statics-allowlist.txt, a stale line fails. A grep
 # and one gsi boot, a few seconds. Detection-gated.
-gambitstatics:
+gambitstatics: gambit-seed-fresh
 	@if [ -x "$(GAMBIT_GSI)" ]; then \
 		JOLT_GSI="$(GAMBIT_GSI)" sh host/gambit/seed-statics.sh; \
 	else \
 		$(GAMBIT-SKIP); \
 	fi
 
-gambitstatics-regen:
+gambitstatics-regen: gambit-seed-fresh
 	@JOLT_GSI="$(GAMBIT_GSI)" sh host/gambit/seed-statics.sh --regen
 
 # Every macro the emitter can put in call position (the op registry's :call
@@ -2185,10 +2567,12 @@ gambittwins:
 # unbound name. Cheap (a gsi load, no js compile), so it gates the mechanism.
 # Ordered after gambitboot: gen-boot.ss rewrites boot-active.ss for every
 # profile, and under -j two writers would race on it.
-gambitprofile: gambitboot
+gambitprofile: gambitboot gambit-seed-fresh
 	@if [ -x "$(GAMBIT_GSI)" ]; then \
-		$(CHEZ) --script host/gambit/gen-boot.ss repl; \
-		"$(GAMBIT_GSI)" host/gambit/profile-test.ss; \
+		$(CHEZ) --script host/gambit/gen-boot.ss repl && \
+		"$(GAMBIT_GSI)" host/gambit/profile-test.ss && \
+		$(CHEZ) --script host/gambit/gen-boot.ss browser && \
+		"$(GAMBIT_GSI)" host/gambit/browser-test.ss; \
 	else \
 		$(GAMBIT-SKIP); \
 	fi
@@ -2198,7 +2582,7 @@ gambitprofile: gambitboot
 # boot for a week of commits (unbound jolt-with-mutex at the first keyword
 # intern) while every other gambit gate stayed green. Skipped, like the other
 # gambit gates, when gambit-scheme is absent.
-gambitboot:
+gambitboot: gambit-seed-fresh
 	@if [ -x "$(GAMBIT_GSI)" ]; then \
 	  $(CHEZ) --script host/gambit/gen-boot.ss full; \
 	  out=$$(cd host/gambit && "$(GAMBIT_GSI)" boot-probe.scm < /dev/null 2>&1); \
@@ -2211,8 +2595,10 @@ gambitboot:
 	fi
 
 # The browser bundle: the whole stack (kernel + seed + compiler + a queue-polling
-# REPL loop) compiled to one JavaScript file by the Gambit backend. ~30s, ~32MB
-# raw / ~4MB gzipped, which is what a web server ships. Point GAMBIT_WEB_OUT at
+# REPL loop) compiled to one JavaScript file by the Gambit backend, then its
+# generated identifiers shortened (host/gambit/shorten-js.ss). A few minutes of
+# gsc; the full profile is ~50MB raw / ~7MB gzipped, which is what a web server
+# ships. Point GAMBIT_WEB_OUT at
 # a site checkout to refresh the live demo:
 #   make gambitweb GAMBIT_WEB_OUT=../jolt-lang.github.io/resources/static/js/jolt-web.js
 # NEVER bare gsc — that is Ghostscript on a brew machine.
@@ -2223,26 +2609,56 @@ gambitboot:
 # names the group.
 PROFILE ?= full
 GAMBIT_WEB_OUT ?= target/gambit/jolt-web.js
-gambitweb:
+gambitweb: gambit-seed-fresh
 	@if [ -x "$(GAMBIT_GSC)" ]; then \
 		$(CHEZ) --script host/gambit/gen-boot.ss $(PROFILE); \
 		mkdir -p "$$(dirname "$(GAMBIT_WEB_OUT)")"; \
 		out="$$(cd "$$(dirname "$(GAMBIT_WEB_OUT)")" && pwd)/$$(basename "$(GAMBIT_WEB_OUT)")"; \
-		(cd host/gambit && "$(GAMBIT_GSC)" -target js -exe -o "$$out" repl-main.ss); \
+		(cd host/gambit && "$(GAMBIT_GSC)" -target js -exe -o "$$out.gsc.js" repl-main.ss) || exit 1; \
+		$(CHEZ) --script host/gambit/shorten-js.ss "$$out.gsc.js" "$$out" || exit 1; \
+		rm -f "$$out.gsc.js"; \
 		echo "gambitweb: $(GAMBIT_WEB_OUT) ($$(wc -c < "$$out" | tr -d ' ') bytes,\
  $$(gzip -c "$$out" | wc -c | tr -d ' ') gzipped)"; \
 	else \
 		$(GAMBIT-SKIP); \
 	fi
 
+# The compiled bundle, run. The gsi gates interpret the boot, so the declarations
+# gen-boot.ss writes and shorten-js.ss's renaming are only ever exercised here:
+# builds PROFILE's bundle and drives it under node through the page's own
+# joltQueue/joltOut contract (host/gambit/web-smoke.cjs). Several minutes of gsc;
+# skipped without gambit-scheme or node.
+gambitwebcheck: gambit-seed-fresh
+	@if [ -x "$(GAMBIT_GSC)" ] && command -v node > /dev/null; then \
+		$(MAKE) --no-print-directory gambitweb PROFILE=$(PROFILE) GAMBIT_WEB_OUT=target/gambit/jolt-web-check.js && \
+		node host/gambit/web-smoke.cjs target/gambit/jolt-web-check.js $(PROFILE); \
+	else \
+		$(GAMBIT-SKIP); \
+	fi
+
+# hasheq.ss's hash entry points have a JS body on the js target (on-js-target),
+# which only a gsc -target js compile ever runs. Loads the hash section once
+# under gsi and once compiled to js under node and diffs the answers
+# (host/gambit/hash-js-parity.sh). A small compile, seconds; skipped without
+# node or the prefix's lib/_gambit.js (Gambit's js runtime, `make _gambit.js`
+# in its source tree), so not in CI-GATES: the runners' Gambit has no js runtime.
+gambithashjs:
+	@if [ -x "$(GAMBIT_GSC)" ] && [ -f "$(abspath $(GAMBIT_PREFIX))/lib/_gambit.js" ] && command -v node > /dev/null; then \
+		JOLT_GSI="$(GAMBIT_GSI)" JOLT_GSC="$(GAMBIT_GSC)" sh host/gambit/hash-js-parity.sh; \
+	else \
+		echo "gambithashjs: needs gsc, node and Gambit's lib/_gambit.js — skipped"; \
+	fi
+
 # G3 compiler-on-gsi (jolt-mj95.4): cross-mint the Gambit seed from the Chez
 # seed ON CHEZ with the backend target at :gambit (R9), grep-verifying the
 # emission contains no chez-only spelling before writing host/gambit/seed/.
-# Runs on CHEZ (gambitseed), not gsi.
+# Runs on CHEZ (gambitseed), not gsi. The gates mint it themselves
+# (gambit-seed-fresh); this is for running a gsi script by hand.
 gambitseed:
 	$(CHEZ) --script host/gambit/gen-seed.ss
 
-# Re-mint the seed after changing a seed source (reader/analyzer/backend/core).
+# Re-mint the seed now, from the current seed (or stage0 when there is none).
+# `make seed` already does this when the sources changed; this forces it.
 remint:
 	@sh host/chez/remint.sh
 
@@ -2365,6 +2781,17 @@ aotcachesourcepathsmoke: testbin
 # instead of leaving the requirer's binding in place (#1466).
 aotcachestarfilesmoke: testbin
 	@sh test/chez/aot-cache-star-file-smoke.sh
+
+# A namespace whose compile read an environment variable (a macro expanding
+# System/getenv) recompiles when the variable changes, set or unset (#2178).
+aotcacheenvsmoke: testbin
+	@sh test/chez/aot-cache-env-smoke.sh
+
+# A namespace's first miss under a key writes its sidecars and a marker and
+# publishes nothing; the second publishes; the third hits. A moved key starts
+# over, and JOLT_AOT_TWO_STAGE=0 publishes on the first miss (#2167).
+aottwostagesmoke: testbin
+	@sh test/chez/aot-two-stage-smoke.sh
 
 # Perf measurement: cold (recompile) vs warm (cache hit) for a multi-library
 # require. Needs Maven jars locally; NOT in the default ci gate (timing budget).

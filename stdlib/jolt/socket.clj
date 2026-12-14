@@ -7,7 +7,9 @@
 (ns jolt.socket
   "Socket support over the host's C sockets — POSIX, and Winsock on Windows.
   Registers Socket, ServerSocket, InetSocketAddress, InetAddress and the socket
-  stream classes with the host class registry.
+  stream classes with the host class registry, and UnixDomainSocketAddress with
+  java.nio.channels' SocketChannel, ServerSocketChannel and Channels streams
+  over unix-domain and TCP sockets.
 
   Deliberate divergences from the JVM (test/conformance/known-divergences.edn):
   a recv error reads as EOF (-1) rather than throwing.
@@ -71,6 +73,18 @@
                                                      scope-id (str "%" scope-id)
                                                      :else ""))
                              (v4-text bs)))))))
+
+(defn- copy-inet
+  "A fresh InetAddress with a's fields. getHostName and getCanonicalHostName
+  cache into the object they are called on, so a template shared by several
+  sockets must be copied, or one caller's lookup names them all."
+  [a]
+  (doto (tt :inet-address (jolt.host/ref-get a :class))
+    (jolt.host/ref-put! :host (jolt.host/ref-get a :host))
+    (jolt.host/ref-put! :bytes (jolt.host/ref-get a :bytes))
+    (jolt.host/ref-put! :scope-id (jolt.host/ref-get a :scope-id))
+    (jolt.host/ref-put! :scope-ifname (jolt.host/ref-get a :scope-ifname))
+    (jolt.host/ref-put! :address (jolt.host/ref-get a :address))))
 
 (defn- inet? [x] (= :inet-address (jolt.host/ref-get x :jolt/type)))
 (defn- inet-bytes [a] (jolt.host/ref-get a :bytes))
@@ -244,7 +258,11 @@
                           port (or (jolt.host/ref-get a :scope-id) 0))))
 
 (defn- sockaddr->inet [sa]
-  (entry->inet "" {:ip (native/sockaddr-ip sa) :scope-id (native/sockaddr-scope-id sa)}))
+  ;; accept already gives us the network-order address bytes. Keeping them as
+  ;; bytes avoids formatting a literal only to parse it back immediately.
+  (let [bs (unmap (native/sockaddr-address-bytes sa))
+        scope-id (native/sockaddr-scope-id sa)]
+    (make-inet "" bs (when (and (= 16 (count bs)) (pos? scope-id)) scope-id) nil)))
 
 (defn- local-inet
   "The address fd is bound to, nameless, or nil when getsockname fails."
@@ -312,16 +330,23 @@
 
 (declare drop-recv-buf!)
 
+;; The cancel counts as an operation: without it, the last operation out could
+;; claim the release and close the fd between marking the socket closed and the
+;; cancel, which would then cancel a number the next socket or pipe may hold.
 (defn- close-owner! [owner]
   (let [[first? fd] (locking owner
                       (if (jolt.host/ref-get owner :closed?)
                         [false nil]
                         (do (jolt.host/ref-put! owner :closed? true)
-                            [true (claim-release! owner)])))]
+                            (if-let [fd (claim-release! owner)]
+                              [true fd]
+                              (do (jolt.host/ref-put! owner :ops (inc (or (jolt.host/ref-get owner :ops) 0)))
+                                  [true nil])))))]
     (when first? (drop-recv-buf! owner))
     (cond
       fd (fd-release! fd)
-      first? (poller/cancel! (jolt.host/ref-get owner :fd))))
+      first? (do (poller/cancel! (jolt.host/ref-get owner :fd))
+                 (op-leave! owner))))
   nil)
 
 ;; An operation woken by close raises what the JVM's does: a read, accept or
@@ -404,13 +429,16 @@
 ;; none for a literal or an accepted peer
 (defn- peer-address [self] (jolt.host/ref-get self :remote-inet))
 
-(defn- mark-connected! [self fd inet port]
+(defn- mark-connected-with-local! [self inet port local-inet local-port]
   (jolt.host/ref-put! self :connected? true)
   (jolt.host/ref-put! self :remote-inet inet)
   (jolt.host/ref-put! self :port port)
-  (jolt.host/ref-put! self :local-port (local-port fd))
+  (jolt.host/ref-put! self :local-port local-port)
   ;; read now: once the socket closes, its fd number may be another socket's
-  (jolt.host/ref-put! self :local-inet (local-inet fd)))
+  (jolt.host/ref-put! self :local-inet local-inet))
+
+(defn- mark-connected! [self fd inet port]
+  (mark-connected-with-local! self inet port (local-inet fd) (local-port fd)))
 
 ;; The JDK picks a socket's family when it connects or binds, from the address;
 ;; an unconnected Socket or unbound ServerSocket starts with an IPv4 fd here and
@@ -1000,8 +1028,13 @@
 
 ;; Objects.checkFromIndexSize, before anything else, as the JDK's socket streams
 ;; do: a negative len must not reach recv, where it is a huge size_t.
+;; A nil buffer is the JDK's NullPointerException; the unhinted alength would
+;; pun it to 0 (jolt-gcce6) and let a read or write of nothing succeed.
+(defn- need-buffer [b]
+  (if (nil? b) (throw (NullPointerException.)) b))
+
 (defn- check-from-index-size! [b off len]
-  (let [n (alength b)]
+  (let [n (alength (need-buffer b))]
     (when (or (neg? off) (neg? len) (> off (- n len)))
       (throw (IndexOutOfBoundsException.
               (str "Range [" off ", " off " + " len ") out of bounds for length " n))))))
@@ -1031,7 +1064,7 @@
             (if (pos? n) (bit-and (ffi/read buf :uint8 0) 0xff) -1))
           (finally (return-recv-buf! owner buf size)))))
      ([self b]
-      (let [len (alength b)]
+      (let [len (alength (need-buffer b))]
         (if (zero? len) 0 (recv-into! self b 0 len))))
      ([self b off len]
       (check-from-index-size! b off len)
@@ -1135,6 +1168,13 @@
   (jolt.host/ref-put! self :bound? true)
   ;; the address as given, name and all: getInetAddress and toString answer it
   (jolt.host/ref-put! self :bind-inet inet)
+  ;; An accepted Socket's local address is nameless even when the address used
+  ;; to bind the listener carried a host name. Keep that form once per listener
+  ;; so an explicit bind does not need getsockname on every accept.
+  (jolt.host/ref-put! self :accepted-local-inet
+                      (when-not (any-local? inet)
+                        (make-inet "" (inet-bytes inet)
+                                   (jolt.host/ref-get inet :scope-id) nil)))
   (jolt.host/ref-put! self :port (if (zero? port) (local-port fd) port)))
 
 (defn- server-ctor [& args]
@@ -1216,11 +1256,20 @@
            (guard-fd! cfd)
            ;; a dual-stack listener's IPv4 peer arrives as ::ffff:a.b.c.d,
            ;; which sockaddr->inet reads back as the Inet4Address it is
-           (doto (tt :socket "java.net.Socket")
-             (jolt.host/ref-put! :fd cfd)
-             (jolt.host/ref-put! :family (jolt.host/ref-get self :family))
-             (jolt.host/ref-put! :closed? false)
-             (mark-connected! cfd (sockaddr->inet sa) (native/sockaddr-port sa))))
+           (let [accepted-local-inet (jolt.host/ref-get self :accepted-local-inet)]
+             (doto (tt :socket "java.net.Socket")
+               (jolt.host/ref-put! :fd cfd)
+               (jolt.host/ref-put! :family (jolt.host/ref-get self :family))
+               (jolt.host/ref-put! :closed? false)
+               ;; An explicitly bound listener and every socket it accepts have
+               ;; the same local endpoint. A wildcard listener still has to ask
+               ;; the accepted fd which local address the client reached.
+               (mark-connected-with-local!
+                 (sockaddr->inet sa) (native/sockaddr-port sa)
+                 (if accepted-local-inet
+                   (copy-inet accepted-local-inet)
+                   (local-inet cfd))
+                 (jolt.host/ref-get self :port)))))
          (finally (ffi/free sa) (ffi/free lenp)))))
 
    "close"
@@ -1607,6 +1656,557 @@
                           (network-interfaces)))
            nil)))})
 
+;; -- unix-domain addresses and socket channels (jolt-lang/jolt#1911) -----------
+;; java.net.UnixDomainSocketAddress, and the java.nio.channels SocketChannel and
+;; ServerSocketChannel over AF_UNIX, AF_INET and AF_INET6, with Channels'
+;; stream adapters. A channel is the same kind of owner a Socket is — :fd,
+;; :closed?, the op count — so io-call, close-owner! and the socket streams
+;; serve it unchanged, and it waits on jolt.io-poller like any other socket.
+;;
+;; As the JDK has it: a unix path is a filesystem name (no Linux abstract
+;; namespace), binding a path that exists fails with BindException, closing a
+;; listener leaves its path for the caller to remove, and a path whose UTF-8
+;; bytes do not fit sun_path (108 bytes on Linux, 104 on macOS, NUL included)
+;; fails at bind or connect with "Unix domain path too long".
+;;
+;; Channels are blocking only: configureBlocking(false) is refused, since there
+;; is no Selector to drive a non-blocking channel with.
+
+(defn- unix-address [path]
+  (doto (tt :unix-address "java.net.UnixDomainSocketAddress")
+    (jolt.host/ref-put! :path (str path))))
+
+(defn- unix-address? [x] (= :unix-address (jolt.host/ref-get x :jolt/type)))
+(defn- unix-path [a] (jolt.host/ref-get a :path))
+
+(defn- unix-address-of [p]
+  (when (nil? p) (throw (NullPointerException.)))
+  (unix-address (str p)))
+
+(def ^:private unix-address-methods
+  {"getPath"  (fn [self] (java.nio.file.Path/of (unix-path self) (into-array String [])))
+   "toString" (fn [self] (unix-path self))
+   "equals"   (fn [self o] (boolean (and (unix-address? o) (= (unix-path self) (unix-path o)))))
+   "hashCode" (fn [self] (.hashCode ^String (unix-path self)))})
+
+(def ^:private unix-address-statics {"of" unix-address-of})
+
+(defn- closed-channel! [] (throw (java.nio.channels.ClosedChannelException.)))
+
+(defn- ensure-channel-open! [ch]
+  (when (jolt.host/ref-get ch :closed?) (closed-channel!)))
+
+(defn- ensure-channel-connected! [ch]
+  (ensure-channel-open! ch)
+  (when-not (jolt.host/ref-get ch :connected?)
+    (throw (java.nio.channels.NotYetConnectedException.))))
+
+;; An operation a close cut off raises AsynchronousCloseException, as the JDK's
+;; channels do, rather than the SocketException a Socket's would.
+(defmacro ^:private channel-io [ch & body]
+  `(let [c# ~ch]
+     (try ~@body
+          (catch java.net.SocketException e#
+            (if (jolt.host/ref-get c# :closed?)
+              (throw (java.nio.channels.AsynchronousCloseException.))
+              (throw e#))))))
+
+(defn- protocol-family
+  "The address family a StandardProtocolFamily constant names."
+  [pf]
+  (when (nil? pf) (throw (NullPointerException.)))
+  (case (try (.name pf) (catch Throwable _ nil))
+    "UNIX"  native/af-unix
+    "INET"  native/af-inet
+    "INET6" native/af-inet6
+    (throw (UnsupportedOperationException. "Protocol family not supported"))))
+
+(defn- unix-sockaddr
+  "[sa len] for a unix path, or SocketException when it does not fit sun_path."
+  [path]
+  (or (native/make-sockaddr-un path)
+      (throw (java.net.SocketException. "Unix domain path too long"))))
+
+;; -- SocketChannel --
+(defn- new-socket-channel [family fd any-family?]
+  (doto (tt :socket-channel "sun.nio.ch.SocketChannelImpl")
+    (jolt.host/ref-put! :fd fd)
+    (jolt.host/ref-put! :family family)
+    (jolt.host/ref-put! :any-family? any-family?)
+    (jolt.host/ref-put! :closed? false)
+    (jolt.host/ref-put! :connected? false)))
+
+;; An unconnected channel opened without a family trades its fd for one of the
+;; address's family, as ensure-family! does for a Socket.
+(defn- channel-family! [ch family]
+  (let [have (jolt.host/ref-get ch :family)]
+    (cond
+      (= have family) nil
+      (or (= have native/af-unix) (= family native/af-unix)
+          (and (not (jolt.host/ref-get ch :any-family?))
+               (= have native/af-inet)))
+      (throw (java.nio.channels.UnsupportedAddressTypeException.))
+      :else
+      (let [nfd (new-fd! family)
+            old (locking ch
+                  (when-not (jolt.host/ref-get ch :closed?)
+                    (let [o (jolt.host/ref-get ch :fd)]
+                      (jolt.host/ref-put! ch :fd nfd)
+                      (jolt.host/ref-put! ch :family family)
+                      o)))]
+        (if old
+          (fd-release! old)
+          (do (native/c-close nfd) (closed-channel!)))))))
+
+(defn- unix-connect-fd! [owner fd path]
+  (let [[sa len] (unix-sockaddr path)]
+    (try
+      (with-op owner
+        (loop []
+          (let [[r e] (native/c-connect fd sa len)]
+            (cond
+              (zero? r) nil
+              (native/eintr? e) (recur)
+              ;; Windows answers a connect in flight with WSAEWOULDBLOCK
+              (native/connect-pending? e)
+              (do (poller/wait-ready fd :write nil)
+                  (raise-if-closed! owner "Socket closed")
+                  (let [pe (native/pending-error fd)]
+                    (cond (zero? pe) nil
+                          (native/connect-pending? pe) (recur)
+                          :else (throw (socket-failure pe)))))
+              ;; Linux: the listener's backlog is full. Nothing becomes
+              ;; writable to say it has room, so try again shortly.
+              (native/eagain? e)
+              (do (Thread/sleep 1)
+                  (raise-if-closed! owner "Socket closed")
+                  (recur))
+              :else (throw (socket-failure e))))))
+      (finally (ffi/free sa)))))
+
+(defn- channel-connect! [ch addr]
+  (ensure-channel-open! ch)
+  (when (jolt.host/ref-get ch :connected?)
+    (throw (java.nio.channels.AlreadyConnectedException.)))
+  (when (nil? addr) (throw (IllegalArgumentException. "Address is null")))
+  (channel-io ch
+    (cond
+      (unix-address? addr)
+      (do (channel-family! ch native/af-unix)
+          (unix-connect-fd! ch (jolt.host/ref-get ch :fd) (unix-path addr))
+          (jolt.host/ref-put! ch :remote-addr addr))
+
+      (= :inet-socket-address (jolt.host/ref-get addr :jolt/type))
+      (let [inet (or (isa-addr addr) (throw (java.nio.channels.UnresolvedAddressException.)))
+            port (jolt.host/ref-get addr :port)]
+        (channel-family! ch (inet-family inet))
+        (connect-fd! ch (jolt.host/ref-get ch :fd) inet port nil)
+        (jolt.host/ref-put! ch :remote-addr (make-isa nil inet port)))
+
+      :else (throw (java.nio.channels.UnsupportedAddressTypeException.))))
+  (jolt.host/ref-put! ch :connected? true)
+  true)
+
+(defn- channel-local-address [ch]
+  (ensure-channel-open! ch)
+  (let [fd (jolt.host/ref-get ch :fd)]
+    (if (= native/af-unix (jolt.host/ref-get ch :family))
+      (unix-address (or (native/local-path fd) ""))
+      (when-let [a (local-inet fd)]
+        (make-isa nil a (local-port fd))))))
+
+(defn- channel-read! [ch bb]
+  (ensure-channel-connected! ch)
+  (let [want (min (.remaining bb) recv-max)]
+    (if (zero? want)
+      0
+      (channel-io ch
+        (let [[buf size] (take-recv-buf! ch want)]
+          (try
+            (let [n (do-recv ch (jolt.host/ref-get ch :fd) buf want)]
+              (when (pos? n)
+                (let [arr (byte-array n)]
+                  (ffi/read-into! buf :byte arr 0 0 n)
+                  (.put bb arr 0 n)))
+              n)
+            (finally (return-recv-buf! ch buf size))))))))
+
+(defn- channel-write-one! [ch bb]
+  (ensure-channel-connected! ch)
+  (when (jolt.host/ref-get ch :out-shutdown?) (closed-channel!))
+  (let [n (.remaining bb)]
+    (when (pos? n)
+      (let [arr (byte-array n)
+            buf (ffi/alloc n)]
+        (.get bb arr)
+        (try
+          (ffi/write-array buf :byte arr 0 0 n)
+          (channel-io ch (send-fully! ch (jolt.host/ref-get ch :fd) buf n))
+          (finally (ffi/free buf)))))
+    n))
+
+;; GatheringByteChannel advances only the bytes accepted by one syscall. The
+;; portable path coalesces a bounded prefix so temporary storage stays bounded.
+;; The Linux heap-pair path borrows the source ranges for a single sendmsg
+;; attempt. io-call only parks after both loans have been released.
+;;
+;; Direct ByteBuffers would need a parallel address-range loan. macOS requires
+;; SO_NOSIGPIPE for sendmsg, and Windows supplies WSASend.
+(def ^:private gather-copy-limit (* 64 1024))
+
+(defn- byte-buffer-array? [x]
+  ;; Array Class tokens are synthesized host values. Compare their JVM name so
+  ;; a source reload and an image-built token agree too.
+  (and (some? x) (= "[Ljava.nio.ByteBuffer;" (.getName (class x)))))
+
+(defn- need-byte-buffer-array [srcs]
+  (cond
+    (nil? srcs) (throw (NullPointerException.))
+    (byte-buffer-array? srcs) srcs
+    :else (throw (ClassCastException.
+                  (str "class " (.getName (class srcs))
+                       " cannot be cast to class [Ljava.nio.ByteBuffer;")))))
+
+(defn- check-gather-range! [srcs offset length]
+  (let [n (alength (need-byte-buffer-array srcs))]
+    (when (or (neg? offset) (neg? length) (> offset (- n length)))
+      (throw (IndexOutOfBoundsException.
+              (str "Range [" offset ", " offset " + " length
+                   ") out of bounds for length " n))))
+    n))
+
+(defn- gather-count
+  "Validate the selected buffers before moving any cursor, then answer the
+  bounded prefix this fallback will attempt."
+  [srcs offset length]
+  (loop [i offset left length total 0]
+    (if (zero? left)
+      total
+      (let [bb (aget srcs i)]
+        (when (nil? bb) (throw (NullPointerException.)))
+        (when-not (instance? java.nio.ByteBuffer bb)
+          (throw (ClassCastException.
+                  (str "class " (.getName (class bb))
+                       " cannot be cast to class java.nio.ByteBuffer"))))
+        (recur (inc i) (dec left)
+               (min (long gather-copy-limit)
+                    (+ total (long (.remaining bb)))))))))
+
+(defn- gather-copy!
+  "Copy exactly n bytes from duplicate views, leaving every source position
+  untouched until the socket reports progress."
+  [srcs offset length dest n]
+  (loop [i offset left length out 0]
+    (when (and (pos? left) (< out n))
+      (let [bb (aget srcs i)
+            take (min (long (.remaining bb)) (- n out))]
+        (when (pos? take)
+          (.get (.duplicate bb) dest out take))
+        (recur (inc i) (dec left) (+ out take))))))
+
+(defn- gather-advance!
+  "Distribute one syscall's byte count over the selected buffers in order."
+  [srcs offset length n]
+  (loop [i offset left length remaining n]
+    (when (and (pos? left) (pos? remaining))
+      (let [bb (aget srcs i)
+            take (min (long (.remaining bb)) remaining)]
+        (when (pos? take) (.position bb (+ (.position bb) take)))
+        (recur (inc i) (dec left) (- remaining take))))))
+
+(def ^:private sendmsg2-supported?
+  (and (= native/os :linux) (= 8 (ffi/sizeof :pointer))))
+
+(defn- write-heap-pair! [ch fd a b]
+  ;; Two distinct, nonempty heap views. Save their original positions so a
+  ;; short send can advance each view by its share of the accepted prefix.
+  (let [arr-a (.array a)
+        arr-b (.array b)
+        pos-a (long (.position a))
+        pos-b (long (.position b))
+        off-a (+ (long (.arrayOffset a)) pos-a)
+        off-b (+ (long (.arrayOffset b)) pos-b)
+        len-a (long (.remaining a))
+        len-b (long (.remaining b))
+        sent (channel-io ch
+               (io-call ch
+                        #(jolt.ffi/__sendmsg2-nonblocking
+                          fd arr-a off-a len-a arr-b off-b len-b native/msg-nosignal)
+                        fd :write))]
+    (when-not (pos? sent)
+      (throw (java.net.SocketException. "Broken pipe")))
+    (let [from-a (min sent len-a)]
+      (.position a (+ pos-a from-a))
+      (.position b (+ pos-b (- sent from-a))))
+    sent))
+
+(defn- channel-write-gather! [ch srcs offset length]
+  (ensure-channel-connected! ch)
+  (when (jolt.host/ref-get ch :out-shutdown?) (closed-channel!))
+  (check-gather-range! srcs offset length)
+  (let [n (gather-count srcs offset length)]
+    (if (zero? n)
+      0
+      (let [a (when (= length 2) (aget srcs offset))
+            b (when a (aget srcs (inc offset)))
+            fd (jolt.host/ref-get ch :fd)]
+        (if (and sendmsg2-supported? (>= n 16384) a b
+                 (not (identical? a b)) (.hasArray a) (.hasArray b)
+                 (.hasRemaining a) (.hasRemaining b))
+          (write-heap-pair! ch fd a b)
+          (let [arr (byte-array n)]
+            (ffi/with-alloc [buf n]
+              (gather-copy! srcs offset length arr n)
+              (ffi/write-array buf :byte arr 0 0 n)
+              ;; io-call waits through EAGAIN and holds the descriptor through
+              ;; the operation. Partial progress is reflected in the cursors.
+              (let [sent (channel-io ch
+                           (io-call ch
+                                    #(native/c-send fd buf n native/msg-nosignal)
+                                    fd :write))]
+                (when-not (pos? sent)
+                  (throw (java.net.SocketException. "Broken pipe")))
+                (gather-advance! srcs offset length sent)
+                sent))))))))
+
+(defn- channel-write!
+  ([ch src]
+   (if (instance? java.nio.ByteBuffer src)
+     (channel-write-one! ch src)
+     (channel-write-gather! ch src 0 (alength (need-byte-buffer-array src)))))
+  ([ch srcs offset length]
+   (channel-write-gather! ch srcs offset length)))
+
+(defn- channel-shutdown! [ch how flag]
+  (ensure-channel-connected! ch)
+  (when-not (jolt.host/ref-get ch flag)
+    (jolt.host/ref-put! ch flag true)
+    (with-op ch
+      (let [[r e] (native/c-shutdown (jolt.host/ref-get ch :fd) how)]
+        (when (and (neg? r) (not= e native/enotconn))
+          (jolt.host/ref-put! ch flag false)
+          (throw (java.net.SocketException. (native/error-message e)))))))
+  ch)
+
+(defn- configure-blocking [ch block?]
+  (ensure-channel-open! ch)
+  (when-not block?
+    (throw (UnsupportedOperationException.
+            "non-blocking mode: jolt's socket channels are blocking only (there is no Selector)")))
+  ch)
+
+(defn- addr-text [a] (when a (str (if (unix-address? a) (unix-path a) a))))
+
+(defn- socket-channel->str [ch]
+  (str "java.nio.channels.SocketChannel["
+       (cond (jolt.host/ref-get ch :closed?) "closed"
+             (jolt.host/ref-get ch :connected?)
+             (str "connected local=" (addr-text (try (channel-local-address ch) (catch Throwable _ nil)))
+                  " remote=" (addr-text (jolt.host/ref-get ch :remote-addr)))
+             :else "unconnected")
+       "]"))
+
+(def ^:private socket-channel-methods
+  {"connect"        channel-connect!
+   "finishConnect"  (fn [ch] (ensure-channel-open! ch) (boolean (jolt.host/ref-get ch :connected?)))
+   "isConnected"    (fn [ch] (boolean (jolt.host/ref-get ch :connected?)))
+   "isConnectionPending" (fn [_] false)
+   "isOpen"         (fn [ch] (not (jolt.host/ref-get ch :closed?)))
+   "isBlocking"     (fn [_] true)
+   "configureBlocking" configure-blocking
+   "close"          (fn [ch] (close-owner! ch))
+   "read"           channel-read!
+   "write"          channel-write!
+   "shutdownInput"  (fn [ch] (channel-shutdown! ch native/shut-rd :in-shutdown?))
+   "shutdownOutput" (fn [ch] (channel-shutdown! ch native/shut-wr :out-shutdown?))
+   "getLocalAddress"  channel-local-address
+   "getRemoteAddress" (fn [ch] (ensure-channel-open! ch) (jolt.host/ref-get ch :remote-addr))
+   "toString"       socket-channel->str})
+
+(defn- open-socket-channel
+  ([] (new-socket-channel native/af-inet (new-fd! native/af-inet) true))
+  ([x]
+   (when (nil? x) (throw (NullPointerException.)))
+   (if (#{:unix-address :inet-socket-address} (jolt.host/ref-get x :jolt/type))
+     (let [ch (if (unix-address? x)
+                (new-socket-channel native/af-unix (new-fd! native/af-unix) false)
+                (open-socket-channel))]
+       (try (channel-connect! ch x)
+            (catch Throwable e (close-owner! ch) (throw e)))
+       ch)
+     (let [fam (protocol-family x)]
+       (new-socket-channel fam (new-fd! fam) false)))))
+
+;; -- ServerSocketChannel --
+(defn- new-server-channel [family fd any-family?]
+  (doto (tt :server-socket-channel "sun.nio.ch.ServerSocketChannelImpl")
+    (jolt.host/ref-put! :fd fd)
+    (jolt.host/ref-put! :family family)
+    (jolt.host/ref-put! :any-family? any-family?)
+    (jolt.host/ref-put! :closed? false)
+    (jolt.host/ref-put! :bound? false)))
+
+(defn- open-server-channel
+  ([] (new-server-channel native/af-inet (new-fd! native/af-inet) true))
+  ([pf]
+   (let [fam (protocol-family pf)]
+     (new-server-channel fam (new-fd! fam) false))))
+
+;; What bind(null) binds a unix listener to: socket_<n> in jdk.net.unixdomain.tmpdir
+;; when that is set, else in /tmp, as the JDK's UnixDomainSocketsUtil does on
+;; macOS and Linux whatever java.io.tmpdir says (a long TMPDIR would not fit in
+;; sun_path). Windows has no /tmp, so it takes java.io.tmpdir there.
+(defn- temp-unix-path []
+  (let [d (System/getProperty "jdk.net.unixdomain.tmpdir")
+        d (cond (seq d) d
+                (= native/os :windows) (or (System/getProperty "java.io.tmpdir") "/tmp")
+                :else "/tmp")]
+    ;; File joins with the platform separator: tmpdir ends in \ on Windows
+    (.getPath (java.io.File. d (str "socket_" (rand-int Integer/MAX_VALUE))))))
+
+(defn- unix-listen! [ch path backlog]
+  (let [fd (jolt.host/ref-get ch :fd)
+        [sa len] (unix-sockaddr path)]
+    (try
+      (let [[r e] (native/c-bind fd sa len)]
+        (when (neg? r) (throw (socket-failure e))))
+      (let [[r e] (native/c-listen fd backlog)]
+        (when (neg? r) (throw (socket-failure e))))
+      (finally (ffi/free sa)))
+    (jolt.host/ref-put! ch :local-addr (unix-address (or (native/local-path fd) path)))))
+
+(defn- inet-listen! [ch addr backlog]
+  (let [inet (if addr (or (isa-addr addr) (throw (java.nio.channels.UnresolvedAddressException.))) (any-local))
+        port (if addr (jolt.host/ref-get addr :port) 0)
+        have (jolt.host/ref-get ch :family)]
+    (when (and (inet6? inet) (= have native/af-inet) (not (jolt.host/ref-get ch :any-family?)))
+      (throw (java.nio.channels.UnsupportedAddressTypeException.)))
+    (let [[fd fam] (bind-listen! inet port backlog nil)
+          old (locking ch
+                (when-not (jolt.host/ref-get ch :closed?)
+                  (let [o (jolt.host/ref-get ch :fd)]
+                    (jolt.host/ref-put! ch :fd fd)
+                    (jolt.host/ref-put! ch :family fam)
+                    o)))]
+      (if old
+        (fd-release! old)
+        (do (native/c-close fd) (closed-channel!)))
+      (jolt.host/ref-put! ch :local-addr (make-isa nil inet (if (zero? port) (local-port fd) port))))))
+
+(defn- server-channel-bind! [ch addr backlog]
+  (ensure-channel-open! ch)
+  (when (jolt.host/ref-get ch :bound?) (throw (java.nio.channels.AlreadyBoundException.)))
+  (let [backlog (if (< backlog 1) 50 backlog)]
+    (if (= native/af-unix (jolt.host/ref-get ch :family))
+      (cond
+        (nil? addr) (unix-listen! ch (temp-unix-path) backlog)
+        (unix-address? addr) (unix-listen! ch (unix-path addr) backlog)
+        :else (throw (java.nio.channels.UnsupportedAddressTypeException.)))
+      (cond
+        (or (nil? addr) (= :inet-socket-address (jolt.host/ref-get addr :jolt/type)))
+        (inet-listen! ch addr backlog)
+        :else (throw (java.nio.channels.UnsupportedAddressTypeException.)))))
+  (jolt.host/ref-put! ch :bound? true)
+  ch)
+
+(defn- server-channel-accept [ch]
+  (ensure-channel-open! ch)
+  (when-not (jolt.host/ref-get ch :bound?)
+    (throw (java.nio.channels.NotYetBoundException.)))
+  (let [[sa lenp] (native/alloc-sockaddr)
+        fd  (jolt.host/ref-get ch :fd)
+        fam (jolt.host/ref-get ch :family)]
+    (try
+      (let [cfd (channel-io ch (io-call ch #(native/c-accept fd sa lenp) fd :read))]
+        (when (neg? cfd) (throw (java.io.IOException. "accept() failed")))
+        (guard-fd! cfd)
+        (doto (new-socket-channel fam cfd false)
+          (jolt.host/ref-put! :connected? true)
+          (jolt.host/ref-put! :remote-addr
+                              (if (= fam native/af-unix)
+                                (unix-address (native/sockaddr-un-path sa (ffi/read lenp :int 0)))
+                                (make-isa nil (sockaddr->inet sa) (native/sockaddr-port sa))))))
+      (finally (ffi/free sa) (ffi/free lenp)))))
+
+(defn- server-channel->str [ch]
+  (str "sun.nio.ch.ServerSocketChannelImpl["
+       (cond (jolt.host/ref-get ch :closed?) "closed"
+             (jolt.host/ref-get ch :bound?) (addr-text (jolt.host/ref-get ch :local-addr))
+             :else "unbound")
+       "]"))
+
+(def ^:private server-socket-channel-methods
+  {"bind"           (fn
+                      ([ch addr] (server-channel-bind! ch addr 0))
+                      ([ch addr backlog] (server-channel-bind! ch addr (int backlog))))
+   "accept"         server-channel-accept
+   "close"          (fn [ch] (close-owner! ch))
+   "isOpen"         (fn [ch] (not (jolt.host/ref-get ch :closed?)))
+   "isBlocking"     (fn [_] true)
+   "configureBlocking" configure-blocking
+   "getLocalAddress" (fn [ch] (ensure-channel-open! ch) (jolt.host/ref-get ch :local-addr))
+   "toString"       server-channel->str})
+
+;; -- Channels --
+(defn- socket-channel-stream [ch tag cls marker]
+  (when (nil? ch) (throw (NullPointerException. "ch")))
+  (when-not (= :socket-channel (jolt.host/ref-get ch :jolt/type))
+    (throw (UnsupportedOperationException.
+            (str "Channels stream over " (class ch) ": jolt adapts socket channels only"))))
+  (doto (tt tag cls)
+    (jolt.host/ref-put! marker true)
+    (jolt.host/ref-put! :fd (jolt.host/ref-get ch :fd))
+    (jolt.host/ref-put! :socket ch)))
+
+(defn- generic-channel-read-into! [self b off len]
+  (check-from-index-size! b off len)
+  (if (zero? len)
+    0
+    (.read (jolt.host/ref-get self :channel)
+           (java.nio.ByteBuffer/wrap b off len))))
+
+(def ^:private channel-input-stream-methods
+  {"read"
+   (fn
+     ([self]
+      ;; ChannelInputStream.read() makes one channel read and treats anything
+      ;; other than one byte (EOF, or zero progress) as EOF.
+      (let [b (byte-array 1)
+            n (generic-channel-read-into! self b 0 1)]
+        (if (= n 1) (bit-and (aget b 0) 0xff) -1)))
+     ([self b]
+      (generic-channel-read-into! self b 0 (alength (need-buffer b))))
+     ([self b off len]
+      (generic-channel-read-into! self b off len)))
+   "available"
+   (fn [self]
+     (let [ch (jolt.host/ref-get self :channel)]
+       (if (instance? java.nio.channels.SeekableByteChannel ch)
+         (let [remaining (max 0 (- (.size ch) (.position ch)))]
+           (int (min Integer/MAX_VALUE remaining)))
+         0)))
+   "close"
+   (fn [self] (.close (jolt.host/ref-get self :channel)))})
+
+(defn- channel-input-stream [ch]
+  (when (nil? ch) (throw (NullPointerException. "ch")))
+  (if (= :socket-channel (jolt.host/ref-get ch :jolt/type))
+    (socket-channel-stream ch :socket-input-stream "sun.nio.ch.ChannelInputStream"
+                           :jolt/in-stream)
+    (do
+      (when-not (instance? java.nio.channels.ReadableByteChannel ch)
+        (throw (ClassCastException.
+                (str (class ch) " cannot be cast to java.nio.channels.ReadableByteChannel"))))
+      (doto (tt :channel-input-stream "sun.nio.ch.ChannelInputStream")
+        (jolt.host/ref-put! :jolt/in-stream true)
+        (jolt.host/ref-put! :channel ch)))))
+
+(def ^:private channels-statics
+  {"newInputStream"
+   channel-input-stream
+   "newOutputStream"
+   (fn [ch] (socket-channel-stream ch :socket-output-stream "java.nio.channels.Channels$1" :jolt/out-stream))})
+
 ;; -- value-semantics + registration -------------------------------------------
 
 (def ^:private tag->classes
@@ -1614,6 +2214,7 @@
    :socket-option        #{"SocketOption" "java.net.SocketOption"}
    :server-socket        #{"ServerSocket" "java.net.ServerSocket"}
    :socket-input-stream  #{"InputStream" "java.io.InputStream"}
+   :channel-input-stream #{"InputStream" "java.io.InputStream"}
    :socket-output-stream #{"OutputStream" "java.io.OutputStream"}
    :inet-socket-address  #{"InetSocketAddress" "java.net.InetSocketAddress"
                            "SocketAddress" "java.net.SocketAddress"}
@@ -1621,7 +2222,21 @@
    :inet-address         #{"InetAddress" "java.net.InetAddress"}
    :interface-address    #{"InterfaceAddress" "java.net.InterfaceAddress"}
    :network-interface    #{"NetworkInterface" "java.net.NetworkInterface"}
-   :enumeration          #{"Enumeration" "java.util.Enumeration"}})
+   :enumeration          #{"Enumeration" "java.util.Enumeration"}
+   :unix-address         #{"UnixDomainSocketAddress" "java.net.UnixDomainSocketAddress"
+                           "SocketAddress" "java.net.SocketAddress"}
+   :socket-channel       #{"SocketChannel" "java.nio.channels.SocketChannel"
+                           "sun.nio.ch.SocketChannelImpl"
+                           "java.nio.channels.ByteChannel" "java.nio.channels.ReadableByteChannel"
+                           "java.nio.channels.WritableByteChannel"
+                           "java.nio.channels.GatheringByteChannel"
+                           "java.nio.channels.Channel"
+                           "java.nio.channels.NetworkChannel" "java.io.Closeable"
+                           "java.lang.AutoCloseable"}
+   :server-socket-channel #{"ServerSocketChannel" "java.nio.channels.ServerSocketChannel"
+                            "sun.nio.ch.ServerSocketChannelImpl"
+                            "java.nio.channels.Channel" "java.nio.channels.NetworkChannel"
+                            "java.io.Closeable" "java.lang.AutoCloseable"}})
 
 (def ^:private tag->render
   {:socket              socket->str
@@ -1630,7 +2245,10 @@
    :inet-socket-address isa->str
    :inet-address        inet-address->str
    :interface-address   ia->str
-   :network-interface   ni->str})
+   :network-interface   ni->str
+   :unix-address        unix-path
+   :socket-channel      socket-channel->str
+   :server-socket-channel server-channel->str})
 
 (def ^:private registered? (atom false))
 
@@ -1641,6 +2259,7 @@
     (clojure.core/__register-class-statics! "StandardSocketOptions" standard-socket-options)
     (clojure.core/__register-class-statics! "java.net.StandardSocketOptions" standard-socket-options)
     (clojure.core/__register-class-methods! :socket-input-stream socket-input-stream-methods)
+    (clojure.core/__register-class-methods! :channel-input-stream channel-input-stream-methods)
     (clojure.core/__register-class-methods! :socket-output-stream socket-output-stream-methods)
     (clojure.core/__register-class-methods! :server-socket (merge server-socket-methods option-accessors))
     (clojure.core/__register-class-methods! :inet-socket-address inet-socket-address-methods)
@@ -1661,6 +2280,18 @@
 
     (clojure.core/__register-class-statics! "NetworkInterface" network-interface-statics)
     (clojure.core/__register-class-statics! "java.net.NetworkInterface" network-interface-statics)
+
+    (clojure.core/__register-class-methods! :unix-address unix-address-methods)
+    (clojure.core/__register-class-statics! "UnixDomainSocketAddress" unix-address-statics)
+    (clojure.core/__register-class-statics! "java.net.UnixDomainSocketAddress" unix-address-statics)
+    (clojure.core/__register-class-methods! :socket-channel socket-channel-methods)
+    (clojure.core/__register-class-methods! :server-socket-channel server-socket-channel-methods)
+    (clojure.core/__register-class-statics! "SocketChannel" {"open" open-socket-channel})
+    (clojure.core/__register-class-statics! "java.nio.channels.SocketChannel" {"open" open-socket-channel})
+    (clojure.core/__register-class-statics! "ServerSocketChannel" {"open" open-server-channel})
+    (clojure.core/__register-class-statics! "java.nio.channels.ServerSocketChannel" {"open" open-server-channel})
+    (clojure.core/__register-class-statics! "Channels" channels-statics)
+    (clojure.core/__register-class-statics! "java.nio.channels.Channels" channels-statics)
 
     (clojure.core/__register-class-ctor! "Socket" socket-ctor)
     (clojure.core/__register-class-ctor! "java.net.Socket" socket-ctor)
@@ -1683,16 +2314,19 @@
     ;; = and hash on an InetAddress or InetSocketAddress are by value, as
     ;; their equals/hashCode are.
     (clojure.core/__register-eq!
-      (fn [a b] (or (contains? #{:inet-address :inet-socket-address} (jolt.host/ref-get a :jolt/type))
-                    (contains? #{:inet-address :inet-socket-address} (jolt.host/ref-get b :jolt/type))))
+      (fn [a b] (or (contains? #{:inet-address :inet-socket-address :unix-address} (jolt.host/ref-get a :jolt/type))
+                    (contains? #{:inet-address :inet-socket-address :unix-address} (jolt.host/ref-get b :jolt/type))))
       (fn [a b]
-        (let [ta (jolt.host/ref-get a :jolt/type)]
-          (if (= ta :inet-address) (inet-address= a b) (isa= a b)))))
+        (case (jolt.host/ref-get a :jolt/type)
+          :inet-address (inet-address= a b)
+          :unix-address (boolean (and (unix-address? b) (= (unix-path a) (unix-path b))))
+          (if (unix-address? b) false (isa= a b)))))
     (clojure.core/__register-hash!
-      (fn [x] (contains? #{:inet-address :inet-socket-address} (jolt.host/ref-get x :jolt/type)))
+      (fn [x] (contains? #{:inet-address :inet-socket-address :unix-address} (jolt.host/ref-get x :jolt/type)))
       (fn [x]
-        (if (= :inet-address (jolt.host/ref-get x :jolt/type))
-          (inet-address-hash x)
+        (case (jolt.host/ref-get x :jolt/type)
+          :inet-address (inet-address-hash x)
+          :unix-address (.hashCode ^String (unix-path x))
           (isa-hash x))))
 
     ;; (str sock) renders through toString like Java; pred is two cheap lookups.

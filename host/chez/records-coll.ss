@@ -586,14 +586,18 @@
                (if (tvec-in-bounds? coll idx) (tvec-ref coll idx) (begin (index-int-check! idx) d)))
              (%r-jolt-nth (jolt-transient-buf coll) i d))
          (%r-jolt-nth coll i d)))))
-;; assoc: replacing a declared field copies the value vector; any other key grows
-;; the extension map (the value vector is shared — fields are immutable).
+;; assoc: replacing a declared field copies the record with that one slot
+;; changed; any other key grows the extension map (the fields are shared).
+;; jrec-assoc1 is a record's whole assoc, meta kept by the copy itself, so
+;; collections.ss jolt-assoc3 calls it straight for a record (resolved at call
+;; time: this file loads after it), past the wrappers and meta-carry.
 (define %r-jolt-assoc1 jolt-assoc1)
-(set! jolt-assoc1 (lambda (coll k v)
-  (if (jrec? coll)
+(define (jrec-assoc1 coll k v)
       (let ((ifc (jrdesc-ifc-of coll)))
         (cond ((and (not (vector-ref ifc 14)) (jrec-cl coll "assoc"))
                => (lambda (m) (jolt-invoke m coll k v)))
+              ;; Lookup on a deftype does not make it an Associative.
+              ((not (jrec-record? coll)) (%r-jolt-assoc1 coll k v))
               (else
                (let ((i (and (keyword? k) (jrec-field-index coll k))))
                  (if i
@@ -604,13 +608,37 @@
                        (make-jrec-from-existing coll i v2 (jrec-ext coll)))
                      (let ((ext (jrec-ext coll)))
                        (make-jrec-from-existing coll #f #f
-                                  (%r-jolt-assoc1 (if (jolt-nil? ext) empty-pmap ext) k v))))))))
-      (%r-jolt-assoc1 coll k v))))
+                                  (%r-jolt-assoc1 (if (jolt-nil? ext) empty-pmap ext) k v)))))))))
+(set! jolt-assoc1 (lambda (coll k v)
+  (if (jrec? coll) (jrec-assoc1 coll k v) (%r-jolt-assoc1 coll k v))))
 ;; dissoc: a deftype implementing IPersistentMap/without answers through it.
 ;; Removing a declared field downgrades a plain record to a map (JVM parity); an
 ;; extension key drops from the ext map (normalized back to jolt-nil when empty).
+;; Any other key still answers a NEW record, as defrecord's without does
+;; (new R(fields, __meta, not-empty(dissoc __extmap k))): (identical? r (dissoc
+;; r :absent)) is false on the JVM.
+;; defrecord's without builds (into {} this) and then dissocs: into goes through a
+;; transient, so a record of more than 8 entries (fields plus ext keys) becomes a
+;; hash map, whatever its keys, on 1.12 and 1.13 alike. Fewer stay an array map.
 (define (jrec->map-without r drop-k)
-  (let* ((fkeys (jrdesc-fkeys (jrec-desc r))) (n (vector-length fkeys)))
+  (let* ((fkeys (jrdesc-fkeys (jrec-desc r))) (n (vector-length fkeys))
+         (ext (jrec-ext r))
+         (total (if (jolt-nil? ext) n (+ n (jolt-count ext)))))
+    (if (> total 8)
+        (jolt-hash-map-build
+          (let loop ((i (- n 1))
+                     (acc (if (jolt-nil? ext)
+                              '()
+                              (fold-right (lambda (p acc) (cons (car p) (cons (cdr p) acc)))
+                                          '() (jrec-ext-pairs ext)))))
+            (if (< i 0)
+                acc
+                (let ((fk (vector-ref fkeys i)))
+                  (loop (- i 1)
+                        (if (eq? fk drop-k) acc (cons fk (cons (jrec-field-ref r i) acc))))))))
+        (jrec->amap-without r drop-k fkeys n))))
+(define (jrec->amap-without r drop-k fkeys n)
+  (let ()
     (let loop ((i 0) (m empty-pmap))
       (if (= i n)
           (let ((ext (jrec-ext r)))
@@ -620,30 +648,55 @@
             (loop (+ i 1) (if (eq? fk drop-k) m (%r-jolt-assoc1 m fk (jrec-field-ref r i)))))))))
 (define %r-jolt-dissoc jolt-dissoc)
 (define %r-jolt-dissoc2 jolt-dissoc2)
-(define (jrec-dissoc1 coll k)
-  (if (not (jrec? coll))
-      (%r-jolt-dissoc coll k)            ; an earlier declared-field dissoc downgraded it
-      (let ((i (and (keyword? k) (jrec-field-index coll k))))
-        (if i (jrec->map-without coll k)
-            (let ((ext (jrec-ext coll)))
-              (if (jolt-nil? ext) coll
-                  (let ((ne (%r-jolt-dissoc ext k)))
-                    (make-jrec-from-existing coll #f #f
-                                (if (= 0 (jolt-count ne)) jolt-nil ne)))))))))
-;; The record's metadata stays on what dissoc answers — the record, or the map a
-;; field's removal downgrades it to — as defrecord's without does on the JVM.
-(set! jolt-dissoc (lambda (coll . ks)
-  (cond ((jrec-plain? coll) (meta-carry coll (fold-left jrec-dissoc1 coll ks)))
+;; One key's step, keeping the record's metadata on what it answers -- the
+;; record, or the map a field's removal downgrades it to -- as defrecord's
+;; without does on the JVM. ABSENT is what an absent key on a record with no
+;; extension map answers: the record itself while folding several keys (the
+;; fold copies once at the end), a jrec-copy for one key -- the new record the
+;; JVM's without builds.
+(define-syntax jrec-dissoc-rec
+  (syntax-rules ()
+    ((_ coll k absent)
+     (let ((i (and (keyword-t? k) (jrec-field-index coll k))))
+       (if i
+           (let ((m (jrec-meta coll)) (r (jrec->map-without coll k)))
+             (if (eq? m jolt-nil) r (meta-attach r m)))
+           (let ((ext (jrec-ext coll)))
+             (if (eq? ext jolt-nil)
+                 absent
+                 (let ((ne (%r-jolt-dissoc2 ext k)))
+                   (make-jrec-from-existing coll #f #f
+                                            (if (= 0 (jolt-count ne)) jolt-nil ne))))))))))
+(define (jrec-dissoc-step coll k)
+  (if (jrec? coll)
+      (jrec-dissoc-rec coll k coll)
+      (%r-jolt-dissoc2 coll k)))           ; an earlier declared-field dissoc downgraded it
+(define (jrec-dissoc1 coll k) (jrec-dissoc-rec coll k (jrec-copy coll)))
+(define (jrec-dissoc-fold coll ks)
+  (if (null? ks)
+      coll
+      (let ((r (fold-left jrec-dissoc-step coll ks)))
+        (if (eq? r coll) (jrec-copy coll) r))))
+(define (jrec-dissoc-many coll ks)
+  (cond ((jrec-plain? coll) (jrec-dissoc-fold coll ks))
         ((jrec-cl coll "without")
          => (lambda (m) (fold-left (lambda (c k) (jolt-invoke m c k)) coll ks)))
-        ((jrec? coll) (meta-carry coll (fold-left jrec-dissoc1 coll ks)))
-        (else (apply %r-jolt-dissoc coll ks)))))
+        ((jrec-record? coll) (jrec-dissoc-fold coll ks))
+        (else (jolt-dissoc-throw coll))))
+;; dissoc-override keeps jolt-dissoc's fixed arities, so a non-record receiver
+;; reaches the array-map fast path without a rest list.
+(set! jolt-dissoc (dissoc-override jrec? jrec-dissoc-many %r-jolt-dissoc))
 (set! jolt-dissoc2
   (lambda (coll k)
-    (cond ((jrec-plain? coll) (meta-carry coll (jrec-dissoc1 coll k)))
-          ((jrec-cl coll "without") => (lambda (m) (jolt-invoke m coll k)))
-          ((jrec? coll) (meta-carry coll (jrec-dissoc1 coll k)))
-          (else (%r-jolt-dissoc2 coll k)))))
+    (if (jrec? coll)
+        (let ((ifc (jrdesc-ifc-of coll)))
+          (cond ((vector-ref ifc 14) (jrec-dissoc-rec coll k (jrec-copy coll)))   ; plain record
+                ((jrec-cl coll "without") => (lambda (m) (jolt-invoke m coll k)))
+                ((vector-ref ifc 3) (jrec-dissoc1 coll k))                          ; record
+                ;; a deftype without IPersistentMap is no map: the JVM's dissoc
+                ;; casts and throws, a declared field's name or not
+                (else (jolt-dissoc-throw coll))))
+        (%r-jolt-dissoc2 coll k))))
 ;; keys/vals over a jrec read its entry seq (jolt-seq is method-first, so a
 ;; map-like deftype delegates to its Seqable; a defrecord's seq is its fields, so
 ;; the result is unchanged for records).
@@ -788,11 +841,12 @@
 
 (register-conj-arm! (lambda (coll) (jrec-cl coll "cons"))
   (lambda (coll x) (jolt-invoke (jrec-cl coll "cons") coll x)))
-;; A plain defrecord (no IPersistentCollection.cons of its own) conjs a [k v] pair
-;; or map. Guarded to skip a deftype that declares its own cons — that method wins
+;; A defrecord (no IPersistentCollection.cons of its own) conjs a [k v] pair or
+;; map. Guarded to skip a deftype that declares its own cons — that method wins
 ;; (registered above but checked after this newer arm), so the guard preserves the
 ;; deftype's collection semantics (flatland.ordered's OrderedSet conjs a scalar).
-(register-conj-arm! (lambda (coll) (and (jrec? coll) (not (jrec-plain? coll)) (not (jrec-cl coll "cons"))))
+;; A deftype with neither is no collection: conj throws, as on the JVM.
+(register-conj-arm! (lambda (coll) (and (jrec-record? coll) (not (jrec-plain? coll)) (not (jrec-cl coll "cons"))))
   jrec-plain-conj)
 ;; peek/pop on a deftype implementing IPersistentStack (data.priority-map, which
 ;; core.cache's LRU/LU caches lean on) dispatch to its methods.

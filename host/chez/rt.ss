@@ -64,6 +64,21 @@
 ;; Before everything else that locks: jolt-with-mutex is a MACRO, so it has to be
 ;; defined before any file that uses it is loaded. It depends on nothing but Chez.
 (load "host/chez/locks.ss")
+;; One expansion at a time, under a counted lock. Chez's expander writes shared
+;; state as it goes, most of all the first time code names a macro, and an
+;; expansion that another one interleaved with faulted later with an invalid
+;; memory reference. Two ways to interleave, and the lock stops both:
+;;   - a fiber preempted partway through, and another fiber on the same carrier
+;;     thread expanding: 200 fibers at the 100-tick quantum each eval-ing a
+;;     lambda that used jolt's arithmetic macros lost about half of themselves;
+;;   - two threads expanding at once: rarer, about one fiber in a thousand once
+;;     preemption was ruled out, and none with expansions serialized.
+;; Compiling and running stay parallel and preemptible; the expansion runs no
+;; user code, so nothing under the lock parks or waits on another thread.
+;; Installed here, before rt.ss starts any thread, so every thread inherits it.
+(define jolt-expand-mutex (make-mutex))
+(sa-expand-around!
+ (lambda (expansion) (jolt-with-mutex jolt-expand-mutex (expansion))))
 (load "host/chez/fx-digits.ss")
 (load "host/chez/values.ss")
 (load "host/chez/hasheq.ss")
@@ -156,6 +171,95 @@
                         (sa-foreign-procedure-blocking name args res)))))
          #'(if (eq? (sa-os-family) 'windows) win unx))))))
 
+;; (jolt-foreign-proc-collect-safe [conv] name '(arg ...) 'res) -> procedure | #f
+;; A libc call that can block: an fsync on a slow disk, a lock wait, a pipe
+;; read, and every call taking a path (open(2) of a FIFO waits for the other
+;; end, and any path call can wait on a network filesystem). Bound plain, such
+;; a call keeps its thread active for the stop-the-world collector while it
+;; waits, so a collection any other thread asks for waits with it, and every
+;; thread stops. Collect-safe is the fix, with two costs this macro pays so its
+;; callers don't have to:
+;;
+;; Nothing C reads or writes may move during the call, and Chez refuses a
+;; `string` argument outright (the copy it makes is movable). Two argument
+;; kinds stand in for the pointer types:
+;;   cstring  a string (or #f, NULL) C reads, passed as an immobile UTF-8 copy
+;;   buf      a bytevector (or #f) C reads or writes, passed as an immobile
+;;            copy that is copied back into the caller's bytevector afterwards
+;; Both copies are kept live across the call.
+;;
+;; And errno: the thread rejoins a collection in progress on its way back, and
+;; that runs libc code that can overwrite errno before io-call+errno reads it
+;; (#1529 is the same loss on the allocation path). So the call is bound
+;; __errno, which captures errno as C returns, and the value is stored back
+;; into the thread's errno before anything else runs.
+;;
+;; CONV is an optional (__varargs_after n). The Windows branch is a plain call,
+;; as jolt-foreign-proc-safe's is.
+(define (jolt-immobile-buf bv)
+  (if (bytevector? bv)
+      (let ((out (make-immobile-bytevector (bytevector-length bv))))
+        (bytevector-copy! bv 0 out 0 (bytevector-length bv))
+        out)
+      bv))
+(define (jolt-immobile-buf-back! tmp bv)
+  (when (bytevector? bv) (bytevector-copy! tmp 0 bv 0 (bytevector-length bv))))
+(define (jolt-errno-restore! e)
+  (let ((loc (and io-errno-loc (io-errno-loc))))
+    (when loc (sa-foreign-set! 'int loc 0 e))))
+(define-syntax jolt-foreign-proc-collect-safe
+  (lambda (x)
+    (define (kind a) (let ((d (syntax->datum a))) (and (memq d '(cstring buf)) d)))
+    (define (build convs name args res)
+      (with-syntax (((t ...) (generate-temporaries args))
+                    ((c ...) (generate-temporaries args))
+                    ((ct ...) (map (lambda (a) (if (kind a) #'u8* a)) args))
+                    ((conv ...) convs)
+                    (name name)
+                    (res res))
+        (with-syntax (((cv ...) (map (lambda (a t)
+                                       (case (kind a)
+                                         ((cstring) #`(sa-immobile-cstring #,t))
+                                         ((buf) #`(jolt-immobile-buf #,t))
+                                         (else t)))
+                                     args #'(t ...)))
+                      ((after ...) (let loop ((as args) (ts #'(t ...)) (cs #'(c ...)))
+                                     (if (null? as)
+                                         '()
+                                         (let ((rest (loop (cdr as) (cdr ts) (cdr cs))))
+                                           (case (kind (car as))
+                                             ((cstring) (cons #`(keep-live #,(car cs)) rest))
+                                             ((buf) (cons #`(jolt-immobile-buf-back! #,(car cs) #,(car ts)) rest))
+                                             (else rest)))))))
+          #'(if (eq? (sa-os-family) 'windows)
+                (let ((f (guard (e (#t #f))
+                           (sa-load-shared-object #f)
+                           (and (sa-foreign-entry? name)
+                                (sa-foreign-procedure-runtime name '(ct ...) 'res #f)))))
+                  (and f
+                       (lambda (t ...)
+                         (let ((c cv) ...)
+                           (let ((r (f c ...)))
+                             after ...
+                             r)))))
+                (let ((f (guard (e (#t #f))
+                           (sa-load-shared-object #f)
+                           (and (sa-foreign-entry? name)
+                                (sa-foreign-procedure-native-error
+                                 __errno (__collect_safe conv ...) name (ct ...) res)))))
+                  (and f
+                       (lambda (t ...)
+                         (let ((c cv) ...)
+                           (let-values (((r err) (f c ...)))
+                             (jolt-errno-restore! err)
+                             after ...
+                             r)))))))))
+    (syntax-case x (quote)
+      ((_ name (quote (a ...)) (quote res))
+       (build '() #'name #'(a ...) #'res))
+      ((_ conv name (quote (a ...)) (quote res))
+       (build (list #'conv) #'name #'(a ...) #'res)))))
+
 ;; --- the process's output streams ---------------------------------------------
 ;; On the JVM, System.out and System.err are PrintStreams, and a PrintStream never
 ;; throws: when the descriptor stops taking output (the reader of the pipe went
@@ -176,19 +280,44 @@
 (define jolt-c-isatty
   (and (not (eq? (sa-os-family) 'windows))
        (jolt-foreign-proc-safe "isatty" '(int) 'int)))
+;; Windows only: #(GetStdHandle GetFileType GetConsoleMode), built on first use
+;; at run time (a literal foreign-procedure is a boot relocation on Windows) and
+;; kept, since System/console asks on every call.
+(define jolt-win-std-procs-memo #f)
+(define (jolt-win-std-procs)
+  (or jolt-win-std-procs-memo
+      (begin
+        (sa-load-shared-object "kernel32.dll")
+        (let ((v (vector (sa-foreign-procedure-runtime "GetStdHandle" '(int) 'void* #f)
+                         (sa-foreign-procedure-runtime "GetFileType" '(void*) 'unsigned-32 #f)
+                         (sa-foreign-procedure-runtime "GetConsoleMode" '(void* u8*) 'int #f))))
+          (set! jolt-win-std-procs-memo v)
+          v))))
 ;; Is descriptor FD (1 or 2) a terminal? #t when it cannot tell, which keeps the
 ;; port the process started with. Windows asks the standard handle rather than
 ;; the C runtime's descriptor table, whose owner is whichever CRT answers.
 (define (jolt-std-fd-terminal? fd)
   (guard (e (#t #t))
     (if (eq? (sa-os-family) 'windows)
-        (begin
-          (sa-load-shared-object "kernel32.dll")
-          (let ((get-std (sa-foreign-procedure-runtime "GetStdHandle" '(int) 'void* #f))
-                (file-type (sa-foreign-procedure-runtime "GetFileType" '(void*) 'unsigned-32 #f)))
-            ;; FILE_TYPE_CHAR: a console, or a device such as NUL
-            (= 2 (file-type (get-std (if (= fd 1) -11 -12))))))
+        (let ((procs (jolt-win-std-procs)))
+          ;; FILE_TYPE_CHAR: a console, or a device such as NUL
+          (= 2 ((vector-ref procs 1) ((vector-ref procs 0) (if (= fd 1) -11 -12)))))
         (if jolt-c-isatty (= 1 (jolt-c-isatty fd)) #t))))
+;; Is descriptor FD (0, 1 or 2) attached to a console? Unlike
+;; jolt-std-fd-terminal? this answers #f when it cannot tell, as System/console
+;; must not hand out a Console it is unsure of. Windows asks GetConsoleMode on
+;; the standard handle: it succeeds only for a console, where GetFileType's
+;; FILE_TYPE_CHAR also takes in a device such as NUL (#1967).
+(define (jolt-std-fd-console? fd)
+  (guard (e (#t #f))
+    (if (eq? (sa-os-family) 'windows)
+        (let ((procs (jolt-win-std-procs))
+              (mode (make-bytevector 4 0)))
+          ;; no handle or INVALID_HANDLE_VALUE: GetConsoleMode fails, so #f
+          (not (= 0 ((vector-ref procs 2)
+                     ((vector-ref procs 0) (case fd ((0) -10) ((1) -11) (else -12)))
+                     mode))))
+        (and jolt-c-isatty (= 1 (jolt-c-isatty fd))))))
 ;; (jolt-swallow-io on-fail body ...): BODY's value, or (ON-FAIL) when BODY
 ;; raises an i/o error; anything else propagates. The light form of R6RS guard —
 ;; a one-shot escape rather than a full continuation — since a line written to a
@@ -396,18 +525,36 @@
 ;; thread, can make libc calls on this thread. Two mkdir races in 2,900 lost
 ;; EEXIST that way and reported ENOMEM (jolt-lang/jolt#1529). So the thread's
 ;; errno address is taken first, and the call and the read sit inside
-;; disable-interrupts, which holds off the collect request. The arguments must
-;; not be able to raise: nothing here would re-enable interrupts. Same three
+;; disable-interrupts, which holds off the collect request. The operator and
+;; operands are evaluated before interrupts go off, and a raise from the call
+;; itself (a foreign procedure refusing an argument's type) re-enables them on
+;; its way out: left disabled, nothing would collect again and the timer ticks
+;; that preempt fibers would stop. The handler is installed before the call and
+;; the errno read sits inside it, so nothing runs between the two. Same three
 ;; accessor spellings process.ss uses: Darwin/BSD, glibc/musl, then bionic.
 (define-syntax io-call+errno
   (syntax-rules ()
-    ((_ call)
-     (let ((loc (and io-errno-loc (io-errno-loc))))
-       (disable-interrupts)
-       (let* ((r call)
-              (err (if loc (sa-foreign-ref 'int loc 0) 0)))
-         (enable-interrupts)
-         (values r err))))))
+    ((_ (f arg ...))
+     (io-call+errno-run f arg ...))))
+(define-syntax io-call+errno-run
+  (lambda (x)
+    (syntax-case x ()
+      ((_ f arg ...)
+       (with-syntax (((t ...) (generate-temporaries #'(arg ...))))
+         #'(let ((fp f) (t arg) ...)
+             (let ((loc (and io-errno-loc (io-errno-loc))))
+               (disable-interrupts)
+               (call-with-values
+                 (lambda ()
+                   (with-exception-handler
+                     (lambda (c) (enable-interrupts) (raise-continuable c))
+                     (lambda ()
+                       (let* ((r (fp t ...))
+                              (err (if loc (sa-foreign-ref 'int loc 0) 0)))
+                         (values r err)))))
+                 (lambda (r err)
+                   (enable-interrupts)
+                   (values r err))))))))))
 
 ;; --- how many processors can this process use ---------------------------------
 ;; Backs jolt.host/available-processors, which Runtime.availableProcessors and
@@ -606,6 +753,49 @@
 (define jolt-heap-ceiling-bytes #f)      ; #f until installed; #f = unbounded
 (define jolt-gc-policy-installed? #f)
 (define (jolt-heap-max-bytes) jolt-heap-ceiling-bytes)
+;; Runtime.totalMemory and freeMemory (java/process.ss), on maxMemory's footing:
+;; the runtime's own memory -- the boot image and gc-boot-overhead -- left out,
+;; and freeMemory is what of that total the heap does not use. The JVM never
+;; commits past -Xmx, so totalMemory <= maxMemory there by construction. Chez
+;; takes memory from the OS in chunks of 128 segments (2MB) and returns only
+;; chunks left wholly empty, so under a ceiling of a few MB the chunks the live
+;; data straddles can add up past it: 6.4MB held for 3MB live under 4m. That
+;; slack is the allocator's, like gc-boot-overhead, and the total is capped at
+;; the ceiling as the JVM's is. Before the policy installs (source mode) only
+;; the image is known, and there is no ceiling.
+(define (jolt-heap-total-bytes)
+  (let ((t (if jolt-gc-policy-installed?
+               (gc-heap-bytes (gc-total-bytes))
+               (max 0 (- (sa-total-memory-bytes) (sa-static-memory-bytes))))))
+    (if jolt-heap-ceiling-bytes (min t jolt-heap-ceiling-bytes) t)))
+(define (jolt-heap-free-bytes)
+  (max 0 (- (jolt-heap-total-bytes)
+            (max 0 (- (sa-bytes-allocated) (sa-static-memory-bytes))))))
+;; The ceiling bounds the program's heap, not the boot image: -Xmx leaves out
+;; the JVM's code cache and metaspace, and the boot image (Chez's static
+;; generation: the compiled runtime and stdlib) is jolt's equivalent. Counting
+;; it, JOLT_MAX_HEAP=256m gave 0.8.12's programs ~196MB and 0.8.31's ~163MB,
+;; as the image grew from 60MB to 93MB, and a 96m ceiling could not hold the
+;; runtime at all. Chez's own counters include the image, so the policy
+;; compares them against GC-HEAP-LIMIT, the ceiling plus the image measured at
+;; install; what is reported (maxMemory, totalMemory, the GC log, error
+;; messages) leaves it out.
+(define gc-boot-bytes 0)
+;; What Chez holds from the OS beyond its objects when the policy installs: the
+;; segment tables, the oblist, the unfilled ends of the chunks the image loaded
+;; into (~16MB with the image at 96MB, and no collection gives it back). It is
+;; the runtime's like the image is, but sa-total-memory-bytes counts it, so a
+;; total compared with the ceiling as it stood read 16MB over a 4m one before
+;; the program allocated a byte: Runtime.totalMemory answered 21MB against a
+;; maxMemory of 4MB, and every collection under a small ceiling was forced full.
+;; gc-total-bytes leaves it out, which puts the total on the same footing as
+;; sa-bytes-allocated and gc-heap-limit.
+(define gc-boot-overhead 0)
+(define (gc-total-bytes) (max 0 (- (sa-total-memory-bytes) gc-boot-overhead)))
+(define (gc-max-total-bytes) (max 0 (- (sa-max-memory-bytes) gc-boot-overhead)))
+(define heap-ceiling-min (* 2 1024 1024))   ; the JVM's: -Xmx1m is refused, 2m starts
+(define gc-heap-limit #f)                ; ceiling + gc-boot-bytes; #f = unbounded
+(define (gc-heap-bytes b) (max 0 (- b gc-boot-bytes)))
 ;; The ceiling JOLT_MAX_HEAP asks for, else the default; #f for none.
 (define (heap-ceiling-wanted)
   (let ((env (heap-from-env)))
@@ -625,16 +815,29 @@
     ;; No collection has run yet, so the heap still holds the boot's garbage
     ;; (163MB against 62MB live): collect before refusing, or a 150m ceiling --
     ;; and the default one in a 512MB container -- reads as under the runtime.
-    (when (and ceiling (<= ceiling (sa-bytes-allocated)))
+    (set! gc-boot-bytes (sa-static-memory-bytes))
+    ;; With the boot image left out, a built program holds next to nothing at
+    ;; this point, so the live-heap check alone let a 1k ceiling start. Refuse
+    ;; under the JVM's own floor: `java -Xmx1m` is "Too small maximum heap",
+    ;; -Xmx2m starts.
+    (when (and ceiling (< ceiling heap-ceiling-min))
+      (error 'jolt
+             (string-append
+               "JOLT_MAX_HEAP is too small: asked for " (number->string ceiling)
+               " bytes, and the smallest ceiling is " (number->string heap-ceiling-min)
+               " (2m), as for -Xmx. Raise it, or JOLT_MAX_HEAP=off for no ceiling.")))
+    (when (and ceiling (<= ceiling (gc-heap-bytes (sa-bytes-allocated))))
       (sa-gc-collect))
-    (when (and ceiling (<= ceiling (sa-bytes-allocated)))
+    (when (and ceiling (<= ceiling (gc-heap-bytes (sa-bytes-allocated))))
       (error 'jolt
              (string-append
                "JOLT_MAX_HEAP is smaller than the runtime's own live heap: asked for "
                (number->string ceiling) " bytes, already using "
-               (number->string (sa-bytes-allocated))
+               (number->string (gc-heap-bytes (sa-bytes-allocated)))
                ". Give it at least twice that, or JOLT_MAX_HEAP=off for no ceiling.")))
+    (set! gc-boot-overhead (max 0 (- (sa-total-memory-bytes) (sa-bytes-allocated))))
     (set! jolt-heap-ceiling-bytes ceiling)
+    (set! gc-heap-limit (and ceiling (+ ceiling gc-boot-bytes)))
     (gc-nursery-setup! ceiling)
     (gc-overhead-setup!)
     ;; The hook itself is target-specific, so it goes through the adapter
@@ -643,7 +846,12 @@
     ;; cannot hook collection answers #f, and then jolt is unbounded as it was
     ;; before 0.8.5, with a fixed nursery — so the ceiling is forgotten rather
     ;; than reported, keeping Runtime.maxMemory honest.
-    (let ((soft (and ceiling (exact (floor (* ceiling 3/4))))))
+    (let* ((limit gc-heap-limit)
+           (soft (and ceiling (+ gc-boot-bytes (exact (floor (* ceiling 3/4)))))))
+      ;; a burst that defers collection (sa-call-deferring-collections) stops
+      ;; at the ceiling's soft limit, where the policy starts collecting
+      ;; everything
+      (when soft (sa-gc-defer-cap! soft))
       ;; a placeholder until the first collection measures it (below)
       (set! gc-live-after-full (sa-bytes-allocated))
       (set! gc-log? (jolt-env-flag? "JOLT_GC_LOG"))
@@ -661,7 +869,7 @@
                   (set! gc-full-this-time #f)
                   (set! gc-full-ms-this-time 0)
                   (gc-collect-old-when-grown! collect-full!)
-                  (when ceiling (gc-enforce-ceiling! soft ceiling collect-full!)))
+                  (when limit (gc-enforce-ceiling! soft limit collect-full!)))
                 (lambda (gc-ns elapsed-ns)
                   ;; the nursery answers for young collections only: a full one
                   ;; the policy forced in the same hook is the old generations'
@@ -669,8 +877,9 @@
                   ;; to 1GB, where a young collection cost 10x one at 256MB
                   (gc-size-nursery! (max 0 (- gc-ns (* gc-full-ms-this-time 1000000))) elapsed-ns)
                   (when gc-log? (gc-log-line gc-ns elapsed-ns))
-                  (when ceiling (gc-check-overhead! gc-ns elapsed-ns ceiling))))
-        (set! jolt-heap-ceiling-bytes #f))))
+                  (when limit (gc-check-overhead! gc-ns elapsed-ns limit))))
+        (set! jolt-heap-ceiling-bytes #f)
+        (set! gc-heap-limit #f))))
   ;; the stack limit's default is sized from the ceiling in force
   (jolt-stack-limit-heap-ceiling-changed!))
 
@@ -838,14 +1047,14 @@
     (jolt-stack-overflowing #t)
     (call/cc
       (lambda (k)
-        (jolt-ex-info-record-capture-set!
-          t (cons 'resolved (guard (e (#t '())) (jolt-continuation-recs/site k #f site))))))
+        (let ((recs (guard (e (#t '())) (jolt-continuation-recs/site k #f site))))
+          (jolt-ex-info-record-capture-set! t (cons 'resolved recs)))))
     (jolt-stack-overflowing #f)
     (jolt-throw t)))
 
 ;; The ceiling bounds the heap's TOTAL size, as -Xmx does on the JVM: the live
 ;; data, the nursery and the free memory the collector keeps
-;; (sa-total-memory-bytes, what Runtime.totalMemory answers), so totalMemory stays
+;; (gc-total-bytes, what Runtime.totalMemory answers), so totalMemory stays
 ;; under maxMemory. It bounded only the live data before, and a program near a
 ;; 4GB ceiling held 6.5GB. Three things keep the total under it:
 ;;   - the nursery is at most a quarter of the room left over the heap in use
@@ -889,7 +1098,7 @@
             ;; above (at a quarter, writ's prover -- 3.9GB live under 4GB, where
             ;; in-place collection leaves the total over from fragmentation --
             ;; forced a 3.8s full collection every 135MB and ran 764s, not 520s)
-            (and (> (sa-total-memory-bytes) hard)
+            (and (> (gc-total-bytes) hard)
                  (or (not gc-total-stuck?)
                      (> (sa-bytes-allocated)
                         (+ gc-live-after-full (quotient (max 0 (- hard gc-live-after-full)) 2))))))
@@ -904,22 +1113,35 @@
       (set! gc-full-ms-this-time (+ gc-full-ms-this-time (- (sa-real-time-ms) t0))))
     (set! gc-full-this-time 'ceiling)
     (set! gc-live-after-full (sa-bytes-allocated))
-    (set! gc-total-stuck? (> (sa-total-memory-bytes) hard))
+    (set! gc-total-stuck? (> (gc-total-bytes) hard))
     (when (> (sa-bytes-allocated) hard)
       (error 'jolt
              (string-append
                "out of memory: the heap ceiling of "
-               (number->string hard)
+               (number->string (gc-heap-bytes hard))
                " bytes was exceeded (live "
-               (number->string (sa-bytes-allocated))
+               (number->string (gc-heap-bytes (sa-bytes-allocated)))
                "). Raise or disable it with JOLT_MAX_HEAP=<n>[k|m|g] or "
                "JOLT_MAX_HEAP=off."))))
   (gc-fit-reserve! hard)
-  (let ((pressure (+ (sa-total-memory-bytes) (sa-bytes-allocated))))
+  (let ((pressure (gc-copy-peak-bytes)))
     (cond ((and (not gc-tight?) (> pressure hard))
            (set! gc-tight? #t) (sa-gc-tight! hard))
           ((and gc-tight? (< pressure (quotient (* 3 hard) 4)))
            (set! gc-tight? #f) (sa-gc-tight! #f)))))
+;; The most a copying collection can carry the heap to: the total held now plus
+;; a copy of everything the program has allocated, since no source is freed
+;; until the collection ends and survivors are at most the heap in use. The boot
+;; image is in both terms' raw readings but is never copied, so it is counted
+;; once, as in the limit. A copying collection only where this is under the
+;; limit keeps it under by construction; the bound once used the live set the
+;; last full collection measured instead of the heap in use, so a full
+;; collection for heap growth -- which comes when the heap is twice that live
+;; set -- copied ~70MB of survivors beside a 247MB total under a 287MB limit
+;; and peaked 45MB over (jolt-ldlum). Counting the image twice had hidden it:
+;; the ~96MB extra kept every collection near a ceiling in place.
+(define (gc-copy-peak-bytes) (+ (gc-total-bytes) (gc-heap-bytes (sa-bytes-allocated))))
+(define (gc-copy-may-pass? limit) (> (gc-copy-peak-bytes) limit))
 ;; --- the GC overhead limit ----------------------------------------------------
 ;; The JVM's answer to a heap that fits but only just (UseGCOverheadLimit, on by
 ;; default; G1CollectedHeap::update_gc_overhead_counter in the JDK): after each
@@ -951,7 +1173,7 @@
   (set! gc-long-el (+ (* 0.9 gc-long-el) elapsed-ns))
   (when (> gc-long-el 0) (set! gc-share-long (/ gc-long-gc gc-long-el)))
   (when gc-overhead-limit?
-    (let ((free-pct (* 100 (/ (exact->inexact (max 0 (- hard (sa-bytes-allocated)))) hard))))
+    (let ((free-pct (* 100 (/ (exact->inexact (max 0 (- hard (sa-bytes-allocated)))) (max 1 (gc-heap-bytes hard))))))
       (if (and (>= (* 100 gc-share-long) gc-time-limit) (< free-pct gc-heap-free-limit))
           (set! gc-overhead-count (+ gc-overhead-count 1))
           (set! gc-overhead-count 0))
@@ -963,17 +1185,19 @@
                  (number->string (exact (round (* 100 gc-share-long))))
                  "% of the time collecting, with "
                  (number->string (exact (round free-pct)))
-                 "% of the heap ceiling of " (number->string hard)
+                 "% of the heap ceiling of " (number->string (gc-heap-bytes hard))
                  " bytes free. Raise it with JOLT_MAX_HEAP=<n>[k|m|g], or turn the "
                  "limit off with JOLT_GC_OVERHEAD_LIMIT=off."))))))
 (define gc-tight? #f)
 (define gc-total-stuck? #f)                ; the last forced full left the total over
 ;; Keep only the free memory that fits: half the room over the heap in use, as a
-;; ratio of it, never more than Chez's own 1:1.
+;; ratio of it, never more than Chez's own 1:1. Chez applies the ratio to its
+;; nonstatic segments only, so the ratio is of the heap without the boot image:
+;; of the whole, a small ceiling beside a 96MB image kept next to nothing.
 (define (gc-fit-reserve! hard) (gc-fit-reserve-to! hard (sa-bytes-allocated)))
 (define (gc-fit-reserve-to! hard used)
-  (let ((used (max 1 used)))
-    (sa-gc-reserve-ratio! (max 0 (min 1 (/ (max 0 (- hard used)) (* 2 used)))))))
+  (sa-gc-reserve-ratio!
+    (max 0 (min 1 (/ (max 0 (- hard used)) (* 2 (max 1 (gc-heap-bytes used))))))))
 
 ;; --- the nursery ---------------------------------------------------------------
 ;; How much a program allocates between two collections (the trip threshold)
@@ -1045,6 +1269,11 @@
     (when free (set! gc-free-ratio (exact free)))
     (when ceiling (set! gc-trip-cap (min gc-trip-cap (quotient ceiling 8))))
     (set! gc-trip-cap (max gc-trip-floor gc-trip-cap))
+    ;; The first window is the floor whatever the ceiling; the first collection
+    ;; brings it down to the room the ceiling leaves (gc-size-nursery!). Startup
+    ;; itself holds more than 2MB for a moment while -e or a script's code loads,
+    ;; so a first window sized to a 2m ceiling's room collected in the middle of
+    ;; that and raised out of memory on `jolt -e nil`.
     (cond
       (pinned (set! gc-adaptive? #f)
               (sa-gc-trip-bytes! pinned))
@@ -1056,16 +1285,18 @@
 ;; below which collections cost more than they save.
 (define gc-room-min (* 1024 1024))
 (define (gc-room-cap)
-  (let ((c jolt-heap-ceiling-bytes))
+  (let ((c gc-heap-limit))
     (if c
         (max gc-room-min (quotient (max 0 (- c (sa-bytes-allocated))) 4))
         gc-trip-cap)))
 (define (gc-max-trip) (min gc-trip-cap (gc-room-cap)))
-;; The footprint bound: live * P/(100-P), within [floor, cap].
+;; The footprint bound: live * P/(100-P), within [floor, cap]. Live is the
+;; program's, without the boot image (gc-old-growth-limit says why): with it a
+;; 4MB-live program's bound was ~90MB rather than the floor.
 (define (gc-trip-limit)
   (min (gc-max-trip)
        (max gc-trip-floor
-            (quotient (* gc-live-after-full gc-free-ratio) (- 100 gc-free-ratio)))))
+            (quotient (* (gc-heap-bytes gc-live-after-full) gc-free-ratio) (- 100 gc-free-ratio)))))
 ;; Growth past the bound is a bet that a bigger window lets more die young, and
 ;; it does not always pay: a program whose working set spans the window copies
 ;; more the bigger it is (writ's prover: 10.6ms a young collection at 256MB, 105ms
@@ -1181,17 +1412,30 @@
 ;; How far the heap may grow past the live set before the older generations are
 ;; collected: garbage promoted before then stays, so work that holds nothing can
 ;; raise the footprint by up to this (jolt.host/gc-old-growth-bytes).
+;;
+;; "Live" here is the program's: the boot image (gc-boot-bytes) is in Chez's
+;; reading but is static, so no collection frees or copies any of it, and the
+;; ceiling already leaves it out. Counted, it made the allowance the image's
+;; size plus the program's live set rather than max(live, 64MB): ~90MB for a
+;; 4MB-live `jolt -e`, more for a built app with a larger image. A server whose
+;; sessions and caches outlive a few young collections -- most of them, at a
+;; health check's allocation rate -- promoted them, and they piled up dead in
+;; the oldest generation by that much before anything collected it (a 37MB-live
+;; request loop held 108MB of it, reaching 162MB). The limit is still compared
+;; against the raw reading, so the image is added back once.
 (define (gc-old-growth-limit live)
-  (max (exact (floor (* gc-old-factor live))) (+ live (* 64 1024 1024))))
+  (let ((own (gc-heap-bytes live)))
+    (+ gc-boot-bytes
+       (max (exact (floor (* gc-old-factor own))) (+ own (* 64 1024 1024))))))
 (define (gc-old-growth-bytes) (- (gc-old-growth-limit gc-live-after-full) gc-live-after-full))
 (define (gc-collect-old-when-grown! collect-full!)
   (let ((live gc-live-after-full))
     (when (> (sa-bytes-allocated) (gc-old-growth-limit live))
       (let ((t0 (sa-real-time-ms)))
-        ;; tight (in place) when a second copy of the live data would not fit
-        ;; under a heap ceiling, as for the ceiling's own collections
-        (let ((c jolt-heap-ceiling-bytes))
-          (collect-full! (and c (> (+ (sa-total-memory-bytes) live) c)
+        ;; tight (in place) when copying might not fit under a heap ceiling,
+        ;; as for the ceiling's own collections
+        (let ((c gc-heap-limit))
+          (collect-full! (and c (gc-copy-may-pass? c)
                               (max 0 (- c (sa-bytes-allocated))))))
         (let* ((t1 (sa-real-time-ms))
                (since (max 1 (- t1 gc-last-full-end-ms))))
@@ -1210,19 +1454,40 @@
 ;; it leaves,
 ;; and whether the policy collected everything
 ;; (grown: the heap passed twice the live set; ceiling: it passed the soft limit).
+;;
+;; The line goes to descriptor 2 with one write(2), not through
+;; current-error-port. This runs in the collect handler, which holds Chez's
+;; thread mutex with every other thread stopped, and the error port takes a lock
+;; of its own on each write (jolt-make-failsafe-port's mutex, or the console
+;; port's). A thread stopped inside a stderr write -- a logger, any println to
+;; *err* -- holds that lock and cannot release it until the collection ends, so
+;; the handler waited on it for good: one core spinning in the contended
+;; acquire's sched_yield, every other thread blocked, SIGTERM ignored. A web app
+;; that logged each request stopped answering within seconds under load. A
+;; complete line per write lands between other writers' lines, since the error
+;; port flushes at each newline; without a write entry the port is the fallback.
 (define gc-log? #f)
+(define gc-log-c-write
+  (or (jolt-foreign-proc-safe "write" '(int u8* size_t) 'ssize_t)
+      (jolt-foreign-proc-safe "_write" '(int u8* unsigned-32) 'int)))
+(define (gc-log-emit! line)
+  (let ((w gc-log-c-write))
+    (if w
+        (let ((bv (string->utf8 line)))
+          (guard (e (#t #f)) (w 2 bv (bytevector-length bv))))
+        (display line (current-error-port)))))
 (define (gc-log-line gc-ns elapsed-ns)
   (let ((mb (lambda (b) (quotient b (* 1024 1024)))))
-    (fprintf (current-error-port)
-             "gc: ~ams (~a% of ~ams) heap ~aMB total ~aMB peak ~aMB live-after-full ~aMB trip ~aMB~a\n"
+    (gc-log-emit!
+     (format "gc: ~ams (~a% of ~ams) heap ~aMB total ~aMB peak ~aMB live-after-full ~aMB trip ~aMB~a\n"
              (quotient gc-ns 1000000)
              (if (> elapsed-ns 0) (quotient (* 100 gc-ns) elapsed-ns) 0)
              (quotient elapsed-ns 1000000)
-             (mb (sa-bytes-allocated)) (mb (sa-total-memory-bytes)) (mb (sa-max-memory-bytes))
-             (mb gc-live-after-full) (mb (sa-gc-trip-bytes))
+             (mb (gc-heap-bytes (sa-bytes-allocated))) (mb (gc-heap-bytes (gc-total-bytes))) (mb (gc-heap-bytes (gc-max-total-bytes)))
+             (mb (gc-heap-bytes gc-live-after-full)) (mb (sa-gc-trip-bytes))
              (if gc-full-this-time
                  (format " full:~a ~ams old-x~a" gc-full-this-time gc-full-ms-this-time gc-old-factor)
-                 ""))))
+                 "")))))
 
 ;; Run THUNK with the nursery at least BYTES, the floor restored after: for a
 ;; phase known to churn before the average has seen it (the build's back end).
@@ -1484,14 +1749,28 @@
 ;; #f. A field and not a side table: it costs a store, where a table shared across
 ;; threads needed a lock and an insert (~130ns per ex-info), and it dies with the
 ;; exception -- a weak table kept every entry forever, since the captured frames
-;; hold the throwable they were capturing. The layout is image surface: images
-;; drop the capture (a continuation cannot be written) and read the v1 layout
-;; through a legacy arm (state-image.ss); the v1 uid is retired.
+;; hold the throwable they were capturing. The cause is mutable for
+;; Throwable.initCause, which sets an unset cause once (records-interop.ss), so a
+;; cause is always the field and ex-cause stays a field read. The layout is
+;; image surface: images drop the capture (a continuation cannot be written) and
+;; read the v1 and v2 layouts through a legacy arm (state-image.ss); those uids
+;; are retired.
 (define-record-type (jolt-ex-info-record make-jolt-ex-info-record* jolt-ex-info-record?)
-  (fields class-name message cause data (mutable error-offset) (mutable capture))
-  (nongenerative jolt-ex-info-record-v2))
+  (fields class-name message (mutable cause) data (mutable error-offset) (mutable capture))
+  (nongenerative jolt-ex-info-record-v3))
 (define (make-jolt-ex-info-record class-name message cause data error-offset)
   (make-jolt-ex-info-record* class-name message cause data error-offset #f))
+;; A throwable whose cause is set to nil (a constructor given nil, or
+;; initCause(nil)): the JVM tells it from no cause at all (initCause then
+;; refuses). The cause field stays nil, so every reader of the cause is
+;; unchanged, and this keyword marks the record's error-offset slot instead,
+;; which only a ParseException's int or a detail vector otherwise holds
+;; (records-interop.ss throwable-field-cause). A keyword travels in an image as
+;; itself.
+(define jolt-cause-given-nil (keyword "jolt" "cause-given-nil"))
+;; every ex-info's class name is this one string, so a test for an ExceptionInfo
+;; is an eq? (records-interop.ss throwable-field-cause, ex-cause)
+(define jolt-ex-info-class-name "clojure.lang.ExceptionInfo")
 
 ;; --- exceptions --------------------------------------------------------------
 ;; throw raises a Chez condition WRAPPING the jolt value; catch (emitted as
@@ -1549,7 +1828,8 @@
 ;; value in fibers.ss so the standalone gate can load it without rt.ss. Slot 1
 ;; was freed by R3 (jolt-230w), which moved the R1 ring/mark vregs onto the
 ;; continuation, and re-claimed by fibers.ss for park-unwinding; slot 12 held
-;; the outer site until the site slot took both roles (#1645), and is free.
+;; the outer site until the site slot took both roles (#1645); java/async.ss
+;; now keeps the callbacks a channel op owes its thread there.
 ;; The surviving slots keep their R2 numbers.
 (define jolt-vreg-site 2)        ; #&('ns/fn' . line) innermost, ('ns/fn' . line) outer, or 0
 (define jolt-vreg-catch-line 3)  ; the site at the throw a catch clause is handling
@@ -1579,6 +1859,8 @@
 ;; slot 11: java/async.ss jolt-vreg-chan-wait — (box . cell): the cell a thread
 ;;   blocked in <!! / >!! / alts!! points at the channel it waits on, so the one
 ;;   interrupt wake registered for its box can find it
+;; slot 12: java/async.ss jolt-vreg-chan-deferred — the on-caller? callbacks
+;;   this thread's channel op completed, run once it lets go of the channel
 ;; slot 13: ticks.ss jolt-vreg-ticks
 ;; slot 14: printing.ss jolt-vreg-deref-printing — the cycle check's state for
 ;;   the IDeref values this thread is printing
@@ -1623,12 +1905,46 @@
 ;; tracing added (#1645). Consumers read the THROW-TIME snapshot
 ;; (jolt-throw-sitep), and the reporter still validates it against the callsite
 ;; table before splicing: code compiled untraced (the seed) restores nothing.
-(define (jolt-site! p) (set-virtual-register! jolt-vreg-site p))
+;; SYNTAX, not a procedure: every traced tail call runs it (naive fib 30 runs it
+;; 1.35M times), and as a top-level procedure each one paid a call through the
+;; variable for a ~1ns store. The literal 2 is jolt-vreg-site, as in
+;; jolt-site-kept above, so the expansion is the bare store (run-trace-emit.ss
+;; (14) runs both against jolt-vreg-site, so the literals cannot drift from it). Only ever written in
+;; call position (the back end's sited-tail-call and the :throw case); code AOT-
+;; cached against the old procedure is in an older generation, since the runtime
+;; fingerprint hashes this file (loader.ss aot-source-fingerprint). The Gambit
+;; kernel keeps a procedure: its eval'd code cannot see unit macros (eval-fns.ss).
+(define-syntax jolt-site!
+  (syntax-rules () ((_ p) (set-virtual-register! 2 p))))
 ;; The snapshot a throw keeps: the innermost pair, else the outer pair wrapped as
 ;; an outer-site, which only the continuation walk unwraps and only as a gap
 ;; bridge: every other reader tests pair? and ignores it. The outer-site is
 ;; allocated here, at the throw, so the slot itself never allocates.
 (define-record-type outer-site (fields pair) (nongenerative jolt-outer-site-v1))
+;; A site pair whose line is relative (values.ss jolt-unit-line) carries the
+;; offset from its def's unit base, which the def registered as it loaded
+;; (jolt-register-site-base!). The snapshot keeps the pair as the constant holds
+;; it, so a throw pays no lookup; the reporter resolves it when it reads the
+;; frames (source-registry.ss jolt-continuation-recs/site, jolt-history-backtrace)
+;; against the base registered then. Without one the line cannot be told, and the
+;; site reads as none rather than a wrong one.
+(define (jolt-site-resolve-pair p)
+  (let* ((l (cdr p))
+         (l0 (if (vector? l) (vector-ref l 0) l)))
+    (if (jolt-unit-line-rel? l0)
+        (let ((b (jolt-with-mutex jolt-callsite-mu
+                   (hashtable-ref jolt-site-line-bases (car p) #f))))
+          (and b
+               (let ((n (+ b (- l0 jolt-line-rel-flag))))
+                 (cons (car p) (if (vector? l) (vector n (vector-ref l 1)) n)))))
+        p)))
+;; A snapshot (a pair, an outer-site or #f) with its line resolved.
+(define (jolt-site-resolve s)
+  (cond ((pair? s) (jolt-site-resolve-pair s))
+        ((outer-site? s)
+         (let* ((p (outer-site-pair s)) (r (jolt-site-resolve-pair p)))
+           (cond ((eq? r p) s) (r (make-outer-site r)) (else #f))))
+        (else s)))
 (define (jolt-site-snapshot)
   (let ((s (virtual-register jolt-vreg-site)))
     (cond ((box? s) (let ((p (unbox s))) (and (pair? p) p)))
@@ -1680,6 +1996,20 @@
 ;; every view holds LISTS of distinct entries; walks follow only UNAMBIGUOUS
 ;; edges and stop at the first fork, so a reconstruction can be incomplete but
 ;; never invented.
+;; One copy of each name a load-time registry keeps. A name arrives as a
+;; constant of the code registering it, and a fasl shares constants only within
+;; a top-level form, so every form calling clojure.core/str brought its own
+;; "clojure.core/str", every fn literal in malli.core its own "malli.core", and
+;; the registries kept them all: thousands of copies of the common names after a
+;; large app loads. A registry stores (jolt-shared-string s) instead, the first
+;; copy of S it was given. Names only: the table keeps every string it is
+;; handed for good.
+(define jolt-shared-strings (make-hashtable string-hash string=?))
+(define jolt-shared-strings-mu (make-mutex))
+(define (jolt-shared-string s)
+  (jolt-with-mutex jolt-shared-strings-mu
+    (or (hashtable-ref jolt-shared-strings s #f)
+        (begin (hashtable-set! jolt-shared-strings s s) s))))
 (define jolt-callsite-table (make-hashtable string-hash string=?))
 (define jolt-tail-exits (make-hashtable string-hash string=?))
 (define jolt-tail-entries (make-hashtable string-hash string=?))
@@ -1705,24 +2035,45 @@
 ;; because one registration writes up to four of them and they are never read
 ;; under it.
 (define jolt-callsite-mu (make-mutex))
-;; Membership is answered by a companion index, not by scanning the list being
-;; built. jolt-tail-entries is keyed by CALLEE, so its list is every tail site
-;; that reaches one function: (member entry cur) made registering n of them cost
-;; O(n^2). Small today — a release build emits 5 registrations — but the cost is
-;; in the number of tail sites in the program, which is not a number to leave
-;; quadratic. The stored value stays a plain list; readers are unchanged.
-(define jolt-table-seen (make-eq-hashtable))          ; tbl -> {(key . entry) -> #t}
-(define (jolt-table-seen-for tbl)
-  (or (hashtable-ref jolt-table-seen tbl #f)
-      (let ((h (make-hashtable equal-hash equal?)))
-        (hashtable-set! jolt-table-seen tbl h)
-        h)))
+;; Membership is answered without scanning a long list. jolt-tail-entries is
+;; keyed by CALLEE, so its list is every tail site that reaches one function:
+;; (member entry cur) over the whole list made registering n of them cost
+;; O(n^2). A key's list is scanned while it is short, which is nearly every key
+;; and needs no hashing beyond the one probe of TBL; once a list outgrows
+;; jolt-table-scan-max, that key gets a set of its entries (built once from the
+;; list) and membership goes through it. The old companion index held a
+;; (key . entry) pair per registration in an equal table, so every registration
+;; equal-hashed a fresh pair twice and the table rehashed as it grew, for every
+;; call site of every namespace loaded. The stored value stays a plain list;
+;; readers are unchanged. Caller holds jolt-callsite-mu.
+(define jolt-table-scan-max 16)
+(define jolt-table-key-sets (make-eq-hashtable))      ; tbl -> {key -> {entry -> #t}}
+(define (jolt-table-key-seen tbl key cur)
+  (let ((by-key (or (hashtable-ref jolt-table-key-sets tbl #f)
+                    (let ((h (make-hashtable string-hash string=?)))
+                      (hashtable-set! jolt-table-key-sets tbl h)
+                      h))))
+    (or (hashtable-ref by-key key #f)
+        (let ((h (make-hashtable equal-hash equal?)))
+          (for-each (lambda (e) (hashtable-set! h e #t)) cur)
+          (hashtable-set! by-key key h)
+          h))))
 (define (jolt-table-add! tbl key entry)
   (jolt-with-mutex jolt-callsite-mu
-    (let ((seen (jolt-table-seen-for tbl)) (k (cons key entry)))
-      (unless (hashtable-ref seen k #f)
-        (hashtable-set! seen k #t)
-        (hashtable-set! tbl key (cons entry (hashtable-ref tbl key '())))))))
+    ;; one probe for the read and the write. A new key's cell holds '() until
+    ;; the set-cdr! below, which an unlocked reader takes as unregistered, as it
+    ;; did before the insert.
+    (let* ((cell (hashtable-cell tbl key '()))
+           (cur (cdr cell)))
+      (let scan ((l cur) (n 0))
+        (cond ((null? l) (set-cdr! cell (cons entry cur)))
+              ((equal? (car l) entry) (void))
+              ((fx<? n jolt-table-scan-max) (scan (cdr l) (fx+ n 1)))
+              (else
+               (let ((seen (jolt-table-key-seen tbl key cur)))
+                 (unless (hashtable-ref seen entry #f)
+                   (hashtable-set! seen entry #t)
+                   (set-cdr! cell (cons entry cur))))))))))
 ;; A TAIL call whose callee is dynamic (a fn value, a keyword, a collection) has
 ;; no callee to name, so the emitter registers it as "?" and it lands only here:
 ;; fqn -> (line …). Nothing walks through it. It answers one question, whether a
@@ -1730,7 +2081,18 @@
 ;; (source-registry jolt-site-exited?), which a dynamic tail call answers the
 ;; same way a static one does.
 (define jolt-dynamic-tail-lines (make-hashtable string-hash string=?))
-(define (jolt-register-callsite! fqn line callee tail?)
+;; The base a def's unit loaded at, for each site name whose constants carry
+;; relative lines (values.ss jolt-unit-line): the def registers it as it loads,
+;; and the reporter resolves those lines against it (jolt-site-resolve).
+(define jolt-site-line-bases (make-hashtable string-hash string=?))
+(define (jolt-register-site-base! fqn)
+  (jolt-with-mutex jolt-callsite-mu
+    (hashtable-set! jolt-site-line-bases fqn (or (jolt-unit-line-base) 0)))
+  jolt-nil)
+(define (jolt-register-callsite! fqn0 line0 callee0 tail?)
+  (define line (jolt-unit-line line0))
+  (define fqn (jolt-shared-string fqn0))
+  (define callee (jolt-shared-string callee0))
   (if (string=? callee "?")
       (jolt-table-add! jolt-dynamic-tail-lines fqn line)
       (begin
@@ -1841,6 +2203,14 @@
 (define jolt-debug-locals-on? #f)
 (define (jolt-debug-locals-set! on?) (set! jolt-debug-locals-on? (and on? #t)))
 (define (jolt-debug-locals-instrumenting?) jolt-debug-locals-on?)
+;; ...and whether it keeps its frames only (:frames, backend set-keep-frames!).
+(define jolt-keep-frames-on? #f)
+(define (jolt-keep-frames-set! on?) (set! jolt-keep-frames-on? (and on? #t)))
+(define (jolt-keep-frames-instrumenting?) jolt-keep-frames-on?)
+;; Code compiled now keeps every caller's frame, as code in the AOT cache, the
+;; form cache or a deferred compile does not: :debug or :frames. The loader
+;; compiles from source while it holds.
+(define (jolt-frames-instrumenting?) (or jolt-debug-locals-on? jolt-keep-frames-on?))
 
 (define (jolt-throw v)
   ;; The throw takes its own capture for the per-thread slots the uncaught-error
@@ -1968,7 +2338,7 @@
 ;; ex-data is nil.
 (define (jolt-ex-info msg data . more)
   (jolt-capture-throwable!
-    (make-jolt-ex-info-record "clojure.lang.ExceptionInfo" msg
+    (make-jolt-ex-info-record jolt-ex-info-class-name msg
                               (if (null? more) jolt-nil (car more))
                               (if (jolt-nil? data) empty-pmap data) 0)))
 ;; A host-constructed throwable (RuntimeException. etc.): a jolt-ex-info-record
@@ -1984,6 +2354,11 @@
     (jolt-ex-info-record-error-offset-set! t detail)
     t))
 
+;; ...and one constructed with a nil cause GIVEN, marked as set
+;; (jolt-cause-given-nil) in the one allocation.
+(define (jolt-host-throwable/nil-cause class-name msg)
+  (jolt-capture-throwable!
+    (make-jolt-ex-info-record class-name msg jolt-nil jolt-nil jolt-cause-given-nil)))
 (define (jolt-host-throwable class-name msg . more)
   (jolt-capture-throwable!
     (make-jolt-ex-info-record class-name msg
@@ -2017,6 +2392,13 @@
       (else (jvm-throwable-fqn-fallback sym)))))
 (define (throw-jvm type msg)
   (jolt-throw (jolt-host-throwable (jvm-throwable-fqn type) msg)))
+;; A nil where a JDK method takes an array buffer (byte[], char[]): the
+;; NullPointerException its first read of the length raises, NAME being the
+;; JDK's parameter name. One seam for every buffer converter, so none of them
+;; renders nil as an empty buffer or reports it as the wrong type.
+(define (throw-null-array name)
+  (throw-jvm 'NullPointerException
+             (string-append "Cannot read the array length because \"" name "\" is null")))
 
 ;; --- host interop ------------------------------------------------------------
 ;; (.method target arg*) with method in backend supported-host-methods
@@ -2062,6 +2444,11 @@
   (fields ns name (mutable root) (mutable defined?) (mutable meta) (mutable macro?)
           (mutable dyn-bound?) (mutable dynamic?))
   (nongenerative var-cell-v5))
+(jolt-var-value-install! var-cell?
+                         (lambda (a b) (and (string=? (var-cell-ns a) (var-cell-ns b))
+                                            (string=? (var-cell-name a) (var-cell-name b))))
+                         (make-var-cell "jolt.probe" "a" #f #f #f #f #f #f)
+                         (make-var-cell "jolt.probe" "b" #f #f #f #f #f #f))
 (define var-table (make-hashtable string-hash string=?))
 (define var-table-mu (make-mutex))
 ;; var-table-mu covers EVERY mutation of var-table and of ns-has-vars-set below
@@ -2119,6 +2506,11 @@
 ;; a LOCKED snapshot of one namespace's cells (like var-table-cells, the lock
 ;; covers only the snapshot — callers iterate outside it).
 (define (ns-cells-list ns)
+  ;; code that loads on demand may own vars here before it has run (a lazy
+  ;; namespace unit, a lazy host file): load it first, so refer, ns-publics and
+  ;; ns-interns see what an eager boot would (var-table-miss-hook, below; no lock
+  ;; held here)
+  (when var-table-miss-hook (var-table-miss-hook ns #f))
   (jolt-with-mutex var-table-mu
     (let ((b (hashtable-ref ns-cells-index ns #f)))
       (if b (vector->list (hashtable-values b)) '()))))
@@ -2131,9 +2523,30 @@
     (hashtable-clear! ns-cells-index)
     (vector-for-each ns-cells-add! (hashtable-values var-table))))
 
+;; Code that loads on demand has no vars until it does: a namespace unit (ns.ss
+;; register-lazy-ns-unit!) or a lazy host file that defines vars (lazy-shims.ss,
+;; jolt.host/json-parse-string), so a var looked up or interned with no cell asks
+;; first. #f until one registers, so a runtime with none tests one variable per
+;; miss. Called with no lock held.
+(define var-table-miss-hook #f)
+;; F: (ns "ns/name") -> true when it loaded something, so the miss looks again;
+;; (ns #f) is a listing of NS (ns-cells-list), which wants every var there.
+;; Hooks chain, newest first: a miss stops at the first that loads, a listing
+;; asks them all.
+(define (add-var-table-miss-hook! f)
+  (let ((prev var-table-miss-hook))
+    (set! var-table-miss-hook
+          (if prev
+              (lambda (ns k) (if k (or (f ns k) (prev ns k)) (begin (f ns k) (prev ns k))))
+              f))))
+(define (var-table-miss! ns k)
+  (and var-table-miss-hook
+       (var-table-miss-hook ns k)
+       (hashtable-ref var-table k #f)))
 (define (jolt-var ns name)
   (let ((k (string-append ns "/" name)))
     (or (hashtable-ref var-table k #f)
+        (var-table-miss! ns k)
         (jolt-with-mutex var-table-mu
           (or (hashtable-ref var-table k #f)
               (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f)))
@@ -2158,7 +2571,10 @@
     (let-values (((ks vs) (hashtable-entries var-table))) (cons ks vs))))
 ;; non-creating lookup (resolve / find-var / ns-unmap): #f when absent, so a
 ;; probe never interns an empty cell.
-(define (var-cell-lookup ns name) (hashtable-ref var-table (string-append ns "/" name) #f))
+(define (var-cell-lookup ns name)
+  (let ((k (string-append ns "/" name)))
+    (or (hashtable-ref var-table k #f)
+        (var-table-miss! ns k))))
 
 ;; Where the source a position NAMES can be opened. A namespace loaded off a
 ;; root is named by its classpath name ("mylib/where.clj", reader.ss
@@ -2319,8 +2735,44 @@
 ;; not splice the old body. #f until then, so a root write pays one test.
 (define var-root-write-hook #f)
 (define (set-var-root-write-hook! f) (set! var-root-write-hook f))
+;; Bumped when what a symbol in already-compiled source would expand or resolve
+;; to changes: a macro's expander is replaced, a name is unmapped, a refer
+;; points a name at another var or a def replaces one, a protocol or a type is
+;; defined again. The JVM expands and resolves a form once, when it compiles
+;; it, so a later recompile from the stored source (the runtime specializer,
+;; specialize.ss spec-owner-reg; Tier-0's tier-up, interp.ss t0-tierup!) is
+;; only faithful while this has not moved since the source was registered.
+;;
+;; Two counters. This one moves for what reaches every namespace: a macro, a
+;; protocol, a type, a namespace removed. A refer, an unmap, or a def taking a
+;; name over from a refer changes what the name means in ONE namespace, and
+;; moves only that namespace's (jolt-ns-resolve-bump!), so the sites of every
+;; other namespace stay faithful. A site keeps jolt-resolve-epoch-in its own
+;; namespace: the sum of both, which, as neither ever goes down, is the same
+;; only while neither has moved.
+(define jolt-resolve-epoch 0)
+(define (jolt-resolve-epoch-bump!) (set! jolt-resolve-epoch (fx+ jolt-resolve-epoch 1)))
+(define jolt-ns-epochs (make-hashtable string-hash string=?))
+(define jolt-ns-epochs-mu (make-mutex))
+(define (jolt-ns-epoch-box ns)
+  (or (hashtable-ref jolt-ns-epochs ns #f)
+      (jolt-with-mutex jolt-ns-epochs-mu
+        (or (hashtable-ref jolt-ns-epochs ns #f)
+            (let ((b (box 0)))
+              (hashtable-set! jolt-ns-epochs ns b)
+              b)))))
+(define (jolt-ns-resolve-bump! ns)
+  (if (string? ns)
+      (let ((b (jolt-ns-epoch-box ns)))
+        (jolt-with-mutex jolt-ns-epochs-mu (set-box! b (fx+ (unbox b) 1))))
+      (jolt-resolve-epoch-bump!)))
+(define (jolt-resolve-epoch-in ns)
+  (if (string? ns)
+      (fx+ jolt-resolve-epoch (unbox (jolt-ns-epoch-box ns)))
+      jolt-resolve-epoch))
 (define (var-root-set! c v)
   (when var-root-write-hook (var-root-write-hook c))
+  (when (and (var-cell-macro? c) (procedure? (var-cell-root c))) (jolt-resolve-epoch-bump!))
   (let ((l (hashtable-ref var-linked-tbl c #f)))
     (if l
         ;; The cell and the binding are ONE value, so the two writes are one
@@ -2330,7 +2782,10 @@
         ;; row 14 reads the pair under the same mutex.
         (jolt-with-mutex var-linked-mu
           (var-cell-root-set! c v)
-          ((cdr l) v))
+          ;; a built app's def registers no setter (build.ss
+          ;; bld-drop-linked-setter): its binding is a top-level one
+          (let ((set (cdr l)))
+            (if set (set v) (sa-top-level-set! (car l) v))))
         (var-cell-root-set! c v))))
 ;; The jv$ symbol a linked var is bound under, or #f. jolt.host/seed-callable?
 ;; answers it so an app's direct call site applies the binding itself (the back end's
@@ -2340,6 +2795,7 @@
     (and l (car l))))
 ;; The linked def: bind the var as def-var-with-meta! / def-var-plain! would (M
 ;; is the declared meta or #f), then record SYM and SETTER against the cell.
+;; SETTER is #f when SYM is bound at top level, as a `jolt build` app's defs are.
 (define (def-var-linked! ns name sym v setter m)
   (let ((c (if m (def-var-with-meta! ns name v m) (def-var-plain! ns name v))))
     (jolt-with-mutex var-linked-mu
@@ -2438,7 +2894,31 @@
 ;; being walked. First writer wins, so a re-definition keeps the first stamp:
 ;; the var is ONE var from its first def, and only its root changes (the value
 ;; divergence is the redefined-set's splice concern, rt.ss def-var!).
+;; file -> ns -> name -> ordinal. Nested rather than one table on a joined
+;; "file\x1;ns/name" key: that key was built for every def of every file loaded,
+;; and its path prefix made it a few hundred bytes (four per character), so a
+;; large program allocated and kept megabytes of keys for stamps a build reads
+;; and nothing else does. FILE #f files under "*". All access under var-table-mu.
 (define var-def-ordinals (make-hashtable string-hash string=?))
+;; the last file's ns table: a load stamps its defs one file at a time, under
+;; the same path object, so most stamps skip the probe on the path
+(define var-def-ordinals-last (cons #f #f))
+(define (var-def-ordinals-of-file/locked file create?)
+  (let ((f (or file "*")) (last var-def-ordinals-last))
+    (if (eq? (car last) f)
+        (cdr last)
+        (let ((t (or (hashtable-ref var-def-ordinals f #f)
+                     (and create?
+                          (let ((t (make-hashtable string-hash string=?)))
+                            (hashtable-set! var-def-ordinals f t)
+                            t)))))
+          (when t (set! var-def-ordinals-last (cons f t)))
+          t))))
+(define (var-def-ordinal-ref/locked file ns name)
+  (let ((by-ns (var-def-ordinals-of-file/locked file #f)))
+    (and by-ns
+         (let ((by-name (hashtable-ref by-ns ns #f)))
+           (and by-name (hashtable-ref by-name name #f))))))
 ;; reader.ss loads at rt.ss's END (rt.ss:~1995) but rt.ss's own def-var! calls
 ;; fire before it does — resolve the parameter late (sa-baked-global: a guarded
 ;; top-level lookup, the scheme-adapter's portable form), treating its absence
@@ -2451,8 +2931,6 @@
 ;; can be backed by more than one file on the roots (a vendored copy and an m2
 ;; cache copy of grenadine.expander, with different form layouts), and a stamp
 ;; from one layout must not gate another's analysis.
-(define (var-def-ordinal-key file ns name)
-  (string-append (or file "*") "\x1;" ns "/" name))
 ;; The AOT cache records the stamps a source load of one file makes, so a later
 ;; load of the cached artifact can replay them (loader.ss aot-compile-and-cache /
 ;; aot-replay-def-ordinals!): a build's pass 1 may then load from the cache and
@@ -2460,13 +2938,17 @@
 ;; (ns name ord) for stamps against FILE.
 (define jolt-def-ordinal-sink (make-parameter #f))
 (define (var-def-ordinal-stamp1! file ns name ord)
-  (let ((k (var-def-ordinal-key file ns name))
-        (sink (jolt-def-ordinal-sink)))
+  (let ((sink (jolt-def-ordinal-sink)))
     (when (and sink (equal? file (vector-ref sink 0)))
       (vector-set! sink 1 (cons (list ns name ord) (vector-ref sink 1))))
     (jolt-with-mutex var-table-mu
-      (unless (hashtable-contains? var-def-ordinals k)
-        (hashtable-set! var-def-ordinals k ord)))))
+      (let* ((by-ns (var-def-ordinals-of-file/locked file #t))
+             (by-name (or (hashtable-ref by-ns ns #f)
+                          (let ((t (make-hashtable string-hash string=?)))
+                            (hashtable-set! by-ns ns t)
+                            t)))
+             (cell (hashtable-cell by-name name #f)))
+        (unless (cdr cell) (set-cdr! cell ord))))))
 ;; Stamp this def against every load frame it is visible from (jolt-load-frames
 ;; below): its own file at its own form, and — for a file pulled in by `load`
 ;; from INSIDE another file's form, the multi-file namespace shape
@@ -2508,8 +2990,7 @@
 ;; itself): visible from every form, as it would have been in-order.
 (define (var-def-ordinal ns name)
   (jolt-with-mutex var-table-mu
-    (or (hashtable-ref var-def-ordinals
-         (var-def-ordinal-key (jolt-ordinal-source-file) ns name) #f)
+    (or (var-def-ordinal-ref/locked (jolt-ordinal-source-file) ns name)
         0)))
 ;; Two clocks, deliberately separate parameters:
 ;;   jolt-load-frames — the loader's stack of files being loaded, innermost
@@ -2543,11 +3024,9 @@
     (or (null? frames)
         (jolt-with-mutex var-table-mu
           (let ((stamped? (lambda (file)
-                            (hashtable-contains? var-def-ordinals
-                              (var-def-ordinal-key file ns name)))))
+                            (and (var-def-ordinal-ref/locked file ns name) #t))))
             (for-all (lambda (fr)
-                       (let ((s (hashtable-ref var-def-ordinals
-                                  (var-def-ordinal-key (vector-ref fr 0) ns name) #f))
+                       (let ((s (var-def-ordinal-ref/locked (vector-ref fr 0) ns name))
                              (ord (vector-ref fr 1)))
                          (if (and s (not (fx=? s ord)))
                              (fx<? s ord)
@@ -2621,6 +3100,9 @@
 (def-var! "jolt.host" "bytes-allocated"      (lambda () (sa-bytes-allocated)))
 (def-var! "jolt.host" "current-memory-bytes" (lambda () (sa-total-memory-bytes)))
 (def-var! "jolt.host" "maximum-memory-bytes" (lambda () (sa-max-memory-bytes)))
+;; The boot image's share of all three, which the heap ceiling and
+;; Runtime.totalMemory leave out (gc-heap-limit).
+(def-var! "jolt.host" "static-memory-bytes" (lambda () (sa-static-memory-bytes)))
 ;; Start the peak over from now, so the growth of one stretch of work reads as
 ;; maximum minus the total at the reset; and the collector's trip threshold,
 ;; which bounds how far work that holds nothing can raise the footprint.
@@ -2675,25 +3157,206 @@
 (define jolt-kw-var-ns (keyword #f "ns"))
 (define jolt-kw-var-name (keyword #f "name"))
 (define jolt-kw-var-macro (keyword #f "macro"))
-(define (def-var-with-meta! ns name v m)
+;; A def's :line under a unit base is relative (values.ss jolt-unit-line),
+;; resolved here as the def loads.
+(define jolt-meta-kw-line (keyword #f "line"))
+(define (jolt-meta-unit-line m)
+  (if (and (jolt-unit-line-base) (pmap? m))
+      (let ((l (jolt-get m jolt-meta-kw-line jolt-nil)))
+        (if (jolt-unit-line-rel? l) (jolt-assoc1 m jolt-meta-kw-line (jolt-unit-line l)) m))
+      m))
+;; A def's :file, one string per file rather than one per def: each def's
+;; metadata map is a constant of its own top-level form (jolt-shared-string).
+(define jolt-meta-kw-file (keyword #f "file"))
+(define (jolt-meta-shared-file m)
+  (if (pmap? m)
+      (let ((f (jolt-get m jolt-meta-kw-file jolt-nil)))
+        (if (string? f)
+            (let ((g (jolt-shared-string f)))
+              (if (eq? f g) m (jolt-assoc1 m jolt-meta-kw-file g)))
+            m))
+      m))
+(define (def-var-with-meta! ns name v m0)
+  (define m (jolt-meta-shared-file (jolt-meta-unit-line m0)))
   (let ((c (def-var! ns name v)))
     (var-cell-meta-set! c m)
     (var-cell-dynamic?-set! c (var-meta-dynamic? m))
     c))
 ;; Does this DECLARED metadata map ask for a dynamic var? Only a def consults it
 ;; — see def-var! on why the flag is not read back out of the metadata later.
+(define kw-dynamic (keyword #f "dynamic"))
 (define (var-meta-dynamic? m)
   (and m (not (jolt-nil? m))
-       (jolt-truthy? (jolt-get m (keyword #f "dynamic")))))
+       (jolt-truthy? (jolt-get m kw-dynamic))))
 ;; A runtime-defined DYNAMIC var (the *earmuffed* core vars): tagged :dynamic so
 ;; push-thread-bindings accepts it — with no meta entry a var is non-dynamic and
 ;; binding throws, like the JVM.
 (define (def-dynvar! ns name v)
   (def-var-with-meta! ns name v
     (jolt-hash-map (keyword #f "dynamic") #t)))
+;; --- a top-level fn def compiled on its first call ---------------------------
+;; Most of what a cold load compiles is never called in that run, and the Chez
+;; compile is most of a cold load's time. So with defer-fns? on (session.clj) the
+;; emitter marks the init of a fn def at the root of a top-level form, inside the
+;; scope that binds its hoisted constants (lambda.clj emit-def-fn-init):
+;;   (let (CONSTANTS…) (jolt-deferrable-fn MASK VFIXED (NAME…) BODY))
+;; Compiled as a file — the AOT cache's .so, clojure.core/compile — the mark is
+;; BODY, by the macro below, and the code is what it always was. Evaluated in
+;; process, jolt-eval-top-form first rewrites the mark into a call that makes a
+;; stand-in from the constants' values, so the constants are evaluated as the def
+;; loads, exactly as before, and only compiling (lambda (NAME…) BODY) waits for
+;; the stand-in's first call.
+;;
+;; The stand-in is a Chez arity wrapper, and it is what the var holds for good:
+;; a fresh object like any fn a def makes, whose arity mask is MASK and which is
+;; registered as variadic with VFIXED, so jolt-apply and an arity check see what
+;; the compiled fn will be. Its first call points it at the compiled procedure,
+;; and from then on a call through it costs one jump. The frames are the compiled
+;; procedure's own, so a backtrace reads the same either way.
+(define-syntax jolt-deferrable-fn
+  (syntax-rules () ((_ mask vfixed (name ...) body) body)))
+
+;; One marked site, lifted out of the form by the walk: its arity facts, the
+;; code to compile, (lambda (NAME…) BODY), kept as read, and CACHE: #f, or
+;; (TRACED? . NAME) when the form came through the per-form compile cache
+;; (loader.ss jolt-form-cache-run binds dfi-cache-key), so the body's compile
+;; can be stored and found again under its own text.
+(define-record-type deferred-code
+  (fields mask vfixed form cache)
+  (nongenerative jolt-deferred-code-v2))
+(define dfi-cache-key (make-thread-parameter #f))
+;; How a stand-in's body is compiled: FORM evaluated; the per-form cache
+;; (loader.ss) installs one that stores and reuses the compiled body.
+(define jolt-deferred-compile
+  (lambda (code) (eval (deferred-code-form code) (interaction-environment))))
+(define (jolt-deferred-compile-install! f) (set! jolt-deferred-compile f))
+;; A stand-in's state: its CODE until compiled (#f after), and ARGS, the values
+;; of NAME… as the def bound them. The mutex orders the install against a reader
+;; on another thread; nothing is compiled under it.
+(define-record-type deferred-fn
+  (fields (mutable code) args)
+  (nongenerative jolt-deferred-fn-v2))
+(define deferred-fn-mutex (make-mutex))
+
+(define (jolt-make-deferred-fn code args)
+  (let ((vfixed (deferred-code-vfixed code)))
+    (letrec ((w (make-arity-wrapper-procedure
+                 (lambda xs (apply (deferred-fn-force! w) xs))
+                 (deferred-code-mask code)
+                 (make-deferred-fn code args))))
+      (when vfixed (jolt-register-variadic! vfixed w))
+      w)))
+
+;; Compile W's code, apply it to W's args, and point W at the procedure that
+;; makes, unless another thread got there first; answers the procedure. Two
+;; threads making the first call at once may both compile it, and the first to
+;; install wins: the other's procedure is dropped before anything has called it.
+;; deferred-fn-mutex guards only the read and the install, never the compile.
+;; Compiled uninstrumented, as the def would have been when it loaded — nothing
+;; is deferred while jolt.profile instruments (jolt-eval-top-form).
+(define (deferred-fn-force! w)
+  (let* ((d (wrapper-procedure-data w))
+         (code (jolt-with-mutex deferred-fn-mutex (deferred-fn-code d))))
+    (when code
+      (let* ((mk (parameterize ((compile-profile #f))
+                   (jolt-deferred-compile code)))
+             (p (apply mk (deferred-fn-args d))))
+        (deferred-fn-check code p)
+        (jolt-with-mutex deferred-fn-mutex
+          (when (deferred-fn-code d)
+            (set-wrapper-procedure-procedure! w p)
+            (deferred-fn-code-set! d #f)))))
+    (jolt-with-mutex deferred-fn-mutex (wrapper-procedure-procedure w))))
+
+;; The procedure whose code a fn value runs: a stand-in's compiled body —
+;; compiling it now if nothing has called it yet — and any other procedure
+;; itself. What looks INSIDE a procedure (the sa-procedure-* seam in
+;; scheme-adapter-runtime.ss: its code name, its captures) looks at this, so it
+;; sees what the eagerly compiled def would have shown. Other arity wrappers
+;; (java/host-static.ss) are answered as they are.
+(define (jolt-procedure-body p)
+  (if (and (wrapper-procedure? p) (deferred-fn? (wrapper-procedure-data p)))
+      (deferred-fn-force! p)
+      p))
+
+;; The stand-in promised MASK and VFIXED before the procedure existed; a compiled
+;; procedure that answers otherwise means the emitter's arity facts
+;; (lambda.clj fn-arity-mask) no longer describe what it emits.
+(define (deferred-fn-check code p)
+  (unless (and (= (procedure-arity-mask p) (deferred-code-mask code))
+               (eqv? (variadic-fixed-arity-of p) (deferred-code-vfixed code)))
+    (error 'jolt-deferrable-fn "compiled fn disagrees with its emitted arity"
+           (list (deferred-code-mask code) (deferred-code-vfixed code))
+           (list (procedure-arity-mask p) (variadic-fixed-arity-of p)))))
+
+;; Run FORM, a datum read from the text of one emitted top-level form
+;; (annotated or not).
+;;
+;; Each (jolt-deferrable-fn MASK VFIXED (NAME…) BODY) in it is first replaced by
+;; (jolt-make-deferred-fn 'CODE (list NAME…)). BODY is kept as read, annotations
+;; and all, so the code it compiles to carries the same source objects the eager
+;; compile would have; CODE is a record so that quoting it strips nothing. The
+;; emitter marks only the init of a form's root def, so the walk stops at a
+;; lambda or a quote, and it rewrites in place.
+;;
+;; What is left runs once and is dropped, so native code for it pays back only
+;; when it holds something that outlives the form or repeats inside it: a
+;; lambda, whose closure the form makes and keeps, or a loop, which the back end
+;; always writes as a named let. A form holding either is compiled, as every
+;; form used to be. Any other is def and registration glue --
+;; a def-var! of a stand-in, a metadata map, a protocol's method table -- and
+;; goes to Chez's interpreter: the same expander and the same result, without
+;; the compiler's back end, which cost more than everything such a form does.
+;;
+;; Nothing is deferred or interpreted while jolt.profile or the locals debugger
+;; instruments: that code is compiled as it loads, under the instrumentation it
+;; loaded under.
+(define (jolt-eval-top-form form)
+  (if (or (sa-profile-instrumenting?) (jolt-frames-instrumenting?))
+      (eval form (interaction-environment))
+      (let-values (((form compile?) (jolt-prepare-top-form form)))
+        (if compile?
+            (eval form (interaction-environment))
+            (interpret form (interaction-environment))))))
+;; FORM with its deferral marks rewritten, in place, and whether what is left
+;; holds a lambda or a loop. FORM may carry annotations (the traced read) or not.
+(define (jolt-prepare-top-form form)
+  (let* ((compile? (box #f))
+         (form (dfi-walk form compile?)))
+    (values form (unbox compile?))))
+(define (dfi-strip x) (if (annotation? x) (annotation-expression x) x))
+;; a named let: (let NAME (BINDING…) BODY…)
+(define (dfi-named-let? e)
+  (and (pair? (cdr e)) (symbol? (dfi-strip (cadr e)))))
+(define (dfi-walk x compile?)
+  (let ((e (dfi-strip x)))
+    (if (pair? e)
+        (let ((h (dfi-strip (car e))))
+          (cond
+            ((eq? h 'quote) x)
+            ((memq h '(lambda case-lambda)) (set-box! compile? #t) x)
+            ((and (eq? h 'jolt-deferrable-fn) (list? e) (fx= (length e) 5))
+             (let ((names (map dfi-strip (dfi-strip (cadddr e)))))
+               (list 'jolt-make-deferred-fn
+                     (list 'quote (make-deferred-code
+                                   (dfi-strip (cadr e)) (dfi-strip (caddr e))
+                                   (list 'lambda names (car (cddddr e)))
+                                   (dfi-cache-key)))
+                     (cons 'list names))))
+            (else
+             (when (and (eq? h 'let) (dfi-named-let? e))
+               (set-box! compile? #t))
+             (let loop ((p e))
+               (when (pair? p)
+                 (set-car! p (dfi-walk (car p) compile?))
+                 (loop (cdr p))))
+             x)))
+        x)))
+
 ;; Attach meta to an already-interned var (the declare/no-init emission path:
 ;; (def ^:dynamic *x*) must be bindable before its root is set).
-(define (set-var-meta! ns name m)
+(define (set-var-meta! ns name m0)
+  (define m (jolt-meta-shared-file (jolt-meta-unit-line m0)))
   (let ((c (jolt-var ns name)))
     (var-cell-meta-set! c m)
     (var-cell-dynamic?-set! c (var-meta-dynamic? m))))
@@ -2956,10 +3619,11 @@
                                (jolt-object-content x))))))
          (cls (and (string? cls) cls))
          (hex (and cls (or hex (jolt-identity-hex x))))
-         ;; an array's class name is quoted, as Clojure's print-method writes it
+         ;; an array's class name goes through print-method, as Clojure's
+         ;; print-object writes it, so it is quoted only when printing readably
          (array? (and hex (fx>? (string-length cls) 0) (char=? (string-ref cls 0) #\[)))
          (content (if (and array? (not (string? content))) (string-append cls "@" hex) content))
-         (cls* (and hex (if array? (string-append "\"" cls "\"") cls))))
+         (cls* (and hex (if (and array? readable? (jolt-pr-readable?)) (string-append "\"" cls "\"") cls))))
     ;; each form is one string-append: building the #object[cls 0xhex head first
     ;; and appending to it copied it twice
     (cond ((not hex) (format "~a" x))
@@ -3047,6 +3711,13 @@
 ;; clock (as the JVM does) mixed with pid and thread id so two threads starting
 ;; inside the same nanosecond still diverge, and a counter so that even a
 ;; coarse clock cannot hand out one seed twice.
+;;
+;; The flag holds the id of the thread that seeded, not #t: a forked thread
+;; inherits a thread parameter's value AND Chez copies the parent's random state
+;; into it, so a #t flag made every thread forked after its parent drew replay
+;; the parent's stream from the same point, all of them alike. A thread id is
+;; unique among live threads, and the parent is alive while it forks, so an
+;; inherited id never names the child.
 (define random-seeded? (make-thread-parameter #f))
 (define random-seed-counter 0)
 (define random-seed-mutex (make-mutex))
@@ -3063,11 +3734,11 @@
                            (* 2246822519 n))))
     ;; random-seed's domain is 1 .. 2^32-1
     (random-seed (+ 1 (modulo mix 4294967294)))
-    (random-seeded? #t)))
+    (random-seeded? (get-thread-id))))
 
 ;; Every jolt-level draw goes through this, never `random` directly.
 (define (jolt-random n)
-  (unless (random-seeded?) (seed-random!))
+  (unless (eqv? (random-seeded?) (get-thread-id)) (seed-random!))
   (random n))
 
 ;; --- OS entropy ---------------------------------------------------------------
@@ -3078,16 +3749,48 @@
 ;; and password-reset links, where guessable means forgeable. The bytes behind a
 ;; UUID therefore come from the OS, not from any seeded PRNG.
 ;;
-;; Resolved lazily on first use and cached, never at load time: in a built binary
-;; top-level forms run during heap build, so a port opened there would be baked
-;; into the image and be a stale descriptor — shared by every process started
-;; from it — by the time anything drew from it.
-(define entropy-source 'unset)      ; 'unset | #f | input port (posix) | procedure (windows)
+;; Resolved lazily on first use and cached per process (keyed by get-process-id),
+;; never at load time: in a built binary top-level forms run during heap build,
+;; so a descriptor or buffered bytes from build time would be stale or shared
+;; across every process started from the image.
+;;
+;; Each thread keeps a private 4 KiB CSPRNG refill buffer keyed by both
+;; get-thread-id (child threads inherit Chez thread-parameters) and
+;; get-process-id (guards heap images and POSIX fork). Fibers on one carrier
+;; share get-thread-id and entropy-buf-param, so fast-path draws run with
+;; interrupts disabled (preventing timer preemption mid-draw), while refills
+;; fill a fresh local bytevector outside disable-interrupts and publish it
+;; atomically. Consumed slices are zeroed immediately so issued tokens do not
+;; linger in the buffer. On POSIX, arc4random_buf (macOS/BSD/glibc>=2.36)
+;; refills without a file descriptor or mutex; hosts without it fall back to a
+;; mutex-guarded /dev/urandom read.
+(define entropy-buf-size 4096)
+(define entropy-source-mutex (make-mutex))
+(define entropy-source 'unset)      ; 'unset | #f | (lambda (bv n) -> boolean)
+(define entropy-source-pid #f)
+(define entropy-buf-param (make-thread-parameter #f)) ; #f | #(tid pid bv pos end)
+
+(define (entropy-open-arc4random)
+  (let ((f (jolt-foreign-proc-safe "arc4random_buf" '(u8* size_t) 'void)))
+    (and f (lambda (bv n) (f bv n) #t))))
 
 (define (entropy-open-urandom)
   (guard (e (#t #f))
     (and (file-exists? "/dev/urandom")
-         (open-file-input-port "/dev/urandom" (file-options) (buffer-mode none)))))
+         (let ((p (open-file-input-port "/dev/urandom" (file-options) (buffer-mode none))))
+           (and p
+                (lambda (bv n)
+                  ;; Serialize reads on the shared port across threads; short
+                  ;; reads are legal on a character device — loop to n.
+                  (jolt-with-mutex entropy-source-mutex
+                    (let loop ((got 0))
+                      (or (fx>=? got n)
+                          (let ((k (get-bytevector-n! p bv got (fx- n got))))
+                            (and (fixnum? k) (fx>? k 0) (loop (fx+ got k)))))))))))))
+
+(define (entropy-open-posix)
+  (or (entropy-open-arc4random)
+      (entropy-open-urandom)))
 
 ;; Windows has no /dev/urandom. BCryptGenRandom with a null algorithm handle and
 ;; BCRYPT_USE_SYSTEM_PREFERRED_RNG (2) is the documented system CSPRNG;
@@ -3111,47 +3814,139 @@
                (lambda (bv n) (f bv n)))))))
 
 (define (jolt-entropy-source)
-  (when (eq? entropy-source 'unset)
-    (set! entropy-source
-          (if (eq? (sa-os-family) 'windows)
-              (entropy-open-windows)
-              (entropy-open-urandom))))
-  entropy-source)
+  (let ((pid (get-process-id)))
+    (if (and (not (eq? entropy-source 'unset)) (eqv? entropy-source-pid pid))
+        entropy-source
+        (jolt-with-mutex entropy-source-mutex
+          (when (or (eq? entropy-source 'unset) (not (eqv? entropy-source-pid pid)))
+            (set! entropy-source
+                  (if (eq? (sa-os-family) 'windows)
+                      (entropy-open-windows)
+                      (entropy-open-posix)))
+            (set! entropy-source-pid pid))
+          entropy-source))))
 
 (define entropy-warned? #f)
 (define (entropy-warn-once!)
   (unless entropy-warned?
-    (set! entropy-warned? #t)
-    ;; Loud, once: silently degrading a CSPRNG to a clock-seeded PRNG is how
-    ;; guessable session ids ship. Uniqueness still holds; unpredictability does not.
-    ;; Not under JOLT_WARNINGS (#1292): it fires only when the process really
-    ;; has no entropy source, which no platform jolt ships lacks, so it is
-    ;; never noise, and opting in to a security downgrade's notice is wrong.
-    (display "jolt: no OS entropy source available -- random-uuid is falling back to the seeded PRNG\n"
-             (console-error-port))))
+    (let ((emit? (jolt-with-mutex entropy-source-mutex
+                   (if entropy-warned?
+                       #f
+                       (begin (set! entropy-warned? #t) #t)))))
+      (when emit?
+        ;; Loud, once: silently degrading a CSPRNG to a clock-seeded PRNG is how
+        ;; guessable session ids ship. Uniqueness still holds; unpredictability does not.
+        ;; Not under JOLT_WARNINGS (#1292): it fires only when the process really
+        ;; has no entropy source, which no platform jolt ships lacks, so it is
+        ;; never noise, and opting in to a security downgrade's notice is wrong.
+        (display "jolt: no OS entropy source available -- random-uuid is falling back to the seeded PRNG\n"
+                 (console-error-port))))))
 
-;; `n` bytes from the OS CSPRNG. Falls back to the seeded PRNG only if the host
-;; offers no entropy source at all, which on every platform jolt ships is never.
-(define (jolt-random-bytes n)
-  (let ((bv (make-bytevector n 0))
-        (src (jolt-entropy-source)))
+;; Refill a fresh 4 KiB bytevector from the OS CSPRNG outside
+;; disable-interrupts so a mutex-guarded /dev/urandom read or any guard never
+;; runs with interrupts disabled. Returns the filled bytevector or #f.
+(define (entropy-fill-fresh-buf)
+  (let ((src (jolt-entropy-source)))
+    (if (procedure? src)
+        (let ((bv (make-bytevector entropy-buf-size 0)))
+          (if (guard (e (#t #f)) (src bv entropy-buf-size))
+              bv
+              #f))
+        #f)))
+
+(define (entropy-clear-slice! bv off n)
+  (let loop ((i off) (end (fx+ off n)))
     (cond
-      ((and (port? src)
-            (guard (e (#t #f))
-              ;; short reads are legal on a character device — loop to n
-              (let loop ((got 0))
-                (or (fx>=? got n)
-                    (let ((k (get-bytevector-n! src bv got (fx- n got))))
-                      (and (fixnum? k) (fx>? k 0) (loop (fx+ got k))))))))
-       bv)
-      ((and (procedure? src) (guard (e (#t #f)) (src bv n))) bv)
+      ((fx<=? (fx+ i 8) end)
+       (bytevector-u64-set! bv i 0 (endianness little))
+       (loop (fx+ i 8) end))
+      ((fx<? i end)
+       (bytevector-u8-set! bv i 0)
+       (loop (fx+ i 1) end)))))
+
+;; Publish a freshly filled buffer (already consumed up to `used`) as the
+;; current carrier thread's buffer, unless another fiber on this carrier
+;; already installed a buffer with at least as many bytes remaining. Zeroes
+;; whichever remaining tail is discarded outside disable-interrupts.
+(define (entropy-publish-buf! new-bv used)
+  (let ((discard-bv #f) (discard-off 0) (discard-len 0))
+    (disable-interrupts)
+    (let* ((st (entropy-buf-param))
+           (tid (get-thread-id))
+           (pid (get-process-id))
+           (avail (fx- entropy-buf-size used)))
+      (if (and st
+               (eqv? (vector-ref st 0) tid)
+               (eqv? (vector-ref st 1) pid)
+               (fx>=? (fx- (vector-ref st 4) (vector-ref st 3)) avail))
+          (begin
+            (set! discard-bv new-bv)
+            (set! discard-off used)
+            (set! discard-len avail))
+          (begin
+            (when (and st
+                       (eqv? (vector-ref st 0) tid)
+                       (eqv? (vector-ref st 1) pid))
+              (let ((old-pos (vector-ref st 3))
+                    (old-end (vector-ref st 4)))
+                (when (fx<? old-pos old-end)
+                  (set! discard-bv (vector-ref st 2))
+                  (set! discard-off old-pos)
+                  (set! discard-len (fx- old-end old-pos)))))
+            (entropy-buf-param (vector tid pid new-bv used entropy-buf-size)))))
+    (enable-interrupts)
+    (when (and discard-bv (fx>? discard-len 0))
+      (entropy-clear-slice! discard-bv discard-off discard-len))))
+
+(define (entropy-fallback-fill! bv n)
+  (entropy-warn-once!)
+  (let loop ((i 0))
+    (if (fx=? i n)
+        bv
+        (begin (bytevector-u8-set! bv i (jolt-random 256))
+               (loop (fx+ i 1))))))
+
+;; `n` bytes from the OS CSPRNG. Small draws come from the calling carrier
+;; thread's 4 KiB CSPRNG buffer (zero locking on the hot path, interrupts
+;; disabled across check/copy/zero/advance so fibers sharing a carrier cannot
+;; preempt mid-draw); large draws go straight to the OS source. Falls back to
+;; the seeded PRNG only if the host offers no entropy source at all, which on
+;; every platform jolt ships is never.
+(define (jolt-random-bytes n)
+  (let ((bv (make-bytevector n 0)))
+    (cond
+      ((fx=? n 0) bv)
+      ((fx<=? n 1024)
+       (disable-interrupts)
+       (let ((st (entropy-buf-param))
+             (tid (get-thread-id))
+             (pid (get-process-id)))
+         (if (and st
+                  (eqv? (vector-ref st 0) tid)
+                  (eqv? (vector-ref st 1) pid)
+                  (fx<=? (fx+ (vector-ref st 3) n) (vector-ref st 4)))
+             (let ((src-bv (vector-ref st 2))
+                   (pos (vector-ref st 3)))
+               (bytevector-copy! src-bv pos bv 0 n)
+               (entropy-clear-slice! src-bv pos n)
+               (vector-set! st 3 (fx+ pos n))
+               (enable-interrupts)
+               bv)
+             (begin
+               (enable-interrupts)
+               (let ((fresh (entropy-fill-fresh-buf)))
+                 (if fresh
+                     (begin
+                       (bytevector-copy! fresh 0 bv 0 n)
+                       (entropy-clear-slice! fresh 0 n)
+                       (entropy-publish-buf! fresh n)
+                       bv)
+                     (entropy-fallback-fill! bv n)))))))
       (else
-       (entropy-warn-once!)
-       (let loop ((i 0))
-         (if (fx=? i n)
+       (let ((src (jolt-entropy-source)))
+         (if (and (procedure? src) (guard (e (#t #f)) (src bv n)))
              bv
-             (begin (bytevector-u8-set! bv i (jolt-random 256))
-                    (loop (fx+ i 1)))))))))
+             (entropy-fallback-fill! bv n)))))))
 
 ;; collection constructors + rand: bind the public
 ;; clojure.core names hash-map/hash-set/array-map/set/rand to the existing
@@ -3189,6 +3984,9 @@
 ;; jolt.host/getenv follows, and the same failure if it is broken: the reference
 ;; reads as a class static and the seed form raises where it is used.
 (def-var! "jolt.host" "identity-hash" (lambda (x) (->num (jolt-identity-hasheq x))))
+;; the next number from a name-frame slot (converters.ss), nil outside a frame
+(def-var! "jolt.host" "name-frame-next!" (lambda (slot) (or (jolt-name-frame-next! slot) jolt-nil)))
+(def-var! "jolt.host" "emit-line-base" (lambda () (or (jolt-emit-line-base) jolt-nil)))
 (load "host/chez/java/records-interop.ss")   ; exception hierarchy + instance-check taxonomy
 (load "host/chez/java/host-faults.ss")       ; a raw host fault caught = a typed throwable
 
@@ -3232,6 +4030,59 @@
 ;; a uuid). Overlay names (uuid?/random-uuid/parse-uuid/tagged-literal?) re-asserted
 ;; in post-prelude.ss.
 (load "host/chez/natives-misc.ss")
+
+;; Chez fast path for random-uuid: draw 16 bytes directly from the calling
+;; carrier thread's CSPRNG buffer into signed 64-bit (msb, lsb) without
+;; allocating a temporary bytevector or formatting a 36-char string. Interrupts
+;; stay disabled across the buffer read/zero/advance so fibers on the same
+;; carrier cannot preempt mid-draw; refills run outside disable-interrupts into
+;; a fresh local bytevector.
+(define (jolt-chez-random-uuid)
+  (disable-interrupts)
+  (let ((st (entropy-buf-param))
+        (tid (get-thread-id))
+        (pid (get-process-id)))
+    (if (and st
+             (eqv? (vector-ref st 0) tid)
+             (eqv? (vector-ref st 1) pid)
+             (fx<=? (fx+ (vector-ref st 3) 16) (vector-ref st 4)))
+        (let ((pos (vector-ref st 3))
+              (bv (vector-ref st 2)))
+          (bytevector-u8-set! bv (fx+ pos 6)
+            (fxior (fxand (bytevector-u8-ref bv (fx+ pos 6)) #x0f) #x40))
+          (bytevector-u8-set! bv (fx+ pos 8)
+            (fxior (fxand (bytevector-u8-ref bv (fx+ pos 8)) #x3f) #x80))
+          (let ((msb (bytevector-s64-ref bv pos (endianness big)))
+                (lsb (bytevector-s64-ref bv (fx+ pos 8) (endianness big))))
+            (bytevector-u64-set! bv pos 0 (endianness little))
+            (bytevector-u64-set! bv (fx+ pos 8) 0 (endianness little))
+            (vector-set! st 3 (fx+ pos 16))
+            (enable-interrupts)
+            (make-juuid msb lsb #f)))
+        (begin
+          (enable-interrupts)
+          (let ((fresh (entropy-fill-fresh-buf)))
+            (if fresh
+                (begin
+                  (bytevector-u8-set! fresh 6
+                    (fxior (fxand (bytevector-u8-ref fresh 6) #x0f) #x40))
+                  (bytevector-u8-set! fresh 8
+                    (fxior (fxand (bytevector-u8-ref fresh 8) #x3f) #x80))
+                  (let ((msb (bytevector-s64-ref fresh 0 (endianness big)))
+                        (lsb (bytevector-s64-ref fresh 8 (endianness big))))
+                    (bytevector-u64-set! fresh 0 0 (endianness little))
+                    (bytevector-u64-set! fresh 8 0 (endianness little))
+                    (entropy-publish-buf! fresh 16)
+                    (make-juuid msb lsb #f)))
+                (let ((bv (entropy-fallback-fill! (make-bytevector 16 0) 16)))
+                  (bytevector-u8-set! bv 6
+                    (fxior (fxand (bytevector-u8-ref bv 6) #x0f) #x40))
+                  (bytevector-u8-set! bv 8
+                    (fxior (fxand (bytevector-u8-ref bv 8) #x3f) #x80))
+                  (make-juuid (bytevector-s64-ref bv 0 (endianness big))
+                              (bytevector-s64-ref bv 8 (endianness big))
+                              #f))))))))
+(set! jolt-random-uuid jolt-chez-random-uuid)
 
 ;; format / printf: the %-directive engine. After natives-misc.ss + converters.ss
 ;; (jolt-str-render-one).
@@ -3298,6 +4149,17 @@
 ;; caught value travels back in a record of its own type, which the body can
 ;; never return.
 (define-record-type jolt-caught (fields val) (nongenerative jolt-caught-v1) (sealed #t))
+;; Fast lexical sentinel-throw lowering (backend_scheme/sentinel.clj).
+;; jolt-lex-bt is a private pair a lexical sentinel throw hands to an enclosing
+;; try's call/1cc escape continuation; jolt-sentinel-exception? checks the fast
+;; path for `(catch Exception ...)` without full instance? dispatch.
+(define jolt-lex-bt (list 'jolt-lex-bt))
+(define (jolt-sentinel-exception? v)
+  (and (jolt-ex-info-record? v)
+       (let ((cn (jolt-ex-info-record-class-name v)))
+         (or (equal? cn "java.lang.Exception")
+             (eq? cn jolt-ex-info-class-name)
+             (exception-isa? cn "java.lang.Exception")))))
 ;; (jolt-guard-body k body): BODY run with a handler installed that escapes to
 ;; the one-shot continuation K with the raised value in a jolt-caught; BODY's
 ;; value otherwise. The back end writes the rest around it -- (call/1cc (lambda
@@ -3345,7 +4207,7 @@
 ;; (fibers.ss), an escape still runs AFTER, and a resume still rewinds through
 ;; IN. IN is not called on entry: a finally's is the marker, which does nothing.
 ;; AFTER is the emitted cleanup thunk; the back end masks both edges around this
-;; form with the counted-lock depth, as it masked dynamic-wind's (emit-try).
+;; form with the counted-lock depth, as it masked dynamic-wind's (sentinel.clj emit-standard-try).
 ;; The push and the pop are procedures for the compile-time reason jolt-guard-body
 ;; gives.
 (define (jolt-wind-enter! in after)
@@ -3376,12 +4238,20 @@
 ;; from jolt-var), so its two slots are read unchecked: dyn-bound? is field 6
 ;; and root field 2 of var-cell (define-record-type below). The checked
 ;; accessors tested the cell's type on every call.
-(define-syntax jolt-var-fn
+(sa-define-sourced-syntax jolt-var-fn
   (syntax-rules ()
     ((_ c0) (let ((c c0))
               (if (or (sa-record-slot c 6) (eq? c star-ns-cell))
                   (var-cell-deref-bound c)
                   (sa-record-slot c 2))))))
+;; A defn's self-call guard (calls.clj defn-self-call): its var's root, read
+;; raw as the JVM's getRawRoot reads a var that is not dynamic, and whether a
+;; root R is the defn's own procedure F or the stand-in or Tier-0 arity wrapper
+;; around it (rt.ss jolt-make-deferred-fn), which the guard then remembers.
+(sa-define-sourced-syntax jolt-var-root
+  (syntax-rules () ((_ c) (sa-record-slot c 2))))
+(define (jolt-self-root? r f)
+  (or (eq? r f) (and (wrapper-procedure? r) (eq? (wrapper-procedure-procedure r) f))))
 ;; Guarded inlining (host-contract.ss hc-guarded-inline?, #1713). A def whose
 ;; body a later caller may splice stamps its var with a token naming that
 ;; compilation of the body: jolt-inline-mark! records cell -> (root . token).
@@ -3425,8 +4295,8 @@
 ;; fixes the field count, and so the exact child type and the slot, so the
 ;; per-arity accessor's own type test is redundant. A redefinition installs a
 ;; fresh descriptor (protocols.ss make-deftype-ctor), never a different layout
-;; under the same one. Field I sits after the base's four (desc ext hasheq meta);
-;; a type of more than eight keeps its fields in jrec*'s vector, the slot after.
+;; under the same one. Field I sits after the base's four (desc ext hasheq meta),
+;; at every width (records.ss define-jrec-family).
 ;; The test in front of an indexed vector read (backend_scheme.clj
 ;; emit-vec-idx-read): V a vector and K an index into it. pvec? and pvec-cnt
 ;; are a record predicate and accessor, each a call through its top-level
@@ -3442,8 +4312,13 @@
   (syntax-rules () ((_ o i) (sa-record-slot o (fx+ 4 i)))))
 (define-syntax jrec-slot-set!/u
   (syntax-rules () ((_ o i v) (sa-record-slot-set! o (fx+ 4 i) v))))
-(define-syntax jrec*-slot/u
-  (syntax-rules () ((_ o i) (sa-uvector-ref (sa-record-slot o 4) i))))
+;; (jrec-wide/i n desc a ...): a record of a type of N > 8 fields, built by the
+;; back end's inlined positional ctor (calls.clj emit-record-ctor): one
+;; allocation of the width's record type, as make-jrecN is for the declared
+;; family. N is a literal, so the rtd is one published-vector read.
+(define-syntax jrec-wide/i
+  (syntax-rules ()
+    ((_ n desc a ...) (sa-record (jrec-wide-rtd n) desc jolt-nil 0 jolt-nil a ...))))
 ;; (= a b) at two arguments, open-coded on Chez (calls.clj native-op). Clojure's
 ;; Util.equiv decides a pair of base scalars (nil, a number, a keyword, a
 ;; symbol, a string, a char, a boolean) by kind: a char, a boolean or a keyword
@@ -3453,8 +4328,10 @@
 ;; case on strings expands to) is a string? test and a string=?. Any other
 ;; operand may be a collection whose own equiv Util.equiv asks whatever the
 ;; other side is (#1769), so the pair goes to jolt=2. Two eq? flonums still
-;; compare by =, so NaN stays unequal to itself.
-(define-syntax jolt=2/i
+;; compare by =, so NaN stays unequal to itself. Sourced, as the numeric ops
+;; are: under (not ...), which a two-argument not= compiles to, its jolt=2 call
+;; is a return point and needs the use's position (make arithsource).
+(sa-define-sourced-syntax jolt=2/i
   (lambda (x)
     (syntax-case x ()
       ((_ a0 b0)
@@ -3507,7 +4384,7 @@
 ;; its slots are read unchecked, as jolt-var-fn reads them. One fn read and one
 ;; eq? is the whole guard: 3.3 -> 4.0 ns on (str s), where a separate root and
 ;; binding test then a second branch on the result measured 4.5.
-(define-syntax jolt-str1/i
+(sa-define-sourced-syntax jolt-str1/i
   (syntax-rules ()
     ((_ e) (let ((v e)) (jolt-str1/i-body v)))
     ((_ c0 e) (let* ((c c0)
@@ -3552,15 +4429,21 @@
 ;; fresh descriptor), so the field is one slot read. The procedure path was four
 ;; calls deep, 19 ns against the JVM's 2.6 (#1713). Anything else -- a map, the
 ;; first lookup, another type -- is jolt-kw-get-site as before; a map pays one
-;; pair? test for this.
+;; pair? test for this. A default is an argument, so it is evaluated (after the
+;; receiver) before the test, hit or not: (:k rec (swap! a inc)) runs the swap!
+;; on every call, as the procedure path and the JVM do.
 (define-syntax jolt-kw-get-site/i
   (syntax-rules ()
-    ((_ m0 k site0 d ...)
-     (let* ((m m0) (site site0) (c (vector-ref site 1)))
+    ((_ m0 k site0)
+     (let* ((m m0) (site site0)) (jolt-kw-get-site/hit m k site)))
+    ((_ m0 k site0 d0)
+     (let* ((m m0) (site site0) (d d0)) (jolt-kw-get-site/hit m k site d)))))
+(define-syntax jolt-kw-get-site/hit
+  (syntax-rules ()
+    ((_ m k site d ...)
+     (let ((c (vector-ref site 1)))
        (if (and (pair? c) (eq? (car c) (jrec-pic-desc/i m)))
-           (if (record? m (record-type-descriptor jrec*))
-               (jrec*-slot/u m (cdr c))
-               (jrec-slot/u m (cdr c)))
+           (jrec-slot/u m (cdr c))
            (jolt-kw-get-site m k site d ...))))))
 ;; (instance? T x) on Chez (backend_scheme.clj emit-site-cache-invoke): the hit of
 ;; records-interop.ss's jolt-instance-site, open-coded. The site's state is
@@ -3588,6 +4471,10 @@
              ((boolean? x) (vector-ref instance-fast-key 4))
              ((keyword-t? x) (vector-ref instance-fast-key 5))
              ((eq? x jolt-nil) (vector-ref instance-fast-key 6))
+             ;; a primitive array's kind is its element symbol, as
+             ;; instance-kind-key answers (natives-array.ss set-instance-kind-extra!),
+             ;; so (instance? Serializable bytes) hits here as a String does
+             ((jolt-array? x) (let ((k (jolt-array-kind x))) (and (symbol? k) k)))
              (else #f))))))
 (define-syntax jolt-instance-site/i
   (syntax-rules ()
@@ -3694,20 +4581,15 @@
          (if (and c (record? o (record-type-descriptor jrec))
                   (eq? (sa-record-slot o 0) (car c))
                   (not (fx=? (caar method-dispatch-arms) arm-priority-user-override)))
-             (let ((p (cdr c)))
-               (if (fx<? p 0)
-                   (sa-uvector-ref (sa-record-slot o 4) (fx- -1 p))
-                   (sa-record-slot o p)))
+             (sa-record-slot o (cdr c))
              (jrec-field-site-ref site o name)))))))
-(define-syntax jrec*-slot-set!/u
-  (syntax-rules () ((_ o i v) (sa-uvector-set! (sa-record-slot o 4) i v))))
 ;; The unchecked loads above name record slots by number, so a field added to
 ;; var-cell or to the jrec base, or a reordered one, would read the wrong slot
 ;; with no type test to catch it. Check every number against a built instance
 ;; as the runtime loads, so a layout change fails the boot naming this place.
 (let ((c (make-var-cell 'ns 'name 'root #f #f #f 'dyn #f))
       (r (make-jrec2 'desc 'ext 0 'meta 'f0 'f1))
-      (s (make-jrec* 'desc 'ext 0 'meta (vector 'v0)))
+      (s (jrec-wide/i 9 'desc 'v0 'v1 'v2 'v3 'v4 'v5 'v6 'v7 'v8))
       (fail (lambda (what)
               (error 'rt.ss (string-append "record layout moved under an unchecked slot load: " what
                                            " (update the slot numbers in jolt-var-fn / jrec-*/u)")))))
@@ -3715,8 +4597,8 @@
     (fail "var-cell root / dyn-bound?"))
   (unless (and (eq? (jrec-pic-desc/i r) 'desc) (eq? (jrec-slot/u r 0) 'f0) (eq? (jrec-slot/u r 1) 'f1))
     (fail "jrec desc / inline fields"))
-  (unless (eq? (jrec*-slot/u s 0) 'v0)
-    (fail "jrec* value vector")))
+  (unless (and (eq? (jrec-pic-desc/i s) 'desc) (eq? (jrec-slot/u s 0) 'v0) (eq? (jrec-slot/u s 8) 'v8))
+    (fail "wide jrec inline fields")))
 
 ;; java.lang.String method interop: jolt-string-method, the
 ;; portable String/CharSequence surface record-method-dispatch falls through to on
@@ -3752,10 +4634,11 @@
 (load "host/chez/java/linked-hash.ss")          ; LinkedHashMap / LinkedHashSet
 (load "host/chez/java/host-static-classes.ss")  ; instantiable host object classes
 ;; jolt.host/class-names and all-classes (#1663): reads the tables loaded above.
-(load "host/chez/java/class-enum.ss")
+(lazy-load "host/chez/java/class-enum.ss")
 ;; clojure.math and the IEEE 754 bit patterns (dbl->bits, flt->bits, ...).
 ;; Self-contained; ahead of byte-buffer.ss, which encodes floats with them.
 (load "host/chez/java/math.ss")
+(load "host/chez/java/math-int.ss")          ; the integer statics, fma, clamp, and StrictMath's
 (load "host/chez/java/byte-buffer.ss")          ; java.nio.ByteBuffer over a byte-array
 (load "host/chez/java/charset-coding.ss")       ; CharBuffer + the CharsetDecoder decode loop
 
@@ -3773,6 +4656,8 @@
 ;; After nio-file.ss: it adds PosixFilePermissions/fromString, which answers an
 ;; EnumSet, to the class nio-file.ss registers.
 (lazy-load "host/chez/java/enum-colls.ss")           ; EnumSet / EnumMap over the enum model
+(lazy-load "host/chez/java/char-props.ss")           ; Character's bidi, emoji and identifier tables
+(lazy-load "host/chez/java/char-names.ss")           ; Character/getName and codePointOf
 (load "host/chez/terminal.ss")                  ; the console under the REPL line editor
 
 ;; #inst values + the java.util/java.text date layer: jinst (RFC3339 ms), Date,
@@ -3824,15 +4709,21 @@
 ;; The views and spliterators the boot's own collections answer through: HashMap's
 ;; keySet / values / entrySet, List.reversed(), SequencedMap's views, Spliterator.
 (load "host/chez/java/jutil-coll-views.ss")
+;; (proxy [clojure.lang.APersistentMap] …): what the class writes over its
+;; abstract methods, and the arms that make such a proxy a map to clojure.core
+(load "host/chez/java/apersistent-map.ss")
 ;; Vector, Stack, Hashtable, BitSet, PriorityQueue and the java.util.concurrent
 ;; collections, over the jx registry jutil-views.ss keeps.
 (lazy-load "host/chez/java/jutil-concurrent.ss")
 (lazy-load "host/chez/java/array-deque.ss")        ; java.util.ArrayDeque, a ring buffer
+(lazy-load "host/chez/java/hex-format.ss")         ; java.util.HexFormat
 
 ;; java.io byte/char streams (FileInputStream/…/ByteArrayOutputStream/Buffered*)
 ;; over Chez ports. After io.ss (extends its slurp/__close/reader-jhost?) and
 ;; natives-array.ss (the byte-array <-> bytevector bridge).
 (load "host/chez/java/io-streams.ss")
+;; java.util.Scanner, reading through any Reader or InputStream above.
+(lazy-load "host/chez/java/scanner.ss")
 
 ;; zlib: the entry points java.util.zip binds (jolt_z_* in a built binary, see
 ;; host/chez/stub/jolt_zlib.h) and the z_stream they drive. Mechanism only; the
@@ -3868,6 +4759,9 @@
 
 ;; The application image's resources as a read-only NIO filesystem.
 (load "host/chez/java/embedded-archive.ss")
+;; After embedded-archive.ss: the "jar" scheme is this provider's, which hands the
+;; embedded archive's URIs back to it.
+(load "host/chez/java/zipfs.ss")
 
 ;; Manifest and Attributes values used by archives and connections.
 (load "host/chez/java/embedded-manifest.ss")
@@ -3905,6 +4799,10 @@
 ;; thread-local binding stack (dyn-binding.ss) into workers. pmap/pcalls/pvalues
 ;; (overlay, over `future`) light up once future-call exists here.
 (load "host/chez/java/concurrency.ss")
+(load "host/chez/java/cleaner.ss")
+;; After concurrency.ss: take and poll wait as BlockingQueue.take does (ms->timeout).
+(lazy-load "host/chez/java/nio-watch.ss")          ; java.nio.file.WatchService (polling)
+(load "host/chez/thread-probe.ss")       ; OS thread state for the pinned-carrier sampler
 
 ;; Semaphore and ReentrantReadWriteLock on the same wait protocol (jolt-cv-wait),
 ;; and AtomicIntegerArray / AtomicLongArray beside the scalar atomics.
@@ -3915,6 +4813,9 @@
 ;; thread macros, def-var!'d into clojure.core.async. After concurrency.ss (reuses
 ;; ms->duration) and the collection/seq layer.
 (load "host/chez/java/async.ss")
+;; core.async's dispatch: callbacks, go blocks on the thread backend, thread
+;; bodies (the :mixed pool). async.ss calls into it at run time.
+(load "host/chez/java/async-dispatch.ss")
 
 ;; Fibers (R1, jolt-nvpr.2): the fiber primitive + single-carrier scheduler
 ;; behind the CONTRACT.txt `coroutines` tier. Also loaded by
@@ -3951,14 +4852,16 @@
 ;; BigDecimal: the jbigdec value type + bigdec/decimal?/class/equality/
 ;; printing. Loads LAST so its set!-wraps of jolt-class/jolt=2/the printers sit
 ;; outermost over every earlier extension.
+(load "host/chez/java/math-context.ss")  ; MathContext + RoundingMode constants (shared with gambit)
 (load "host/chez/java/bigdec.ss")
 (load "host/chez/float.ss")                       ; java.lang.Float as a value (jfloat)
 (load "host/chez/surrogates.ss")                  ; a UTF-16 surrogate unit as a Character (jsurr)
+(lazy-load "host/chez/json.ss")                   ; native JSON parser/generator (jolt.host/json-*)
 
 ;; The library seam for extending / overriding a class jolt already part-shims.
 ;; After every java shim and after bigdec.ss's class-arm wraps, so the class name
 ;; a lookup resolves against is the final one.
-(load "host/chez/java/class-extensions.ss")
+(lazy-load "host/chez/java/class-extensions.ss")
 
 ;; Native stack traces: jv$ns/name -> source registry + continuation frame walk +
 ;; uncaught-throwable renderer. After the printers/equality it relies on.
@@ -3973,14 +4876,17 @@
 ;; image writer call them, never Clojure.
 (load "host/chez/fn-form-registry.ss")
 
+;; Runtime specialization of hot protocol call sites (#1861): the per-site
+;; counters `jolt run` code carries, their samples, and installing a recompiled
+;; owner. The recompile itself is compile-eval.ss's. Plain defines, called only
+;; by emitted code.
+(load "host/chez/specialize.ss")
+
 ;; State images: dump the value graph to a file and read it back. Loads LAST —
 ;; walks jolt collections, var cells and atoms, prints paths through the printers,
 ;; and reads proc-name-tbl to write a fn as its var's name.
 (load "host/chez/java/image-codecs.ss")         ; how the host's values travel in an image
 (load "host/chez/state-image.ss")
-
-;; Guarded path edits emitted by the Chez backend.
-(load "host/chez/assoc-in.ss")
 
 ;; The stall watch (see "a stalled collection says so" above): after every
 ;; load, so a rendezvous that times out finds the reporter's dependencies.

@@ -96,23 +96,38 @@
       (lambda () (set-virtual-register! jolt-vreg-deref-printing next))
       (jolt-masked-body (lambda () (deref-print-body! port x state readable?)))
       (jolt-masked-after lv (set-virtual-register! jolt-vreg-deref-printing st)))))
+;; The {:status … :val …} part is a map print-method prints, so it is one more
+;; *print-level* (# past the level, the value one deeper) and takes
+;; *print-length* over its two entries.
 (define (deref-print-body! port x state readable?)
   (let ((sv (state x)))
     (display-to port "#object[")
     (display-to port (jolt-class-name x))
     (display-to port " 0x")
     (display-to port (jolt-identity-hex x))
-    (display-to port " {:status :")
-    (display-to port (car sv))
-    (display-to port ", :val ")
-    (let* ((v (cdr sv))
-           (user (and readable? pr-user-method-write (pr-user-method-write v port)))
-           (inner (and (not user) (deref-print-state v))))
-      (cond (user)
-            (inner (deref-print-to! port v inner readable?))
-            (readable? (pr-to! port v))
-            (else (display-to port (jolt-pr-str v)))))
-    (display-to port "}]")))
+    (display-to port " ")
+    (if (jolt-print-hash?)
+        (display-to port "#")
+        (with-deeper-print
+          (let ((lim (jolt-print-length)))
+            (if (and lim (<= lim 0))
+                (display-to port "{...}")
+                (begin
+                  (display-to port "{:status :")
+                  (display-to port (car sv))
+                  (if (and lim (<= lim 1))
+                      (display-to port ", ...")
+                      (begin
+                        (display-to port ", :val ")
+                        (let* ((v (cdr sv))
+                               (user (and readable? pr-user-method-write (pr-user-method-write v port)))
+                               (inner (and (not user) (deref-print-state v))))
+                          (cond (user)
+                                (inner (deref-print-to! port v inner readable?))
+                                (readable? (pr-to! port v))
+                                (else (display-to port (jolt-pr-str v)))))))
+                  (display-to port "}"))))))
+    (display-to port "]")))
 (define (register-deref-print! pred state)
   (define (form readable?)
     (lambda (x)
@@ -784,14 +799,19 @@
       (let ((cell (var-cell-lookup "clojure.core" "*out*"))
             (cap (make-capture (current-output-port))))
         ;; masked at its edges (jolt-wind*, locks.ss): an interrupt's escape
-        ;; before the pop left *out* bound to this dead string port
+        ;; before the pop left *out* bound to this dead string port.
+        ;; The push is the SETUP, run once, as `binding` does (dyn-binding.ss).
+        ;; As the before-thunk it ran again every time a preempted or parked
+        ;; fiber re-entered this extent, stacking a second capture frame over
+        ;; whatever the body had bound: a (binding [*out* w] ...) inside the
+        ;; capture lost w at the fiber's next quantum, and cl-format's ~S, which
+        ;; prints under a binding of its own, wrote into the outer capture.
         (jolt-wind*
-          (lambda ()
-            (when cell
-              (jolt-push-thread-bindings
-                (jolt-hash-map cell (make-jhost "port-writer"
-                                                (vector (current-output-port) cap))))))
-          #f
+          (lambda () #f)
+          (when cell
+            (jolt-push-thread-bindings
+              (jolt-hash-map cell (make-jhost "port-writer"
+                                              (vector (current-output-port) cap)))))
           (lambda () (parameterize ((jolt-pprint-hook-suppressed #t)) (jolt-invoke thunk)))
           ;; a high unit still waiting for its low one ends the capture as the
           ;; lone half it is (U+FFFD) rather than staying pending for a port

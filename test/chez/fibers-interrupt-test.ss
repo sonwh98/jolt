@@ -34,13 +34,8 @@
 (define (ev s) (jolt-compile-eval s "user"))
 (define (jv-nth v i) (pvec-nth-d v i jolt-nil))
 
-(define overlay-src
-  (call-with-input-file "stdlib/clojure/core/async.clj"
-    (lambda (p)
-      (let loop ((acc '()))
-        (let ((c (read-char p)))
-          (if (eof-object? c) (list->string (reverse acc)) (loop (cons c acc))))))))
-(jolt-load-string overlay-src)
+(load "host/chez/gate-async-overlay.ss")
+(gate-load-async-overlay!)
 (define fibers-src
   (call-with-input-file "stdlib/jolt/fibers.clj"
     (lambda (p)
@@ -316,4 +311,10 @@
 (ok "21. a kill waits for a masked region, then the fiber dies" (died? r21 "after mask"))
 
 (printf "~a/~a passed\n" (- total fails) total)
-(exit (if (zero? fails) 0 1))
+(define t0-census-fails
+  (not (t0-check-punt-census 100
+                             '((unsupported-op . 10)
+                               (direct-linking . 10)
+                               (compile-files . 10))
+                             #f)))
+(exit (if (and (zero? fails) (not t0-census-fails)) 0 1))

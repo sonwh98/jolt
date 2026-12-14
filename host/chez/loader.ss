@@ -229,7 +229,11 @@
            ;; catch-all guard silently downgraded every reader bug to a call).
            (let ((rfn (ldr-reader-fn rdr)))
              (if rfn
-                 (let ((result (ldr-invoke-reader (jolt-get x rdr-kw-tag) rfn inner)))
+                 ;; the fn gets DATA, as the JVM's reader hands it: a set, a
+                 ;; BigDecimal, a Date -- not the set-form and tagged forms the
+                 ;; compiler spine keeps (the same conversion read-string's
+                 ;; rdr-construct-tag gives its reader fns)
+                 (let ((result (ldr-invoke-reader (jolt-get x rdr-kw-tag) rfn (rdr-form->data inner))))
                    (cond
                      ((cseq? result) result)
                      ;; a SYMBOL reader has a name to call at runtime
@@ -571,6 +575,13 @@
 (define loaded-ns (make-hashtable string-hash string=?))
 (vector-for-each (lambda (c) (hashtable-set! loaded-ns (var-cell-ns c) #t))
                  (var-table-cells))
+;; So is every namespace of a lazy unit (ns.ss register-lazy-ns-unit!), which a
+;; jolt binary loads on first use: they are part of the seed whether or not their
+;; code is in yet. A require of one finds no source to recompile (the binary
+;; embeds jolt-core's, which would run a second copy over the image's); its code
+;; arrives when the namespace is required (load-namespace**) or looked up (ns.ss
+;; ns-has-vars?).
+(for-each (lambda (nm) (hashtable-set! loaded-ns nm #t)) (lazy-ns-units-namespaces))
 
 ;; clojure.core.async ships native channel primitives (async.ss) AND a Clojure
 ;; overlay (stdlib/clojure/core/async.clj) with the higher-level dataflow API
@@ -797,6 +808,8 @@
                    ;; capture (aot-capture-load) and so already redirected.
                    (jolt-aot-capture (and (equal? path (jolt-aot-capture-file))
                                           (jolt-aot-capture)))
+                   (jolt-aot-tier0-tee (and (equal? path (jolt-aot-capture-file))
+                                            (jolt-aot-tier0-tee)))
                    (jolt-load-wrap #f))
       (ldr-with-file-vars path
         (lambda ()
@@ -819,12 +832,17 @@
               ;; delimiter: )" here (jolt-3amm).
               ;; the value of the last form is the load's, as Compiler.load's is
               ;; pos: the reader's (line . col) at i, kept only for a wrap
+              (jolt-with-form-occurrences (lambda ()
+              (let ((locate (make-ce-locator src)))
               (let loop ((i0 0) (ord 0) (last jolt-nil) (pos0 '(1 . 1)))
                 (if (>= i0 end)
                     last
                   (let* ((i (if w (ce-skip-ws src i0 end) i0))
                          (pos (if w (ce-advance src i0 i (car pos0) (cdr pos0)) pos0)))
-                  (let-values (((form j) (rdr-read-top src i end)))
+                  ;; a form whose read minted names reads again with numbers seeded
+                  ;; from its text (compile-eval.ss jolt-read-stable)
+                  (let-values (((form j) (jolt-read-stable src i (chez-current-ns)
+                                                         (lambda () (rdr-read-top src i end)))))
                     (if (<= j i)
                         last
                       ;; ord counts every top-level form read (the ns form
@@ -851,12 +869,13 @@
                             (when (getenv "JOLT_TRACE_LOAD")
                               (display "  [load-form] " (current-error-port))
                               (display (jolt-pr-str form) (current-error-port)) (newline (current-error-port)))
+                            (ce-enter-unpositioned! form locate src i end path)
                             (parameterize ((jolt-load-frames
                                              (cons (make-load-frame path ord (chez-current-ns))
                                                    (jolt-load-frames))))
                               (jolt-compile-eval-form form
                                                       (chez-current-ns)))))))
-                            (loop j (fx+ ord 1) v (if w (ce-advance src i j (car pos) (cdr pos)) pos))))))))))))))))
+                            (loop j (fx+ ord 1) v (if w (ce-advance src i j (car pos) (cdr pos)) pos)))))))))))))))))))
 
 ;; --- AOT / compile cache for required namespaces ----------------------------
 ;; A disk-backed namespace is recompiled from source on EVERY run (load-jolt-file
@@ -868,7 +887,17 @@
 ;; (embedded in the binary) and bypassed on :reload / :reload-all (live editing).
 (define (aot-cache-dir)
   (or (getenv "JOLT_CACHE_DIR")
-      (string-append (or (getenv "HOME") ".") "/.jolt/aot-cache")))
+      (string-append (jolt-cache-home) "/.jolt/aot-cache")))
+;; Where the ~/.jolt caches hang from: HOME, else on Windows, where a desktop
+;; shell sets none, the profile folder user.home reports (host-static-methods.ss),
+;; else ".". An empty HOME counts as unset, as jolt.deps.io/getenv reads it.
+;; jolt.deps.io/home-dir draws the same line for ~/.m2 and the
+;; gitlibs, and build.ss's runtime and build caches come here too.
+(define (jolt-cache-home)
+  (or (let ((h (getenv "HOME"))) (and h (fx>? (string-length h) 0) h))
+      (and (eq? (sa-os-family) 'windows)
+           (let ((h (sys-user-home))) (and (fx>? (string-length h) 0) h)))
+      "."))
 ;; Default ON — a built jolt benefits every run (ys-style startup pulling many
 ;; library namespaces). JOLT_AOT_CACHE=0/false/no/off opts out. The dev bin/jolt
 ;; script exports JOLT_AOT_CACHE=0, so source-mode dev (a volatile compiler whose
@@ -988,7 +1017,8 @@
   (guard (e (else #f))
     (let ((out (open-output-file (aot-used-marker gen) 'replace)))
       (put-string out "jolt aot cache generation\n")
-      (close-port out))))
+      (close-port out)
+      #t)))
 (define (aot-file-seconds path)
   (guard (e (else 0))
     (div (sa-file-mtime-ms path) 1000)))
@@ -1041,6 +1071,8 @@
 ;; read-only stays on — its hits are served, and every write below is best effort.
 (define aot-generation-memo #f)
 (define aot-cache-unusable? #f)
+(define aot-cache-readonly? #f)
+(define aot-cache-writable-memo 'unset)
 (define (aot-cache-subdir)
   (unless aot-generation-memo
     (let ((gen (aot-generation-dir)))
@@ -1049,7 +1081,8 @@
             (aot-mkdir-p gen)
             #t)
           (begin
-            (aot-touch-used! gen)
+            (unless (aot-touch-used! gen)
+              (set! aot-cache-readonly? #t))
             (aot-prune-generations! gen))
           (set! aot-cache-unusable? #t))
       (set! aot-generation-memo (string-append gen "/v1"))))
@@ -1057,6 +1090,28 @@
 (define (aot-cache-usable?)
   (aot-cache-subdir)
   (not aot-cache-unusable?))
+;; Check once per process whether v1 accepts writes. Consulted only on Tier-0
+;; cache misses so warm hits stay zero-write; a miss on a read-only cache runs
+;; on Tier-0 alone instead of emitting Scheme no one can store.
+(define (aot-cache-writable?)
+  (if (not (eq? aot-cache-writable-memo 'unset))
+      aot-cache-writable-memo
+      (let ((v1 (aot-cache-subdir)))
+        (jolt-with-mutex ldr-tbl-mu
+          (when (eq? aot-cache-writable-memo 'unset)
+            (set! aot-cache-writable-memo
+              (and (not aot-cache-unusable?)
+                   (not aot-cache-readonly?)
+                   (guard (e (else #f))
+                     (aot-mkdir-p v1)
+                     (let ((probe (string-append v1 "/.wprobe-"
+                                                 (number->string (get-process-id)) "-"
+                                                 (number->string (get-thread-id)))))
+                       (let ((out (open-output-file probe 'replace)))
+                         (close-output-port out))
+                       (delete-file probe #f)
+                       #t)))))
+          aot-cache-writable-memo))))
 (define (aot-cache-sanitize s)
   (list->string
     (map (lambda (c)
@@ -1347,12 +1402,25 @@
 ;; depends on a pid that may have been reused.
 (define (aot-owner-lock mf) (string-append mf ".plock"))
 (define (aot-worker-lock mf) (string-append mf ".wlock"))
+;; A start that fails is not retried: what stops it (no executable to name, a
+;; spawn the OS refuses, an unwritable cache) holds for the rest of the run, and
+;; each attempt sweeps the cache directory.
+(define aot-worker-failed? #f)
 (define (aot-worker-start!)
+  (and (not aot-worker-failed?)
+       (or (aot-worker-start*!)
+           (begin (set! aot-worker-failed? #t) #f))))
+(define (aot-worker-start*!)
   (let ((exe (aot-self-exe)))
     (and exe (aot-worker-capable? exe)
          (let* ((dir (aot-cache-subdir))
                 (mf (aot-manifest-name dir))
                 (out (begin
+                       ;; the generation's v1 directory exists once a namespace
+                       ;; entry has been written into it, not before: a first
+                       ;; job from the per-form cache found no directory to
+                       ;; open its manifest in
+                       (guard (e (else #f)) (aot-mkdir-p dir))
                        (aot-sweep-dead-workers! dir)
                        (vector-set! aot-worker-state 3 (jolt-lock-hold! (aot-owner-lock mf)))
                        (guard (e (else #f)) (open-output-file mf 'replace)))))
@@ -1384,17 +1452,22 @@
            (vector-set! aot-worker-state 2 p)
            #t))))
 ;; #t when a worker owns the job, #f when the caller must compile it here.
-(define (aot-enqueue-compile! scm so)
+;; A job is one manifest line: (SCM-FILE SO-FILE) for a namespace, or a form
+;; job of the per-form compile cache (formc-job, at the end of this file).
+(define (aot-enqueue-job! job)
   (and (aot-async?)
        (or (vector-ref aot-worker-state 1) (aot-worker-start!))
        (let ((out (vector-ref aot-worker-state 1)))
          (and out
               (guard (e (else #f))
-                (write (list scm so) out)
+                (write job out)
                 (newline out)
                 (flush-output-port out)
                 #t)))))
+(define (aot-enqueue-compile! scm so) (aot-enqueue-job! (list scm so)))
 (define (aot-run-job! job)
+  (if (formc-job? job) (formc-run-job! job) (aot-run-file-job! job)))
+(define (aot-run-file-job! job)
   (let* ((scm (car job))
          (so (cadr job))
          (tmp (string-append so ".part" (number->string (get-process-id)))))
@@ -1405,17 +1478,50 @@
       (parameterize ((current-output-port (open-output-string)))
         (sa-compile-file scm tmp #f))
       (rename-replace! tmp so))))
+;; One manifest line -> its job, or #f for the worker line and anything unreadable.
+(define (aot-manifest-line->job line)
+  (guard (e (#t #f))
+    (let ((x (read (open-input-string line))))
+      (and (pair? x)
+           (or (formc-job? x)
+               (and (string? (car x)) (pair? (cdr x)) (string? (cadr x))))
+           x))))
 (define (aot-manifest-jobs manifest)
   (if (not (file-exists? manifest))
       '()
       (let loop ((lines (bld-string-lines-like (read-file-string manifest))) (acc '()))
         (if (null? lines)
             (reverse acc)
-            (let ((job (guard (e (#t #f))
-                         (let ((x (read (open-input-string (car lines)))))
-                           (and (pair? x) (string? (car x)) (pair? (cdr x))
-                                (string? (cadr x)) x)))))
+            (let ((job (aot-manifest-line->job (car lines))))
               (loop (cdr lines) (if job (cons job acc) acc)))))))
+;; A reader of the jobs appended to MANIFEST since its last call: -> a list,
+;; empty when nothing new. It keeps the byte offset it has consumed and takes
+;; only whole lines, so a line the parent is still writing waits for the next
+;; call. Reading the whole manifest per job made the worker quadratic in its job
+;; count, which a per-form cache job stream (hundreds per reload) exposed.
+(define (aot-manifest-tail manifest)
+  (let ((off 0))
+    (lambda ()
+      (let ((bv (guard (e (#t #f))
+                  (call-with-port (open-file-input-port manifest)
+                    (lambda (in)
+                      (set-port-position! in off)
+                      (get-bytevector-all in))))))
+        (if (not (bytevector? bv))
+            '()
+            (let find ((i (fx- (bytevector-length bv) 1)))
+              (cond
+                ((fx<? i 0) '())
+                ((not (fx=? (bytevector-u8-ref bv i) 10)) (find (fx- i 1)))
+                (else
+                 (let ((whole (make-bytevector (fx+ i 1))))
+                   (bytevector-copy! bv 0 whole 0 (fx+ i 1))
+                   (set! off (+ off i 1))
+                   (let loop ((lines (bld-string-lines-like (utf8->string whole))) (acc '()))
+                     (if (null? lines)
+                         (reverse acc)
+                         (let ((job (aot-manifest-line->job (car lines))))
+                           (loop (cdr lines) (if job (cons job acc) acc))))))))))))))
 ;; Entry for `jolt --aot-worker MANIFEST`: compile every job as it appears and
 ;; exit once the parent is gone and every job it wrote is done. The worker does
 ;; NOT exit on idleness while the parent lives: the parent keeps one open port to
@@ -1505,18 +1611,31 @@
                               (aot-manifest-jobs mf)))
                   (aot-worker-cleanup! mf #f))))))
         (directory-list dir)))))
+;; The worker runs at a lower priority (nice 10): it fills a cache for a later
+;; load, and on a busy machine every cycle it takes at the default priority
+;; came out of the program it is compiling for. POSIX only; elsewhere it keeps
+;; the priority it was started with.
+(define (aot-worker-lower-priority!)
+  (guard (e (else #f))
+    (when (memq (sa-os-family) '(macos linux))
+      (let ((f (jolt-foreign-proc-safe "setpriority" '(int unsigned int) 'int)))
+        ;; PRIO_PROCESS is 0 on both; who 0 is this process
+        (when f (f 0 0 10))))))
 (define (aot-compile-worker manifest)
+  (aot-worker-lower-priority!)
   (let ((owner (aot-manifest-owner manifest))
         (lock (jolt-lock-hold! (aot-worker-lock manifest))))
-    (let loop ((done 0) (idle 0))
-      (let ((jobs (aot-manifest-jobs manifest)))
+    (define next-jobs (aot-manifest-tail manifest))
+    (let loop ((pending '()) (idle 0))
+      (let ((jobs (if (null? pending) (next-jobs) pending)))
         (cond
-          ((> (length jobs) done)
-           (aot-run-job! (list-ref jobs done))
-           (loop (fx+ done 1) 0))
-          ;; the parent is gone: no job can arrive after it, and the read above
-          ;; came after its last flush
+          ((pair? jobs)
+           (aot-run-job! (car jobs))
+           (loop (cdr jobs) 0))
+          ;; the parent is gone: no job can arrive after it, but one may have
+          ;; landed between the read above and this check, so read once more
           ((and owner (not (aot-lock-alive? (aot-owner-lock manifest) owner)))
+           (for-each aot-run-job! (next-jobs))
            (aot-worker-cleanup! manifest lock))
           ;; no owner to watch (a manifest not named by a pid): the old idle
           ;; window, ~10s at the capped poll
@@ -1529,7 +1648,7 @@
           ;; look at the manifest.
           ;; The nanosecond field must stay below 1e9, so the 1s cap is 950ms.
           (else (sleep (make-time 'time-duration (fxmin 950000000 (fx* 50000000 (fx+ idle 1))) 0))
-                (loop done (fx+ idle 1))))))))
+                (loop '() (fx+ idle 1))))))))
 (def-var! "jolt.host" "aot-compile-worker"
   (lambda (manifest) (aot-compile-worker (jolt-str-render-one manifest)) jolt-nil))
 ;; The jolt executable this process is, when it is one: a built jolt binary
@@ -1561,11 +1680,12 @@
       (vector-set! sink 0 (cons name (vector-ref sink 0))))))
 
 (define (aot-dep-sidecar base) (string-append base ".deps"))
+;; Through a temp file and a rename, like every other sidecar: written in place,
+;; a run reading it while another process rewrote it saw a truncated list and
+;; keyed on part of it.
 (define (aot-write-dep-list! path names)
-  (guard (e (else #f))
-    (let ((out (open-output-file path 'replace)))
-      (for-each (lambda (n) (put-string out n) (put-string out "\n")) names)
-      (close-port out))))
+  (aot-write-sidecar! path
+    (lambda (out) (for-each (lambda (n) (put-string out n) (put-string out "\n")) names))))
 (define (aot-read-dep-list path)
   (if (file-exists? path)
       (guard (e (else '()))
@@ -1589,7 +1709,48 @@
 ;; ordinary namespace carries no extra file — and it is DELETED when a recompile
 ;; reads nothing, since it is named by the own hash and a stale one would
 ;; otherwise still be found under an unchanged source.
-(define (aot-res-sidecar base) (string-append base ".res"))
+;;
+;; It is named by where the source was found as well as by the own hash. The
+;; paths in it are this copy's reads, in this copy's tree. Another copy of the
+;; same bytes (a second checkout, another git pin of the same library) reads its
+;; own files, but under the own hash alone it was handed the first copy's list:
+;; it folded the digests of files it never read, which hadn't changed, and its
+;; key landed on the first copy's .so, so an edit to its own resource moved
+;; nothing. Only a namespace that reads something has a list, so every other
+;; artifact is still shared from any directory, and a reader's .so was already
+;; specific to its tree through the paths the fold mixes in.
+;;
+;; The source roots are in the name too. They decide which file a read lands on
+;; (io/resource probes them in order and stops at the first hit), so one library
+;; checkout used by two projects whose classpaths supply different copies of a
+;; resource has two lists: under one, the second project folded the first
+;; project's (unchanged) files and loaded its build.
+;;
+;; The context is taken once, when the namespace's own key is remembered
+;; (aot-remember-own-key!), and kept in the memo: the list written after the
+;; compile and the one a consumer's key walk reads must be the same file even
+;; when the roots change later in the process (add-deps).
+(define (aot-res-location file)
+  (if (or (not file)
+          (ldr-absolute-path? file)
+          (embedded-resource-ref file)
+          (jar-path-split file))
+      (or file "")
+      (string-append (jolt-user-dir) "/" file)))
+;; The roots' hash, recomputed only when the list itself is replaced.
+(define aot-roots-hash-memo (cons #f 0))
+(define (aot-roots-hash)
+  (let ((roots (get-source-roots))
+        (m aot-roots-hash-memo))
+    (if (eq? (car m) roots)
+        (cdr m)
+        (let ((h (fold-left (lambda (h r) (aot-hash-mix h (aot-content-hash r))) 17 roots)))
+          (set! aot-roots-hash-memo (cons roots h))
+          h))))
+(define (aot-res-context file)
+  (aot-hash-mix (aot-content-hash (aot-res-location file)) (aot-roots-hash)))
+(define (aot-res-sidecar base ctx)
+  (string-append base "-at" (number->string ctx 16) ".res"))
 (define (aot-write-res-list! path paths)
   (if (null? paths)
       (guard (e (else #f)) (delete-file path #f))
@@ -1600,6 +1761,28 @@
 ;; file has to move the key. An empty file hashes to something else (the fold of a
 ;; zero length with FNV's basis), so the two never collide.
 (define (aot-file-digest path)
+  (if (aot-env-read? path)
+      (aot-env-digest (substring path (string-length io-env-read-prefix) (string-length path)))
+      (aot-path-digest path)))
+;; A recorded environment read (io.ss io-note-env-read!): the variable's value as
+;; System/getenv serves it now. Unset is a value of its own, as an absent file is:
+;; a macro that answered "unset" has to recompile once the variable is set.
+(define (aot-env-read? s)
+  (let ((n (string-length io-env-read-prefix)))
+    (and (fx>=? (string-length s) n)
+         (string=? (substring s 0 n) io-env-read-prefix))))
+(define (aot-env-value-hash v)
+  (if (string? v) (aot-hash-mix 1 (aot-content-hash v)) 0))
+(define (aot-env-digest name)
+  (guard (e (else 0))
+    (if (string=? name "\x0;*")
+        ;; (System/getenv) with no argument read every variable
+        (fold-left (lambda (h p)
+                     (aot-hash-mix (aot-hash-mix h (aot-content-hash (car p)))
+                                   (aot-env-value-hash (cdr p))))
+                   17 (sort (lambda (a b) (string<? (car a) (car b))) (env-served-pairs)))
+        (aot-env-value-hash (env-served name)))))
+(define (aot-path-digest path)
   (guard (e (else 0))
     (if (if (jar-path? path) (jar-path-exists? path) (file-exists? path))
         (let ((lh (aot-content-of path)))
@@ -1714,7 +1897,8 @@
 (define (aot-res-digest name own)
   (or (hashtable-ref aot-res-digest-memo name #f)
       (let ((d (aot-res-fold (aot-read-dep-list
-                               (aot-res-sidecar (aot-base-for-own name own))))))
+                               (aot-res-sidecar (aot-base-for-own name own)
+                                                (aot-res-ctx name))))))
         (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-res-digest-memo name d))
         d)))
 
@@ -1783,11 +1967,19 @@
 ;; and reloaded) leaves every digest folded from the old one stale, so those memos
 ;; go with it and the next consult recomputes them.
 (define (aot-remember-own-key! name key file stamp)
-  (jolt-with-mutex ldr-tbl-mu
-    (let ((prev (hashtable-ref aot-own-key-memo name #f)))
-      (hashtable-set! aot-own-key-memo name (vector key file stamp))
-      (when (and prev (not (string=? (vector-ref prev 0) key)))
-        (aot-drop-derived-memos!)))))
+  (let ((ctx (aot-res-context file)))
+    (jolt-with-mutex ldr-tbl-mu
+      (let ((prev (hashtable-ref aot-own-key-memo name #f)))
+        (hashtable-set! aot-own-key-memo name (vector key file stamp ctx))
+        ;; a new read context names another .res list, so it moves digests too
+        (when (and prev (or (not (string=? (vector-ref prev 0) key))
+                            (not (eqv? (vector-ref prev 3) ctx))))
+          (aot-drop-derived-memos!))))))
+;; The read context NAME's own key was remembered under (aot-res-context of the
+;; file it was read from, and the roots then), which names its .res list.
+(define (aot-res-ctx name)
+  (let ((m (hashtable-ref aot-own-key-memo name #f)))
+    (if m (vector-ref m 3) (aot-res-context (find-ns-file name)))))
 (define (aot-forget-own-key! name)
   (when (hashtable-ref aot-own-key-memo name #f)
     (jolt-with-mutex ldr-tbl-mu
@@ -1932,9 +2124,75 @@
 (define (aot-capture-load file src)
   (ldr-need-compiler! file)
   (let ((cap (open-output-string)))
-    (parameterize ((jolt-aot-capture cap) (jolt-aot-capture-file file))
+    (parameterize ((jolt-aot-capture cap)
+                   (jolt-aot-capture-file file)
+                   (jolt-aot-tier0-tee #f))
       (load-jolt-file* file src)
       (get-output-string cap))))
+
+;; --- Tier-0 AOT cache integration ------------------------------------------
+;; Active on ordinary AOT namespace cache misses (never
+;; clojure.core/compile, jolt build pass 1, direct-linking, profile/debug, or
+;; jolt.loader's call-with-capture). A miss runs its top-level forms on Tier-0
+;; while the Scheme the compiled path would have run is emitted into the
+;; capture, so the artifact, its sidecars (.deps/.ct/.cti/.res) and the next
+;; run's hit are exactly what a compiled miss produces. A harness that forces
+;; the compiled path (interp.ss t0-compiled-only) captures as compiled code does.
+(define aot-t0-enabled-fn 'unset)
+(define (aot-tier0-enabled?)
+  (when (eq? aot-t0-enabled-fn 'unset)
+    (let ((f (sa-baked-global 't0-enabled?)))
+      (set! aot-t0-enabled-fn (and (procedure? f) f))))
+  (and aot-t0-enabled-fn (aot-t0-enabled-fn) #t))
+(define (aot-tier0-cache-mode?)
+  (and (aot-tier0-enabled?)
+       (not (ldr-build-aot-cache?))
+       (not (jolt-check-in-build))
+       (not (hc-compiler-direct-linking?))
+       (not (sa-profile-instrumenting?))
+       (not (jolt-frames-instrumenting?))
+       (not (jolt-truthy? (guard (e (#t #f)) (var-deref "clojure.core" "*compile-files*"))))))
+;; Emit-only tee capture for Tier-0 cache admission: top-level forms execute on
+;; Tier-0 while compile-eval.ss tees Scheme emitted from the pre-analyzed IR into
+;; `cap` (zero in-process Chez eval/compile; punted forms still tee via compiler).
+(define (aot-capture-load-tier0 file src)
+  (ldr-need-compiler! file)
+  (let ((cap (open-output-string)))
+    (parameterize ((jolt-aot-capture cap)
+                   (jolt-aot-capture-file file)
+                   (jolt-aot-tier0-tee #t))
+      (load-jolt-file* file src)
+      (get-output-string cap))))
+;; --- a first miss: sidecars now, the artifact next time (#2167) ---------------
+;; The tee above is most of what a miss costs: emitting each form's Scheme takes
+;; longer than analysing and running it on Tier-0, and the process never runs
+;; that Scheme -- only a later run's hit does. So a namespace's FIRST miss under
+;; a key loads on Tier-0 alone and writes only what that key needs to be
+;; computed again (the .deps/.res/.ct/.cti sidecars, none of which read the
+;; captured text) plus a marker, <base>.t0. A miss that finds the marker is the
+;; second under the same key and tees and publishes as before. A first run, a
+;; CI job and every consumer of an edited macro namespace then load at cache-off
+;; speed; what it costs is one more run before a namespace hits, and that run
+;; pays the emit. The marker lives under the full key, so any change that moves
+;; the key starts over at a first miss. JOLT_AOT_TWO_STAGE=0 publishes on the
+;; first miss.
+(define (aot-two-stage?)
+  (and (not (aot-env-off? "JOLT_AOT_TWO_STAGE"))
+       (aot-tier0-cache-mode?)))
+(define (aot-first-miss-marker base) (string-append base ".t0"))
+(define (aot-load-uncaptured file src)
+  (ldr-need-compiler! file)
+  (parameterize ((jolt-aot-capture #f)
+                 (jolt-aot-tier0-tee #f))
+    (load-jolt-file* file src)))
+;; best effort, as every other cache write: a marker that cannot be written only
+;; means the next run is a first miss again
+(define (aot-mark-first-miss! name own deps res)
+  (let ((marker (aot-first-miss-marker (aot-base-full name own deps res))))
+    (guard (e (else (aot-info (string-append "could not mark " name (ldr-condition-suffix e)))))
+      (aot-mkdir-p (path-parent marker))
+      (let ((out (open-output-file marker 'replace)))
+        (close-output-port out)))))
 ;; On a miss: run the capture load (which also evals the ns into the running
 ;; image), then fasl the captured Scheme. A compile-file failure is non-fatal —
 ;; the ns is already loaded; we just skip caching this run and miss again next.
@@ -1994,10 +2252,13 @@
 ;; var-meta-sync-macro!), which no emitted-text scan would catch. ns-cells-list is
 ;; the namespace's own bucket in rt.ss's ns-cells-index: O(vars in ns), where the
 ;; var-table prefix scan this replaced was O(every var in the image) per compile.
+;; A ^:const var the analyzer writes in at each reference (host-contract.ss
+;; hc-cell-inline-const?) is baked into its consumers the same way.
 (define (aot-ns-has-macro-var? ns)
   (let loop ((cs (ns-cells-list ns)))
     (cond ((null? cs) #f)
           ((macro-var? (car cs)) #t)
+          ((hc-cell-inline-const? (car cs)) #t)
           (else (loop (cdr cs))))))
 
 ;; The namespace part of a "<ns>/<name>" table key: ns names hold no '/', so the
@@ -2019,17 +2280,14 @@
 ;; ns map) and reach a macro/record that N's own source never defines. clojure.core
 ;; and the install roots are skipped — they are part of the runtime fingerprint.
 (define (aot-ns-forwards-ref? ns)
-  (or (jolt-with-mutex ns-map-mu
-        (let ((ks (hashtable-keys ns-refer-table)))
-          (let loop ((i 0))
-            (cond ((fx>=? i (vector-length ks)) #f)
-                  (else
-                   (let ((k (vector-ref ks i)))
-                     (if (and (pair? k) (string=? ns (car k)))
-                         (let ((ref (hashtable-ref ns-refer-table k #f)))
-                           (if (and (pair? ref) (aot-cacheable-file (car ref)))
-                               #t (loop (fx+ i 1))))
-                         (loop (fx+ i 1)))))))))
+  (or (let ((es (ns-sub-entries ns-refer-table ns)))
+        (and es
+             (let ((refs (cdr es)))
+               (let loop ((i 0))
+                 (cond ((fx>=? i (vector-length refs)) #f)
+                       ((let ((ref (vector-ref refs i)))
+                          (and (pair? ref) (aot-cacheable-file (car ref)))) #t)
+                       (else (loop (fx+ i 1))))))))
       (let ((alls (jolt-with-mutex ns-map-mu (hashtable-ref ns-refer-all-table ns #f))))
         (and (pair? alls)
              (let loop ((xs alls))
@@ -2104,8 +2362,11 @@
     (if open
         (aot-info (string-append "deferred " name " until " open " settles"))
         (publish!))))
-(define (aot-compile-and-cache name file src own)
-  (let ((sink (aot-new-dep-sink))
+;; FIRST?: a first miss under this key (aot-two-stage?): load without the tee
+;; and write the sidecars and the first-miss marker, no artifact.
+(define (aot-compile-and-cache name file src own . first?)
+  (let ((first? (and (pair? first?) (car first?)))
+        (sink (aot-new-dep-sink))
         ;; the files this compile reads, collected the same way and for the same
         ;; reason (io.ss io-file-read-sink). A nested require binds its own, so a
         ;; dependency's reads are recorded against the dependency.
@@ -2119,21 +2380,27 @@
       (lambda ()
         (let ((captured (parameterize ((aot-dep-sink sink) (io-file-read-sink res-sink)
                                        (jolt-def-ordinal-sink stamps))
-                          (aot-capture-load file src))))
-          (if (and (string? captured) (fx>? (string-length captured) 0))
+                          (cond (first? (aot-load-uncaptured file src) #f)
+                                ((aot-tier0-cache-mode?) (aot-capture-load-tier0 file src))
+                                (else (aot-capture-load file src))))))
+          (if (or first? (and (string? captured) (fx>? (string-length captured) 0)))
               (let* ((deps (filter aot-cacheable-file (vector-ref sink 0)))
                      (res (vector-ref res-sink 0))
                      (obase (aot-base-for-own name own)))
                 (aot-write-sidecars! name own obase deps res)
+                ;; the marker's key folds the readers digest as the artifact's
+                ;; does, so it waits for the readers to settle the same way
                 (aot-publish-when-readers-settle!
-                  name (lambda () (aot-publish-artifact! name own deps res captured stamps))))
+                  name (if first?
+                           (lambda () (aot-mark-first-miss! name own deps res))
+                           (lambda () (aot-publish-artifact! name own deps res captured stamps)))))
               (aot-info (string-append "nothing captured for " name ", not caching")))
           ;; with or without sidecars this namespace's digest is final now, so
           ;; what waited on it goes ahead either way
           (aot-settle! name)))
       (jolt-with-mutex ldr-tbl-mu (hashtable-delete! aot-open-compiles name)))))
 ;; Everything a later run reads back BEFORE it can compute the full key: the
-;; sidecars are named by the own hash alone.
+;; sidecars are named by the own hash (and the .res by read context too).
 (define (aot-write-sidecars! name own obase deps res)
   ;; the dep list this namespace assumed inert when its key was computed (or when
   ;; its previous artifact was written), which the .cti below records
@@ -2142,7 +2409,7 @@
     ;; only means nothing is cached this run
     (guard (e (else #f)) (aot-mkdir-p (path-parent obase)))
     (aot-write-dep-list! (aot-dep-sidecar obase) deps)
-    (aot-write-res-list! (aot-res-sidecar obase) res)
+    (aot-write-res-list! (aot-res-sidecar obase (aot-res-ctx name)) res)
     ;; ...and the compile-time-relevance flag that lets a later run skip an
     ;; inert dependency (aot-narrow?). Only computed/kept when narrowing is
     ;; in force; a missing sidecar reads as "unknown" and stays conservative.
@@ -2225,9 +2492,18 @@
 ;; namespace's top level read whatever its REQUIRER had bound — a (def here
 ;; *file*) named the requiring script on every warm run, and only the first,
 ;; cold run named the namespace's own source (#1466).
+;; A compiled namespace's def values carry the push/pop of a sited load
+;; (compile-eval.ss jolt-eval-site-in), and it runs with no site box: one
+;; required from inside a def's value would otherwise record its calls in the
+;; requiring form's box, under that form's file.
+;; The cached file sets each unit's line base as it replays them (compile-eval.ss
+;; ce-compile-eval-one); scoped here, so a require one of its units makes hands
+;; the base back as it was.
 (define (ldr-with-compiled-ns-vars file thunk)
-  (dyn-with-frame (append (ldr-file-name-pairs file) (jolt-ns-load-var-pairs))
-                  thunk))
+  (parameterize ((jolt-eval-site-cell #f))
+    (with-unit-line-base-frame
+      (dyn-with-frame (append (ldr-file-name-pairs file) (jolt-ns-load-var-pairs))
+                      thunk))))
 
 ;; " (msg)" for a diagnostic line, or "" when the message can't be read — the
 ;; jolt.host seam is absent in a bootstrap image, and a diagnostic may not throw.
@@ -2259,11 +2535,18 @@
 
 ;; Take back the defs a cached load made (rt.ss jolt-def-capture): every var the
 ;; load defined that was not defined before it goes back to undefined, as a
-;; fresh process has it — unbound root, not a macro, not dynamic — so the
-;; analyzer resolves past it (hc-resolve-cell skips an undefined cell) until the
-;; recompile reaches its def. The cell itself stays, since nothing may be holding
-;; a different one. A var defined before the load keeps its value: a fresh
-;; process has it too.
+;; fresh process has it — not a macro, not dynamic — so the analyzer resolves
+;; past it (hc-resolve-cell skips an undefined cell) until the recompile reaches
+;; its def. The cell itself stays, since nothing may be holding a different one.
+;; A var defined before the load keeps its value: a fresh process has it too.
+;;
+;; The root is kept. What the load did besides its defs isn't taken back: a fn
+;; it registered with another namespace, or with a host hook, still calls
+;; through these vars, and it can run while the recompile is still above their
+;; defs (a protocol check the compiler makes, a hook the namespace fires before
+;; it defines anything). An unbound root there throws, and the recompile dies.
+;; Nothing reads a root to resolve a name, so keeping it hides nothing from the
+;; recompile, and its def replaces the root in the same cell.
 (define (aot-undo-captured-defs! defs)
   (let-values (((ks was) (hashtable-entries (vector-ref defs 1))))
     (vector-for-each
@@ -2273,8 +2556,7 @@
             (when c
               (var-cell-defined?-set! c #f)
               (var-cell-macro?-set! c #f)
-              (var-cell-dynamic?-set! c #f)
-              (var-root-set! c (make-jolt-var-unbound (var-cell-ns c) (var-cell-name c)))))))
+              (var-cell-dynamic?-set! c #f)))))
       ks was)))
 ;; A namespace load from source is RT.load, which is Compiler.load: what a
 ;; top-level form's run throws leaves it as a CompilerException naming the file
@@ -2376,8 +2658,9 @@
           ;; counters, and what an instrumented compile would write to the cache
           ;; is the slower code every later run would load
           (not (sa-profile-instrumenting?))
-          ;; ...and jolt.profile's :debug mode keeps locals that cached code lacks
-          (not (jolt-debug-locals-instrumenting?))
+          ;; ...and jolt.profile's :debug and :frames modes keep frames (and
+          ;; :debug locals) that cached code lacks
+          (not (jolt-frames-instrumenting?))
           (or (not (ldr-source-only?)) (ldr-build-aot-cache?))
           (not (ldr-install-file? file))
           ;; no fingerprint = we can't tell this runtime from another one, so
@@ -2394,7 +2677,7 @@
       (let* ((obase (aot-base-for-own name own))
             (deps (aot-read-dep-list (aot-dep-sidecar obase)))
             (assumed (aot-assumed-inert name own))
-            (base (aot-base-full name own deps (aot-read-dep-list (aot-res-sidecar obase))))
+            (base (aot-base-full name own deps (aot-read-dep-list (aot-res-sidecar obase (aot-res-ctx name)))))
             (so (string-append base ".so"))
             ;; deps the key is folding as a constant only because their current flag
             ;; is missing and the recorded assumption says inert — the ones a HIT
@@ -2404,13 +2687,23 @@
                              (let ((a (and (eq? (aot-ct-state d) 'unknown) (assoc d assumed))))
                                (if a (cons a acc) acc)))
                            '() deps)))
-       (if (file-exists? so)
-           (begin (aot-info (string-append "hit " name))
-                  (parameterize ((aot-dep-sink #f) (io-file-read-sink #f))
-                    (aot-safe-load-or-recompile name file source base assumed-now)))
-           (begin (aot-info (string-append "miss " name))
-                  (let ((ks (force source)))
-                    (ldr-wrapping (lambda () (aot-compile-and-cache name file (cdr ks) (car ks))))))))))
+       (cond
+         ((file-exists? so)
+          (aot-info (string-append "hit " name))
+          (parameterize ((aot-dep-sink #f) (io-file-read-sink #f))
+            (aot-safe-load-or-recompile name file source base assumed-now)))
+         ((and (aot-tier0-cache-mode?) (not (aot-cache-writable?)))
+          (aot-info (string-append "miss-readonly " name))
+          (let ((ks (force source)))
+            (parameterize ((aot-dep-sink #f) (io-file-read-sink #f)
+                           (jolt-aot-capture #f) (jolt-aot-tier0-tee #f))
+              (ldr-wrapping (lambda () (load-jolt-file* file (cdr ks)))))))
+         (else
+          (let ((first? (and (aot-two-stage?)
+                             (not (file-exists? (aot-first-miss-marker base))))))
+            (aot-info (string-append (if first? "first-miss " "miss ") name))
+            (let ((ks (force source)))
+              (ldr-wrapping (lambda () (aot-compile-and-cache name file (cdr ks) (car ks) first?))))))))))
     (else
      ;; a reload bypasses the cache, and whatever key this process read for the
      ;; namespace before may no longer describe its source
@@ -3189,6 +3482,10 @@
 ;; that failed does not run the failing namespace a second time.
 (define (load-namespace/when name run?) (load-namespace** name #f run?))
 (define (load-namespace** name force? run?)
+  ;; a lazy unit's namespace is loaded (loaded-ns, above) but its code may not be
+  ;; in yet: bring it in before any loader lock is taken, as the require's alias
+  ;; and the vars named through it resolve straight from the var table
+  (ns-lazy-unit-hook name)
   ;; steps 1-6 above: 'loaded and 'recursive are both "complete normally, do
   ;; nothing"; only 'claimed means this thread owns the load and must run it.
   (when (eq? 'claimed (ldr-begin-load! name force?))
@@ -3380,6 +3677,11 @@
        ;; a dependency's natives, before any of its code runs
        (ldr-natives-for-file! (or file art) name)
        (when (ldr-verbose?)
+         (ldr-verbose-line (string-append "(clojure.core/load \"/" (ns-name->rel name) "\")")))
+       ;; which file a load took — the artifact or the source — is jolt's to
+       ;; report, not :verbose's (the JVM names only the resource), so it is
+       ;; JOLT_TRACE_LOAD's, on stderr with the per-form trace
+       (when (getenv "JOLT_TRACE_LOAD")
          (display (string-append "Loading " name " from " (or art file) "\n")
                   (current-error-port)))
        (ldr-mark-loaded! name)            ; mark before load so a cycle terminates
@@ -3498,6 +3800,56 @@
     (aot-record-dep! target)
     (load-namespace* target force-named?)))
 
+;; :verbose writes what load-lib would have done as the forms that do it, to
+;; *out* and flushed, in clojure.core's own words: a load is
+;; (clojure.core/load "/clojure/walk"), and after it a libspec's
+;; (clojure.core/in-ns 'user), (clojure.core/alias 's 'clojure.set) and
+;; (clojure.core/refer 'clojure.set :refer '[union]).
+;; Written and flushed through the host, not clojure.core's flush/print-str: a
+;; var the loader dereferences by name is one a tree-shaken app can't prune
+;; (dce.ss dce-runtime-core-roots), and these are only ever symbols, keywords,
+;; vectors and maps, which print and print-str alike.
+(define (ldr-verbose-line s)
+  (jolt-write (string-append s "\n"))
+  (let ((w (var-cell-deref (jolt-var "clojure.core" "*out*"))))
+    (cond ((and (jhost? w) (out-port-writer? w))
+           (flush-output-port (current-output-port)))
+          ((if (jhost? w) (host-method-ref (jhost-tag w) "flush") (iface-method w "flush" #f))
+           (record-method-dispatch w "flush" (jolt-list))))))
+
+(define (ldr-print-str v) (jolt-pr-str v))
+
+;; load-lib's lines for one libspec, in its order. need-ns is (or as use): only
+;; then does it name the namespace it is in. The refer lists the filters in
+;; select-keys' order, :exclude :only :rename :refer, each value print-str'd.
+(set-ns-verbose-libspec!
+  (lambda (target opts use?)
+    (when (ldr-verbose?)
+      (let ((opt (lambda (k) (let ((e (assoc k opts))) (and e (jolt-truthy? (cdr e)) (cdr e))))))
+        (when (or (opt "as") use?)
+          (ldr-verbose-line (string-append "(clojure.core/in-ns '"
+                                           (chez-current-ns) ")")))
+        (let ((as (opt "as")))
+          (when as
+            (ldr-verbose-line (string-append "(clojure.core/alias '" (ldr-print-str as)
+                                             " '" target ")"))))
+        (let ((as-alias (opt "as-alias")))
+          (when as-alias
+            (ldr-verbose-line (string-append "(clojure.core/alias '" (ldr-print-str as-alias)
+                                             " '" target ")"))))
+        (when (or use? (assoc "refer" opts))
+          (ldr-verbose-line
+            (apply string-append "(clojure.core/refer '" target
+                   (append
+                     (apply append
+                            (map (lambda (k)
+                                   (let ((e (assoc k opts)))
+                                     (if e
+                                         (list " :" k " '" (ldr-print-str (cdr e)))
+                                         '())))
+                                 '("exclude" "only" "rename" "refer")))
+                     (list ")")))))))))
+
 ;; ns-with-load-opts interprets the keyword flags clojure.core's load-libs
 ;; collects, once for the whole call: :reload forces the NAMED libs past the
 ;; dedup, :reload-all forces it off for the whole load (so transitively-required
@@ -3505,7 +3857,9 @@
 (set-ns-with-load-opts!
   (lambda (flags k)
     (let ((reload-all? (and (member "reload-all" flags) #t))
-          (verbose? (and (member "verbose" flags) #t)))
+          ;; (or *loading-verbosely* verbose), as load-lib binds it: a require
+          ;; inside a verbose load (its ns form's) reports too
+          (verbose? (or (ldr-verbose?) (and (member "verbose" flags) #t))))
       (if reload-all?
           (parameterize ((ldr-reload-all? (make-hashtable string-hash string=?))
                          (ldr-verbose? verbose?))
@@ -3605,6 +3959,13 @@
 (def-var! "jolt.host" "set-source-roots!"
   (lambda (roots) (set-source-roots! (seq->list roots)) jolt-nil))
 (def-var! "jolt.host" "source-roots" (lambda () (list->cseq source-roots)))
+;; True for a root spelled as one of jolt's own install roots. source-roots
+;; carries them as relative paths the loader resolves against jolt's home, so a
+;; tool that walks the roots as directories (jolt.reload's classpath-dirs) would
+;; resolve them against the working directory instead. A project's own root is
+;; never spelled this way: deps.edn :paths come in as "./dir" or absolute.
+(def-var! "jolt.host" "install-root?"
+  (lambda (r) (and (string? r) (member r ldr-install-roots) #t)))
 ;; The file a namespace would load from, or nil: the same search a require
 ;; does, without loading. jolt.main asks before requiring an entry namespace
 ;; so it can say "no project here" instead of "could not locate" -- a catch
@@ -3621,6 +3982,13 @@
 ;; a later require loads it again instead of no-op'ing (#1469).
 (def-var! "jolt.host" "unmark-loaded!"
   (lambda (n) (ldr-unmark-loaded! (jolt-str-render-one n)) jolt-nil))
+;; Its inverse, for a namespace loaded from source text rather than through the
+;; loader — jolt.reload's load-string of a (possibly patched) file. On the JVM
+;; the ns form's own expansion conjs *loaded-libs*; here a require dedups on
+;; loaded-ns as well, so without the mark the next namespace that requires this
+;; one loads it again from disk, over the vars the reload just kept.
+(def-var! "jolt.host" "mark-loaded!"
+  (lambda (n) (ldr-mark-loaded! (jolt-str-render-one n)) jolt-nil))
 
 ;; --- jolt.loader's artifact cache (#1653) -------------------------------------
 ;; A context-private namespace (jolt.loader) is read and evaluated by the loader
@@ -3641,7 +4009,7 @@
     (if (and (aot-cache-enabled?)
              (not (ldr-reload-all?))
              (not (sa-profile-instrumenting?))
-             (not (jolt-debug-locals-instrumenting?))
+             (not (jolt-frames-instrumenting?))
              (not (ldr-source-only?))
              (aot-runtime-fingerprint)
              (aot-cache-usable?))
@@ -3683,13 +4051,14 @@
 (def-var! "jolt.host" "call-with-capture"
   (lambda (capture? thunk)
     (if (not (jolt-truthy? capture?))
-        (parameterize ((jolt-aot-capture #f) (aot-dep-sink #f) (io-file-read-sink #f))
+        (parameterize ((jolt-aot-capture #f) (jolt-aot-tier0-tee #f) (aot-dep-sink #f) (io-file-read-sink #f))
           (jolt-invoke0 thunk)
           (jolt-list jolt-nil (jolt-list) (jolt-list)))
         (let ((cap (open-output-string))
               (sink (aot-new-dep-sink))
               (reads (vector '())))
           (parameterize ((jolt-aot-capture cap)
+                         (jolt-aot-tier0-tee #f)
                          ;; a host file loaded while this compiles tees nothing
                          (jolt-aot-capture-file #f)
                          (aot-dep-sink sink)
@@ -3735,8 +4104,10 @@
   (lambda (so token)
     (let ((token (jolt-str-render-one token)))
       (aot-complete-reset! token)
-      (parameterize ((aot-dep-sink #f) (io-file-read-sink #f) (jolt-aot-capture #f))
-        (load (jolt-str-render-one so)))
+      ;; the artifact sets each unit's line base as it replays them
+      (parameterize ((aot-dep-sink #f) (io-file-read-sink #f)
+                     (jolt-aot-capture #f) (jolt-aot-tier0-tee #f))
+        (with-unit-line-base-frame (load (jolt-str-render-one so))))
       (let ((ok (aot-complete? token)))
         (aot-complete-reset! token)
         (if ok #t #f)))))
@@ -3864,6 +4235,17 @@
 (def-var! "jolt.host" "root-file"
   (lambda (root name)
     (or (ldr-root-file (host-fs-path root) name) jolt-nil)))
+;; Announce the file a resource lookup of NAME on ROOT probes, there or not, to
+;; the AOT read sink, the way the host resolver announces each root it tries
+;; (io.ss resolve-resource): a jolt.loader context that later finds the resource
+;; at an earlier root has to miss. An embedded root is baked into the binary and
+;; covered by the runtime fingerprint, so it announces nothing.
+(def-var! "jolt.host" "note-resource-probe!"
+  (lambda (root name)
+    (let ((root (host-fs-path root)))
+      (unless (ldr-embedded-root? root)
+        (io-note-file-read! (car (resource-candidate root name)))))
+    jolt-nil))
 
 ;; True when NAME is a key in the runtime's embedded-resource table — what
 ;; deps.edn :jolt/build {:embed [dirs]} bakes into a binary, and what a
@@ -3887,3 +4269,305 @@
   (lambda ()
     (string-append (jolt-version-string) "-" (or (aot-runtime-fingerprint) "nofp")
                    "-" (jolt-image-runtime-version))))
+
+;; --- per-form compile cache -----------------------------------------------------
+;; The namespace cache above serves a namespace whose source is unchanged, and
+;; steps aside on :reload. Editing one form of a namespace, or reloading it,
+;; recompiles every form, and the Chez compile is about half of each form's cost.
+;; Each form's emitted text is the whole input to that compile: a form compiles
+;; to the same text wherever it sits (compile-eval.ss name frames), the traced
+;; path's source objects name a table derived from that text
+;; (source-registry.ss), and the runtime, the trace mode and guarded inlining
+;; each have a generation of their own (aot-generation-dir). So the compiled
+;; code is stored under the text and reused when the same text comes back.
+;;
+;; An entry is "jfc1\n", a 4-byte header length, the header (the compile
+;; parameters and the text itself) and the fasl. A hit compares the stored
+;; header with the current one byte by byte before it loads anything, so a hash
+;; collision in the file name costs a miss, never the wrong code.
+;;
+;; Only a form that jolt-eval-top-form (rt.ss) would compile -- one holding a
+;; lambda or a loop -- is stored. Any other is glue that Chez's interpreter runs
+;; for less than loading a fasl of it would cost, so it is interpreted on every
+;; load and the cache neither stores it nor counts it as a miss; its one cost
+;; here is the lookup that finds no entry.
+;;
+;; Text seen for the first time in this process runs through plain eval and is
+;; not stored: a first load, a one-off REPL eval, never pays for the compile to
+;; a fasl or the write. Text the process has compiled before (a reload, a form
+;; re-evaluated) is stored, and storing costs more than the eval it replaces
+;; (Chez's eval interprets simple forms where compile-to-port generates code
+;; for every one, and the entry is a file), so it goes to the namespace cache's
+;; worker process as a job (aot-enqueue-job!): the form runs through plain eval
+;; here, and the worker rebuilds its datum from the text (formc-datum),
+;; compiles it under this process's settings and publishes the entry by rename,
+;; so a reader sees an entry whole or not at all. Where no worker can start
+;; (source mode, JOLT_AOT_ASYNC=0) the form compiles here, to a fasl that it
+;; then runs. The next process to compile that text, or this one on a later
+;; reload, loads the entry. Off where the namespace cache is
+;; off (JOLT_AOT_CACHE=0, which the source-mode bin/jolt sets), with
+;; JOLT_FORM_CACHE=0, and while jolt.profile or jolt.debug instrument, since
+;; that code is compiled under instrumentation.
+(define formc-magic (string->utf8 "jfc1\n"))
+(define formc-hits 0)
+(define formc-misses 0)
+(define formc-stores 0)
+(define formc-queued 0)   ; stores handed to the worker
+;; text hashes this process has compiled, for the second-chance admission
+;; above: -> #f the first time, then seen, then queued once a job for it went
+;; to the worker. A text is queued once per process (a reload outrunning the
+;; worker would queue it again and again); a miss on a text compiled here
+;; stores again, since its entry may be gone or damaged.
+(define formc-seen (make-eqv-hashtable))
+(define formc-seen-mutex (make-mutex))
+(define (formc-sighting! h)
+  (jolt-with-mutex formc-seen-mutex
+    (or (hashtable-ref formc-seen h #f)
+        (begin (when (fx>=? (hashtable-size formc-seen) 200000) (hashtable-clear! formc-seen))
+               (hashtable-set! formc-seen h 'seen)
+               #f))))
+(define (formc-queued! h)
+  (jolt-with-mutex formc-seen-mutex (hashtable-set! formc-seen h 'queued)))
+(define (formc-enabled?)
+  (and (aot-cache-enabled?)
+       (not (aot-env-off? "JOLT_FORM_CACHE"))
+       (not (sa-profile-instrumenting?))
+       (not (jolt-frames-instrumenting?))
+       (aot-runtime-fingerprint)
+       #t))
+(define (formc-header scm traced?)
+  (string->utf8
+   (string-append (if traced? "t " "u ")
+                  (format "~s" (sa-compile-settings))
+                  "\n" scm)))
+(define (formc-path scm)
+  (let ((h (jolt-text-hash60 scm)))
+    (string-append (aot-generation-dir) "/forms/"
+                   (number->string (modulo h 256) 16) "/"
+                   (number->string h 36) "-" (number->string (string-length scm) 36))))
+;; The entry's fasl as a port positioned at it, or #f when there is no entry or
+;; it was stored for other text or parameters.
+(define (formc-lookup path hdr-of)
+  (and (file-exists? path)
+       (guard (e (#t #f))
+         (let* ((hdr (hdr-of))
+                (bv (call-with-port (open-file-input-port path) get-bytevector-all))
+                (m (bytevector-length formc-magic))
+                (n (bytevector-length hdr)))
+           (and (bytevector? bv)
+                (fx>=? (bytevector-length bv) (fx+ m 4 n))
+                (let loop ((i 0))
+                  (or (fx=? i m)
+                      (and (fx=? (bytevector-u8-ref bv i) (bytevector-u8-ref formc-magic i))
+                           (loop (fx+ i 1)))))
+                (= (bytevector-u32-ref bv m (endianness big)) n)
+                (let ((off (fx+ m 4)))
+                  (let loop ((i 0))
+                    (or (fx=? i n)
+                        (and (fx=? (bytevector-u8-ref bv (fx+ off i)) (bytevector-u8-ref hdr i))
+                             (loop (fx+ i 1))))))
+                (let ((p (open-bytevector-input-port bv)))
+                  (set-port-position! p (fx+ m 4 n))
+                  p))))))
+;; bucket directories this process has made, so a store does not mkdir -p each time
+(define formc-dirs (make-hashtable string-hash string=?))
+;; TMP-SUFFIX names the temporary: a worker's is ".part<pid>", the name the
+;; sweep of a dead worker deletes (aot-sweep-dead-workers!), and a store in
+;; process adds the thread, since several may load at once.
+(define (formc-store! path hdr fasl . tmp-suffix)
+  (guard (e (#t #f))
+    (let ((dir (path-parent path)))
+      (unless (hashtable-ref formc-dirs dir #f)
+        (aot-mkdir-p dir)
+        (hashtable-set! formc-dirs dir #t)))
+    (let ((tmp (string-append path
+                              (if (pair? tmp-suffix)
+                                  (car tmp-suffix)
+                                  (string-append ".part" (number->string (get-process-id))
+                                                 "-" (number->string (get-thread-id))))))
+          (len (make-bytevector 4)))
+      (bytevector-u32-set! len 0 (bytevector-length hdr) (endianness big))
+      (let ((out (open-file-output-port tmp (file-options no-fail))))
+        (guard (e (#t (close-port out) (raise e)))
+          (put-bytevector out formc-magic)
+          (put-bytevector out len)
+          (put-bytevector out hdr)
+          (put-bytevector out fasl))
+        (close-port out))
+      (rename-replace! tmp path)
+      (formc-prune-once! (path-parent (path-parent path))))))
+
+;; The entries are keyed by content and nothing replaces one, so every text a
+;; process compiled twice (each edit-and-reload at a REPL) would stay for the
+;; life of a jolt version, in a cache every project shares. A process that
+;; stores sweeps its generation's forms/ once, after its first store: past
+;; JOLT_FORM_CACHE_MAX_MB (256 by default) the oldest entries go until it is
+;; under three quarters of that. Oldest by store time: an entry still in use
+;; that goes is stored again the next time a process compiles its text twice.
+;; A temporary left by a store that died (.part…) goes once it is an hour old.
+(define formc-pruned? #f)
+(define formc-prune-mutex (make-mutex))
+(define (formc-max-bytes)
+  (let* ((v (getenv "JOLT_FORM_CACHE_MAX_MB"))
+         (n (and v (string->number v))))
+    (* (if (and n (>= n 0)) n 256) 1024 1024)))
+(define (formc-prune-once! forms-dir)
+  (when (jolt-with-mutex formc-prune-mutex
+          (and (not formc-pruned?) (begin (set! formc-pruned? #t) #t)))
+    (formc-prune! forms-dir (formc-max-bytes))))
+(define (formc-part-name? f)
+  (let ((n (string-length f)))
+    (let loop ((i 0))
+      (and (fx<=? (fx+ i 5) n)
+           (or (string=? (substring f i (fx+ i 5)) ".part") (loop (fx+ i 1)))))))
+(define (formc-prune! forms-dir max-bytes)
+  (guard (e (#t #f))
+    (let ((now (sa-epoch-ms)) (entries '()) (total 0))
+      (for-each
+        (lambda (b)
+          (let ((bd (string-append forms-dir "/" b)))
+            (when (file-directory? bd)
+              (for-each
+                (lambda (f)
+                  (let ((fp (string-append bd "/" f)))
+                    (guard (e (#t #f))
+                      (let ((mt (sa-file-mtime-ms fp)))
+                        (if (formc-part-name? f)
+                            (when (> (- now mt) 3600000) (delete-file fp #f))
+                            (let ((sz (sa-file-size fp)))
+                              (set! total (+ total sz))
+                              (set! entries (cons (vector mt sz fp) entries))))))))
+                (directory-list bd)))))
+        (if (file-directory? forms-dir) (directory-list forms-dir) '()))
+      (when (> total max-bytes)
+        (let loop ((es (sort (lambda (a b) (< (vector-ref a 0) (vector-ref b 0))) entries))
+                   (total total))
+          (when (and (pair? es) (> total (quotient (* 3 max-bytes) 4)))
+            (delete-file (vector-ref (car es) 2) #f)
+            (loop (cdr es) (- total (vector-ref (car es) 1)))))))))
+;; What SCM compiles as: its datum with the deferral marks rewritten
+;; (jolt-prepare-top-form), and whether jolt-eval-top-form would compile it.
+(define (formc-prepare scm traced? name)
+  (parameterize ((dfi-cache-key (cons traced? name)))
+    (jolt-prepare-top-form (jolt-ce-scm-datum scm traced? name))))
+(define (formc-datum scm traced? name)
+  (let-values (((form compile?) (formc-prepare scm traced? name))) form))
+;; Compile DATUM, prepared from SCM, to a fasl under the current settings
+;; -> (values header fasl).
+(define (formc-compile scm traced? datum)
+  (let-values (((p get) (open-bytevector-output-port)))
+    (compile-to-port (list datum) p)
+    (values (formc-header scm traced?) (get))))
+;; A worker job: (form PATH SCM TRACED? NAME SETTINGS), SETTINGS as
+;; sa-compile-settings answered in the process that queued it. The worker
+;; compiles under those settings, and the header it stores records the
+;; settings it actually ran under, so a setting it could not reproduce makes an
+;; entry that never hits rather than one that lies.
+(define (formc-job? x)
+  (and (pair? x) (eq? (car x) 'form) (list? x) (fx=? (length x) 6)
+       (string? (list-ref x 1)) (string? (list-ref x 2)) (boolean? (list-ref x 3))
+       (or (string? (list-ref x 4)) (not (list-ref x 4))) (list? (list-ref x 5))))
+(define (formc-run-job! job)
+  (let ((path (list-ref job 1)) (scm (list-ref job 2))
+        (traced? (list-ref job 3)) (name (list-ref job 4)))
+    (guard (e (else (when (jolt-warnings?)
+                      (display "jolt: aot worker: a form compile failed\n" (current-error-port)))))
+      (sa-call-with-compile-settings (list-ref job 5)
+        (lambda ()
+          (unless (formc-lookup path (lambda () (formc-header scm traced?)))
+            (let-values (((hdr fasl) (parameterize ((current-output-port (open-output-string)))
+                                       (formc-compile scm traced? (formc-datum scm traced? name)))))
+              (formc-store! path hdr fasl
+                         (string-append ".part" (number->string (get-process-id)))))))))))
+;; Ordinary top-level forms execute directly from IR closures
+;; in host/chez/interp.ss without emitting Scheme text, bypassing this text-keyed
+;; form cache. Forms that punt from Tier-0 (e.g. direct-linking, FFI) still flow
+;; through jolt-form-cache-run.
+(define (jolt-form-cache-run scm traced? name)
+  (if (not (formc-enabled?))
+      (jolt-eval-top-form (jolt-ce-scm-datum scm traced? name))
+      (let* ((path (formc-path scm))
+             (hit (formc-lookup path (lambda () (formc-header scm traced?)))))
+        (if hit
+            (begin (set! formc-hits (+ formc-hits 1))
+                   (load-compiled-from-port hit))
+            (let-values (((datum compile?) (formc-prepare scm traced? name)))
+              (cond
+                ((not compile?) (interpret datum (interaction-environment)))
+                (else
+                 (set! formc-misses (+ formc-misses 1))
+                 (cond
+                   ((memq (formc-sighting! (jolt-text-hash60 scm)) '(#f queued))
+                    (eval datum (interaction-environment)))
+                   ((aot-enqueue-job! (list 'form path scm traced? name (sa-compile-settings)))
+                    (formc-queued! (jolt-text-hash60 scm))
+                    (set! formc-queued (+ formc-queued 1))
+                    (eval datum (interaction-environment)))
+                   (else
+                    ;; no worker: compile here once, store it, and run what was stored
+                    (let-values (((hdr fasl) (formc-compile scm traced? datum)))
+                      (set! formc-stores (+ formc-stores 1))
+                      (formc-store! path hdr fasl)
+                      (load-compiled-from-port (open-bytevector-input-port fasl))))))))))))
+;; --- deferred fn bodies --------------------------------------------------------
+;; A top-level (defn …) loads as glue (rt.ss jolt-eval-top-form): the def runs
+;; interpreted and its body, a deferred stand-in, compiles on the first call
+;; (deferred-fn-force!). That compile is most of what a defn costs, so it goes
+;; through the cache too, under the body's own text: (lambda (NAME…) BODY) as
+;; printed, with the trace mode, the compile settings and the marker table's
+;; name (a traced body's source objects name it) in the header, which a hit
+;; compares whole as the form entries' does. A body compiled once in a process
+;; runs through plain eval; one compiled again (a reload calling it) is
+;; compiled to a fasl here, stored, and run from it, so the next process loads
+;; it. Compiled here and not by the worker: a traced body's source objects are
+;; offsets into its form's text, which the body's own text cannot reproduce.
+(define formc-deferred-hits 0)
+(define formc-deferred-stores 0)
+(define (formc-deferred-header key form)
+  (string->utf8
+   (string-append "d " (if (car key) "t " "u ")
+                  (format "~s" (sa-compile-settings)) "
+"
+                  (let ((nm (cdr key))) (if (string? nm) nm "")) "
+"
+                  (format "~s" (if (annotation? form) (annotation-stripped form) (formc-strip form))))))
+;; FORM without annotations: (lambda NAMES BODY) is a fresh list over a BODY as
+;; read, which is annotated on the traced path.
+(define (formc-strip x)
+  (cond ((annotation? x) (annotation-stripped x))
+        ((pair? x) (cons (formc-strip (car x)) (formc-strip (cdr x))))
+        ((vector? x) (vector-map formc-strip x))
+        (else x)))
+(define (formc-deferred-compile code)
+  (let ((key (deferred-code-cache code)) (form (deferred-code-form code)))
+    (if (not (and key (formc-enabled?)))
+        (eval form (interaction-environment))
+        (let* ((hdr (formc-deferred-header key form))
+               (h (jolt-text-hash60 (utf8->string hdr)))
+               (path (string-append (aot-generation-dir) "/forms/"
+                                    (number->string (modulo h 256) 16) "/d"
+                                    (number->string h 36) "-"
+                                    (number->string (bytevector-length hdr) 36)))
+               (hit (formc-lookup path (lambda () hdr))))
+          (cond
+            (hit (set! formc-deferred-hits (+ formc-deferred-hits 1))
+                 (load-compiled-from-port hit))
+            ((not (formc-sighting! h)) (eval form (interaction-environment)))
+            (else
+             (let-values (((p get) (open-bytevector-output-port)))
+               (compile-to-port (list form) p)
+               (let ((fasl (get)))
+                 (set! formc-deferred-stores (+ formc-deferred-stores 1))
+                 (formc-store! path hdr fasl)
+                 (load-compiled-from-port (open-bytevector-input-port fasl))))))))))
+(jolt-deferred-compile-install! formc-deferred-compile)
+
+;; A built app without the compiler has no compile-eval.ss and so no seam to
+;; install into (probed by name, like jolt-compile-eval-form above).
+(let ((install (sa-baked-global 'jolt-ce-run-datum-install!)))
+  (when (procedure? install) (install jolt-form-cache-run)))
+;; this process's counts, for the worker smoke (test/chez/form-cache-worker-smoke.sh)
+(def-var! "jolt.host" "form-cache-stats"
+  (lambda ()
+    (jolt-hash-map (keyword #f "hits") formc-hits (keyword #f "misses") formc-misses
+                   (keyword #f "stores") formc-stores (keyword #f "queued") formc-queued)))

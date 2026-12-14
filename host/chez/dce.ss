@@ -21,13 +21,24 @@
 ;; or a constant) -- see dce-def-init-runs?. Optional, #f when not given: keep
 ;; records are roots anyway and prelude records are never rooted by it.
 (define (dce-rec keep? fqn refs str . init-runs)
-  (vector keep? fqn refs str (and (pair? init-runs) (car init-runs) #t) #f))
+  (vector keep? fqn refs str (and (pair? init-runs) (car init-runs) #t) #f #f))
+;; A kept app form of namespace NS: only the diagnostics read NS, so a refusal
+;; names where the form is rather than "<form>".
+(define (dce-rec-kept-in refs str ns)
+  (vector #t #f refs str #f #f ns))
 ;; A top-level form of namespace NS other than clojure.core (a defmethod, a
 ;; declare, a fn-form registration): it runs when NS loads, so it is kept, and
 ;; its refs are roots, only when NS is live -- required (an "ns:NS" ref) or
 ;; holding a reached def. See dce-reach.
 (define (dce-rec-gated refs str ns)
-  (vector #t #f refs str #f ns))
+  (vector #t #f refs str #f ns ns))
+;; The namespace a record's form came from, when known (#f for the prelude's own).
+(define (dce-rec-origin-ns r) (and (fx> (vector-length r) 6) (vector-ref r 6)))
+;; How a diagnostic names a record: its def, else the namespace its form is in.
+(define (dce-rec-label r)
+  (or (dce-rec-fqn r)
+      (let ((ns (dce-rec-origin-ns r)))
+        (if ns (string-append "<a top-level form in " ns ">") "<form>"))))
 (define (dce-rec-gate-ns r) (vector-ref r 5))
 (define (dce-rec-init-runs? r) (vector-ref r 4))
 (define (dce-rec-keep? r) (vector-ref r 0))
@@ -118,6 +129,28 @@
            (if (jolt-nil? s)
                acc
                (fold-left (lambda (a x) (dce-const-ns-refs x a)) acc (seq->list s)))))))
+;; A record value in quoted data (a #ns.Rec{...} literal the reader built) is
+;; rebuilt through its type's map->Rec by name (literals.clj emit-quoted-record),
+;; which no :var node names, so the quote itself references that factory.
+(define (dce-record-refs v acc)
+  (if (or (symbol-t? v) (string? v) (keyword-t? v) (number? v) (char? v) (boolean? v) (jolt-nil? v))
+      acc
+      (let* ((dtag (hc-deftype-value-tag v))
+             (factory (lambda (tag prefix)
+                        (let ((i (let loop ((k (- (string-length tag) 1)))
+                                   (if (char=? (string-ref tag k) #\.) k (loop (- k 1))))))
+                          (string-append (substring tag 0 i) "/" prefix
+                                         (substring tag (+ i 1) (string-length tag))))))
+             (acc (cond ((jrec-record? v) (cons (factory (jrec-tag v) "map->") acc))
+                        ((jolt-nil? dtag) acc)
+                        (else (cons (factory dtag "->") acc))))
+             ;; a deftype is no seq: walk its field values instead
+             (s (if (jolt-nil? dtag)
+                    (guard (e (#t jolt-nil)) (jolt-seq v))
+                    (jolt-seq (hc-deftype-value-fields v)))))
+        (if (jolt-nil? s)
+            acc
+            (fold-left (lambda (a x) (dce-record-refs x a)) acc (seq->list s))))))
 (define (dce-collect-refs acc node)
   (let ((op (jolt-get node dce-kw-op)))
     (cond ((or (eq? op dce-kw-var) (eq? op dce-kw-the-var))
@@ -142,6 +175,7 @@
                                                (dce-const-ns-refs (jolt-get arg dce-kw-form) a))
                                              acc (seq->list args)))))
                      (fold-left dce-collect-refs acc (seq->list args)))))))
+          ((eq? op dce-kw-quote) (dce-record-refs (jolt-get node dce-kw-form) acc))
           (else (dce-reduce-children dce-collect-refs acc node)))))
 
 ;; The fqn of a bare top-level def (the only prunable IR form), else #f.
@@ -744,7 +778,7 @@
                           (when (and (hashtable-ref bail-ht ref #f)
                                      (or (not allowed?) (blocks? ref)))
                             (set! bail #t)
-                            (let ((pair (cons (or fqn "<form>") ref)))
+                            (let ((pair (cons (dce-rec-label r) ref)))
                               (when (and (< (length why) 6) (not (member pair why)))
                                 (set! why (cons pair why))))
                             (when (and hintable? (not (member fqn hint)))
@@ -758,7 +792,7 @@
                                      (not (and allowed? (string=? ref dce-dynamic-load-ref))))
                             (set! needs-compiler #t)
                             ;; named in the shake's diagnostic, like a bail's why
-                            (let ((pair (cons (or fqn "<form>") ref)))
+                            (let ((pair (cons (dce-rec-label r) ref)))
                               (when (and (< (length compile-why) 6) (not (member pair compile-why)))
                                 (set! compile-why (cons pair compile-why))))))
                         refs)))))

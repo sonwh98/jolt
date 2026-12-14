@@ -108,6 +108,13 @@
 (define (sa-total-memory-bytes)
   9223372036854775807)
 
+;; (sa-static-memory-bytes) -> exact integer
+;; The boot image's share of sa-bytes-allocated, which the heap ceiling leaves
+;; out. Contract: bytes the program's data can never use. Degradation: 0 --
+;; Gambit installs no ceiling, and has no static generation to report.
+(define (sa-static-memory-bytes)
+  0)
+
 ;; (sa-max-memory-bytes) -> exact integer
 ;; Peak heap bytes since the last sa-reset-max-memory-bytes! -- the high-water
 ;; mark behind jolt.host/maximum-memory-bytes (not the JVM's maxMemory, which
@@ -136,6 +143,10 @@
 ;; (sa-gc-set-collect-guard! guard): no collection hook to run it from (above),
 ;; and Gambit's collector starts no threads of its own; nothing to do.
 (define (sa-gc-set-collect-guard! guard) (void))
+
+;; (sa-gc-set-cleanup-wakeup! wakeup): no collection hook to call it after
+;; (above); nothing to do.
+(define (sa-gc-set-cleanup-wakeup! wakeup) (void))
 
 ;; (sa-gc-install-stall-watch! seconds on-stall) -> boolean
 ;; Permitted degradation: Gambit's collector is not a rendezvous of active
@@ -181,12 +192,6 @@
 ;; process must not share with code another emitted. Degradation: none.
 (define (sa-epoch-ms)
   (inexact->exact (floor (* (time->seconds (current-time)) 1000))))
-
-;; (sa-process-id) -> exact integer
-;; The operating-system id of this process. Contract: differs between two
-;; processes alive at the same time -- with sa-epoch-ms, the salt that keeps ids
-;; one process compiled from colliding with another's. Degradation: none.
-(define (sa-process-id) (##os-getpid))
 
 ;; ---- R5: io remainder (mtime) + the last GC hook -----------------------------
 
@@ -277,12 +282,24 @@
 ;; 64-bit integer and back; the high-word pair is the upper 32 bits of it.
 (define (sa-flonum->bits x) (##flonum->ieee754-64 x))
 (define (sa-bits->flonum b) (##ieee754-64->flonum b))
+(define (sa-flonum->s64 x)
+  (let ((u (##flonum->ieee754-64 x)))
+    (if (>= u 9223372036854775808) (- u 18446744073709551616) u)))
+(define (sa-s64->flonum s)
+  (##ieee754-64->flonum (if (< s 0) (+ s 18446744073709551616) s)))
+(define (sa-flonum->f32-bits x) (##flonum->ieee754-32 x))
+(define (sa-f32-bits->flonum b) (##ieee754-32->flonum b))
 (define (sa-flonum-hi32 x) (quotient (##flonum->ieee754-64 x) 4294967296))
 (define (sa-flonum-lo32 x) (remainder (##flonum->ieee754-64 x) 4294967296))
 ;; (sa-bignum-s64? x): whether a bignum lies in signed 64 bits, [-2^63, 2^63).
 (define (sa-bignum-s64? x)
   (and (>= x -9223372036854775808) (<= x 9223372036854775807)))
 (define (sa-hi32->flonum h) (##ieee754-64->flonum (* h 4294967296)))
+;; (sa-define-sourced-syntax name transformer): define-syntax. Gambit's frames
+;; carry no return-point source a sampler reads, so there is nothing to carry.
+(define-syntax sa-define-sourced-syntax
+  (syntax-rules ()
+    ((_ name transformer) (define-syntax name transformer))))
 
 (define (sa-endian)
   'little)
@@ -486,6 +503,20 @@
 (define (sa-baked-global sym)
   #f)
 
+;; (sa-top-level-set! sym v) -> unspecified
+;; Write the top-level binding of SYM. Degradation: raises — only a Chez
+;; `jolt build` drops a linked def's setter, so nothing here calls it.
+(define (sa-top-level-set! sym v)
+  (error 'sa-top-level-set! "no setter-less linked defs on this target" sym))
+
+;; (sa-expand-around! around) -> unspecified
+;; Run every expansion in the process as (AROUND THUNK). Contract: AROUND sees
+;; every expansion. Degradation: a no-op. The Chez target needs it because
+;; interleaved expansions fault there (a fiber preempted partway through one,
+;; or two threads at once); jolt's fibers do not preempt on this target.
+(define (sa-expand-around! around)
+  #f)
+
 ;; (sa-compile-file src so profile) -> void
 ;; Compile the Scheme source file SRC to the native object SO under PROFILE.
 ;; Contract: native compilation of SRC to SO. Degradation: raise a
@@ -495,6 +526,13 @@
 ;; condition's.
 (define (sa-compile-file src so profile)
   (error 'sa-compile-file "native compilation is unsupported on the gambit target" src))
+
+;; (sa-compile-settings) -> alist
+;; The compiler's current settings as sa-compile-file's profile keys. Gambit
+;; compiles nothing natively at run time: '() (the documented degradation).
+(define (sa-compile-settings) '())
+;; (sa-call-with-compile-settings settings thunk): nothing to set, so (thunk).
+(define (sa-call-with-compile-settings settings thunk) (thunk))
 
 ;; (sa-make-boot-file out base-boots) -> void
 ;; Assemble the boot file OUT from the base boot files BASE-BOOTS. Contract:
@@ -536,8 +574,14 @@
 ;; No engine timer per thread to drive a sampler from, so this tier degrades:
 ;; jolt.profile reports sampling as unsupported.
 (define (sa-stack-walk k cap proc) #f)
+(define (sa-continuation-frame-names) (quote ()))
+;; Gambit's collector is its own: no deferral, no cap
+(define (sa-call-deferring-collections budget thunk) (thunk))
+(define (sa-gc-defer-cap! bytes) (if #f #f))
 (define (sa-frame-source-pair frame) #f)
+(define (sa-frame-inspector frame) #f)
 (define (sa-code-name code) #f)
+(define (sa-procedure-code p) #f)
 (define (sa-thread-cpu-nanos) 0)
 ;; The shared lazy-bridge.ss fork wrapper asks the Chez tick scheduler whether a
 ;; new thread should join the sampler (host/chez/ticks.ss). Never, here.
@@ -727,6 +771,17 @@
 ;; --- capability-unchecked ---------------------------------------------------
 ;; The unchecked fixnum / vector primitives (CONTRACT.txt): this target expands
 ;; them to the checked primitives — the permitted degradation.
+;; (sa-with-spin-lock b e): Gambit's threads are green threads on one OS thread,
+;; so the box's lock word is claimed through sa-box-cas! (itself under a mutex);
+;; a holder preempted mid-section resumes when the waiter's quantum ends.
+;; As on Chez, e must not raise: nothing releases the word on a non-local exit.
+(define-syntax sa-with-spin-lock
+  (syntax-rules ()
+    ((_ b e)
+     (let retry ()
+       (if (sa-box-cas! b #f #t)
+           (let ((r e)) (set-box! b #f) r)
+           (begin (thread-yield!) (retry)))))))
 (define-syntax sa-ufx+ (syntax-rules () ((_ a b) (fx+ a b))))
 (define-syntax sa-ufx- (syntax-rules () ((_ a b) (fx- a b))))
 (define-syntax sa-ufx<? (syntax-rules () ((_ a b) (fx<? a b))))
@@ -767,6 +822,59 @@
   (syntax-rules () ((_ bv at) (##ieee754-64->flonum (sa-g-bv-uint bv at 8)))))
 (define-syntax sa-ubytevector-ieee-double-native-set!
   (syntax-rules () ((_ bv at x) (sa-g-bv-uint-set! bv at 8 (##flonum->ieee754-64 x)))))
+(define (sa-g-bv-uint-ord bv at width ord)
+  (if (eq? ord 'big)
+      (let loop ((k 0) (acc 0))
+        (if (= k width) acc (loop (+ k 1) (+ (* acc 256) (u8vector-ref bv (+ at k))))))
+      (let loop ((k (- width 1)) (acc 0))
+        (if (< k 0) acc (loop (- k 1) (+ (* acc 256) (u8vector-ref bv (+ at k))))))))
+(define (sa-g-bv-uint-ord-set! bv at width ord n)
+  (if (eq? ord 'big)
+      (let loop ((k (- width 1)) (n n))
+        (when (>= k 0)
+          (u8vector-set! bv (+ at k) (bitwise-and n 255))
+          (loop (- k 1) (arithmetic-shift n -8))))
+      (let loop ((k 0) (n n))
+        (when (< k width)
+          (u8vector-set! bv (+ at k) (bitwise-and n 255))
+          (loop (+ k 1) (arithmetic-shift n -8))))))
+(define-syntax sa-ubytevector-u16-ref
+  (syntax-rules () ((_ bv at ord) (sa-g-bv-uint-ord bv at 2 ord))))
+(define-syntax sa-ubytevector-s16-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((u (sa-g-bv-uint-ord bv at 2 ord)))
+       (if (< u 32768) u (- u 65536))))))
+(define-syntax sa-ubytevector-u16-set!
+  (syntax-rules () ((_ bv at v ord) (sa-g-bv-uint-ord-set! bv at 2 ord v))))
+(define-syntax sa-ubytevector-u32-ref
+  (syntax-rules () ((_ bv at ord) (sa-g-bv-uint-ord bv at 4 ord))))
+(define-syntax sa-ubytevector-s32-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((u (sa-g-bv-uint-ord bv at 4 ord)))
+       (if (< u 2147483648) u (- u 4294967296))))))
+(define-syntax sa-ubytevector-u32-set!
+  (syntax-rules () ((_ bv at v ord) (sa-g-bv-uint-ord-set! bv at 4 ord v))))
+(define-syntax sa-ubytevector-u64-ref
+  (syntax-rules () ((_ bv at ord) (sa-g-bv-uint-ord bv at 8 ord))))
+(define-syntax sa-ubytevector-s64-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((u (sa-g-bv-uint-ord bv at 8 ord)))
+       (if (< u 9223372036854775808) u (- u 18446744073709551616))))))
+(define-syntax sa-ubytevector-u64-set!
+  (syntax-rules () ((_ bv at v ord) (sa-g-bv-uint-ord-set! bv at 8 ord v))))
+(define-syntax sa-ubytevector-s64-set!
+  (syntax-rules () ((_ bv at v ord) (sa-g-bv-uint-ord-set! bv at 8 ord v))))
+(define-syntax sa-ubytevector-ieee-single-ref
+  (syntax-rules () ((_ bv at ord) (##ieee754-32->flonum (sa-g-bv-uint-ord bv at 4 ord)))))
+(define-syntax sa-ubytevector-ieee-single-set!
+  (syntax-rules () ((_ bv at x ord) (sa-g-bv-uint-ord-set! bv at 4 ord (##flonum->ieee754-32 x)))))
+(define-syntax sa-ubytevector-ieee-double-ref
+  (syntax-rules () ((_ bv at ord) (##ieee754-64->flonum (sa-g-bv-uint-ord bv at 8 ord)))))
+(define-syntax sa-ubytevector-ieee-double-set!
+  (syntax-rules () ((_ bv at x ord) (sa-g-bv-uint-ord-set! bv at 8 ord (##flonum->ieee754-64 x)))))
 ;; gambit's vector-copy! / string-copy! have the R7RS shape already
 (define (sa-vector-copy-range! to at from start end)
   (vector-copy! to at from start end))

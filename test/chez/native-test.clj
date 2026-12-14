@@ -28,7 +28,12 @@
 (def failures (atom []))
 (defn fail! [msg] (swap! failures conj msg) (println "FAIL" msg))
 
-(def work-dir (str (System/getProperty "user.dir") "/target/native-test"))
+;; One directory per process: make runs native and nativesan at once under -j,
+;; and with a shared directory each rebuilt the other's jn_tN.dylib while the
+;; other had it loaded, so a run read a truncated object (invalid ELF header,
+;; file too short) or crashed in one at exit. A run that passes removes its own.
+(def work-dir (str (System/getProperty "user.dir") "/target/native-test/"
+                   (.pid (ProcessHandle/current))))
 (.mkdirs (java.io.File. work-dir))
 
 ;; A per-library allocation tracker: every live block in a small registry, a
@@ -748,11 +753,69 @@
             (str/includes? (:c (compile-region '[^long n] '((sum-pick (long-array 3) 0 n)))) "JN_FRAME() <") false)
   (check-eq "a recursive helper checks the stack" (str/includes? (:c deep-c) "JN_FRAME() <") true))
 
-;; (if c x nil) is a nil-typed if, so the region answers nil in both halves
-(check-run "a when beside nil answers nil" '[^long x] '((when (> x 0) (* x 2))) [[3] [-1]])
-(check-run "an if beside nil in a let answers nil" '[^long x] '((let [y 1] (if (> x 0) (+ x y) nil))) [[3] [-1]])
+;; an if with a value on one branch and nil on the other can only answer nil (a
+;; region has no nullable values), so where its value is used it is refused,
+;; pointing at the missing else; plain Clojure would answer the value
+(def missing-else #"answers nil on both branches.*(line \d+)?")
+(check-reject "a when beside nil" '[^long x] '((when (> x 0) (* x 2))) missing-else)
+(check-reject "an if beside nil in a let" '[^long x] '((let [y 1] (if (> x 0) (+ x y) nil))) missing-else)
+(check-reject "a one-armed if" '[^double x] '((if (< x 1.0) 2.0)) missing-else)
+(check-reject "a nil then beside a value" '[^long x] '((if (> x 0) nil x)) missing-else)
+(check-reject "a when-not beside nil" '[^long x] '((when-not (> x 0) x)) missing-else)
+(check-reject "an if-not beside nil" '[^long x] '((if-not (> x 0) x)) missing-else)
+(check-reject "a cond without a catch-all" '[^long x] '((cond (< x 0) -1 (= x 0) 0)) missing-else)
+(check-reject "a when as a do's value" '[^long x] '((do (inc x) (when (> x 0) x))) missing-else)
+(check-reject "a when inside a value if" '[^long x ^boolean b] '((if b (when (> x 0) x) nil)) missing-else)
+(check-reject "a when as a loop's value" '[^long n]
+              '((loop [i 0] (if (< i n) (recur (inc i)) (when (> i 3) i)))) missing-else)
+(check-reject "a when in an operand" '[^long x] '((+ 1 (when (> x 0) x))) missing-else)
+(check-reject "a when as a let init" '[^long x] '((let [y (when (> x 0) x)] 1)) missing-else)
+(check-reject "a when as a test" '[^long x] '((if (when (> x 0) true) 1 2)) missing-else)
+(check-reject "a when as an aset value" '[^doubles a ^long x] '((aset a 0 (when (> x 0) 1.0)) 0) missing-else)
 (defnative maybe-five [c] (when c 5))
-(check-run "a helper's when beside nil answers nil" '[^boolean c] '((maybe-five c)) [[true] [false]])
+(check-reject "a helper's when beside nil" '[^boolean c] '((maybe-five c)) missing-else)
+(check-reject "a helper's when in an operand" '[^boolean c] '((+ 1 (maybe-five c))) missing-else)
+(defnative maybe-cond [x] (cond (pos? x) 1 (neg? x) -1))
+(check-reject "a helper's cond without a catch-all" '[^long x] '((maybe-cond x)) missing-else)
+;; statement position discards the value, so the same forms still compile there
+(check-run "a when in statement position" '[^doubles a ^long x]
+           '((when (> x 0) (aset a 0 2.0)) (aget a 0)) [[(da 1.0) 3] [(da 1.0) -1]] :raw true)
+(check-run "a cond without a catch-all in statement position" '[^doubles a ^long x]
+           '((cond (> x 0) (aset a 0 2.0) (< x 0) (aset a 0 3.0)) (aget a 0))
+           [[(da 1.0) 3] [(da 1.0) -1] [(da 1.0) 0]] :raw true)
+(check-run "a when in a dotimes body" '[^doubles a]
+           '((dotimes [i (alength a)] (when (neg? (aget a i)) (aset a i 0.0))) (aget a 1))
+           [[(da 1.0 -2.0 3.0)]] :raw true)
+(defnative clamp-first! [a] (when (> (aget a 0) 1.0) (aset a 0 1.0)))
+(check-run "a helper's when called as a statement" '[^doubles a]
+           '((clamp-first! a) (aget a 0)) [[(da 5.0)] [(da 0.5)]] :raw true)
+;; a nil-armed if whose other branch has no value either is not a dropped value
+(check-run "a when around a statement-only body as the result" '[^long n]
+           '((when (> n 0) (dotimes [i n] (inc i)))) [[3] [0]])
+;; a cond ending in a `true` or `:else` clause never reaches (cond)'s nil, so it
+;; answers its clauses' values like plain Clojure
+(check-run "a cond with a true catch-all answers its value" '[^double x]
+           '((cond (< x 0.0) 1.0 (< x 1.0) 2.0 true 3.0)) [[-1.0] [0.5] [2.0]] :raw true)
+(check-run "a cond with an :else catch-all answers its value" '[^long x]
+           '((cond (< x 0) -1 (= x 0) 0 :else (* x 2))) [[-5] [0] [7]] :raw true)
+(check-run "a cond catch-all inside a loop" '[^long n]
+           '((loop [i 0 s 0] (if (< i n) (recur (inc i) (+ s (cond (zero? (rem i 2)) i :else 1))) s)))
+           [[0] [5] [10]] :raw true)
+(defnative sign-of [x] (cond (pos? x) 1 (neg? x) -1 :else 0))
+(check-run "a helper's cond catch-all answers its value" '[^long x] '((sign-of x)) [[4] [-4] [0]] :raw true)
+(check-run "when true answers its body" '[^long x] '((when true (+ x 1))) [[1]] :raw true)
+;; any test the form settles takes its branch without analyzing the other:
+;; (not <literal>) from when-not / if-not, false and nil, other truthy literals
+(check-run "when-not false answers its body" '[^long x] '((when-not false (+ x 3))) [[1]] :raw true)
+(check-run "if-not false with a nil else answers its then" '[^double x]
+           '((if-not false (+ x 3.0) nil)) [[1.0]] :raw true)
+(check-run "if false with a nil then answers its else" '[^double x]
+           '((if false nil (+ x 4.0))) [[1.0]] :raw true)
+(check-run "if nil answers its else" '[^long x] '((if nil (+ x 1) (+ x 5))) [[1]] :raw true)
+(check-run "a cond with a number or string catch-all answers its value" '[^double x]
+           '((+ (cond (< x 0.0) 1.0 1 6.0) (cond (< x 0.0) 1.0 "else" 7.0))) [[-1.0] [0.5]] :raw true)
+(check-reject "a cond without a catch-all is refused where its value is used" '[^long x]
+              '((cond (> x 0) (* x 2) (< x 0) (- x))) missing-else)
 
 (check-reject "a helper returning an array the region borrowed" '[^doubles xs] '((alength (leak-borrowed xs)))
               #"only borrowed from its caller.*pass \(aclone x\)")
@@ -923,6 +986,24 @@
 (check-reject "recur not in tail position" '[]
               '((loop [i 0] (do (recur (inc i)) i))) #"tail position")
 (check-reject "unknown function" '[^long a] '((println a)) #"not allowed")
+;; the head is judged before its arguments: an unsupported call names itself,
+;; not whichever unsupported argument it was passed
+(check-reject "unknown function, unsupported argument" '[^long a]
+              '((println "hi")) #"not allowed in a native region: println")
+(check-reject "unknown function, function argument" '[^doubles xs]
+              '((map inc xs)) #"not allowed in a native region: map")
+;; a literal carries no line of its own: report the enclosing form's
+(check-reject "literal reports its form's line" '[^long a]
+              (list (with-meta '(+ a :k) {:line 7})) #"not allowed in a native region: :k \(line 7\)")
+;; a body that is only a literal reports the line of the (native ...) form
+(let [m (try (eval (with-meta '(jolt.native/native [^long a] :k) {:line 31})) nil
+             (catch Throwable e (ex-message e)))]
+  (when-not (and m (re-find #":k \(line 31\)" m))
+    (fail! (str "bare literal body reports the native form's line: got " (pr-str m)))))
+;; a literal in a helper's body reports the helper's line, not its caller's
+(eval (with-meta '(jolt.native/defnative literal-helper [x] :k) {:line 501}))
+(check-reject "helper literal reports the helper's line" '[^long a]
+              (list (with-meta '(literal-helper a) {:line 7})) #":k \(line 501\)")
 
 ;; --- stack arrays: small constant-size arrays that stay in the function -----
 ;; (jolt.native.stack) live in a frame buffer: no calloc, no free. The tracker
@@ -1881,4 +1962,6 @@
       (println "native-test:" @golden-checked "outcomes matched golden.edn")))
 (if (seq @failures)
   (do (println (count @failures) "native-test failure(s)") (System/exit 1))
-  (println "NATIVE OK"))
+  (do (doseq [^java.io.File f (.listFiles (java.io.File. ^String work-dir))] (.delete f))
+      (.delete (java.io.File. ^String work-dir))
+      (println "NATIVE OK")))

@@ -10,7 +10,8 @@
 # tree restored from a cache or patched by an earlier step is left alone.
 #
 # The patches change the C kernel and Scheme sources (s/7.ss, s/inspect.ss,
-# s/vfasl.ss, s/arm64.ss, s/x86_64.ss, s/syntax.ss, s/cp0.ss), so the kernel and boot files must come
+# s/vfasl.ss, s/arm64.ss, s/x86_64.ss, s/syntax.ss, s/cp0.ss, s/cpnanopass.ss,
+# s/np-languages.ss), so the kernel and boot files must come
 # from the same patched build, which configure + make + install from one tree
 # guarantees. A jolt built against a stock Chez (Homebrew, a distro) still
 # works; it just pays the stock price for collect-safe foreign calls (see the
@@ -18,8 +19,11 @@
 # keeps stock Chez's placement of C arguments past the registers, and has no
 # signal relay, so sun.misc.Signal falls back to blocking signals up front
 # (host/chez/java/concurrency.ss), has no signal that ends a blocking call, so
-# FileChannel.lock waits by polling (host/chez/java/nio-file.ss), and records no inlining information for a
-# top-level definition (sa-define-inlinable! defines it, uninlined).
+# FileChannel.lock and a channel read or write on a FIFO or socket wait by
+# polling (host/chez/java/nio-file.ss), records no inlining information for a
+# top-level definition (sa-define-inlinable! defines it, uninlined), and keeps
+# the s-expressions in what jolt compiles at run time's inspector information,
+# roughly doubling a compiled namespace's heap and .so.
 set -eu
 
 src=${1:?usage: apply-chez-patches.sh <chez-src>}

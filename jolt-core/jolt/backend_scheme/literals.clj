@@ -5,9 +5,11 @@
   quote pool is bound."
   (:require [clojure.string :as str]
             [jolt.host
-             :refer [form-sym? form-sym-name form-sym-ns form-sym-meta form-list? form-vec? form-map? form-set? form-char? form-literal? form-elements form-vec-items form-map-pairs form-set-items form-char-code form-regex? form-regex-source form-inst? form-inst-source form-uuid? form-uuid-source form-bigdec? form-bigdec-source form-class-value? form-class-value-name form-coll-meta]]
+             :refer [form-sym? form-sym-name form-sym-ns form-sym-meta form-list? form-vec? form-map? form-set? form-char? form-literal? form-elements form-vec-items form-map-pairs form-set-items form-char-code form-regex? form-regex-source form-inst? form-inst-source form-uuid? form-uuid-source form-bigdec? form-bigdec-source form-class-value? form-class-value-name form-coll-meta
+                     form-bigdec-value? form-bigdec-value-source form-inst-value? form-inst-value-source
+                     form-uuid-value? form-uuid-value-source form-float-value? form-float-value-double]]
             [jolt.backend-scheme.names :refer [chez-str-lit]]
-            [jolt.backend-scheme.hoist :refer [hoist-const]]))
+            [jolt.backend-scheme.hoist :refer [hoist-const hoisted-line-text]]))
 
 (defn emit-const [v]
   (cond
@@ -43,7 +45,7 @@
 ;; quote is just that literal data. The form is walked via the jolt.host form-*
 ;; contract (the portable seam the analyzer uses), NOT host-native predicates, so
 ;; this stays host-neutral — the contract walks the host's reader forms.
-(declare emit-quoted)
+(declare emit-quoted quoted-same? quoted-same-coll?)
 
 ;; --- sharing the quoted constructions ----------------------------------------
 ;; emit-quoted renders a form as the constructor calls that rebuild it, and it
@@ -165,6 +167,15 @@
     ;; (first '[1.5M]) was an opaque object printing as #bigdec "1.5", = to
     ;; nothing, and (eval '(+ 1.5M 1)) could not compile it.
     (form-bigdec? form) (str "(jolt-bigdec-from-string " (chez-str-lit (form-bigdec-source form)) ")")
+    ;; ...and the VALUES themselves: a macro's 1M/#inst/#uuid argument is the
+    ;; value the reader builds (host-contract.ss hc-literal-form->value), so a
+    ;; quote it lands under holds one, as does a quote a macro builds around a
+    ;; value it computed. Each rebuilds from its canonical text, as the analyzer's
+    ;; value leaves do; a Float, which has no literal, through its cast.
+    (form-bigdec-value? form) (str "(jolt-bigdec-from-string " (chez-str-lit (form-bigdec-value-source form)) ")")
+    (form-inst-value? form) (str "(jolt-inst-from-string " (chez-str-lit (form-inst-value-source form)) ")")
+    (form-uuid-value? form) (str "(jolt-uuid-from-string " (chez-str-lit (form-uuid-value-source form)) ")")
+    (form-float-value? form) (str "(jolt-float " (emit-const (form-float-value-double form)) ")")
     :else nil))
 
 ;; a quoted custom #tag with no registered reader -> a tagged-literal value
@@ -181,10 +192,34 @@
     (q-intern (str "(jolt-tagged-literal (jolt-symbol " (if tns (chez-str-lit tns) "#f") " "
                    (chez-str-lit tn) ") " (emit-quoted (get form :form)) ")"))))
 
+;; A record value (a #ns.Rec{...} literal the reader built, quoted or not) is
+;; rebuilt through its type's map->Rec from its fields and extension keys, the
+;; record's metadata around it. The tag's namespace is the one as written, which
+;; is where defrecord interned the factory.
+(defn- emit-quoted-record [form tag]
+  (let [i (str/last-index-of tag ".")
+        ctor (str "((var-deref " (chez-str-lit (subs tag 0 i)) " "
+                  (chez-str-lit (str "map->" (subs tag (inc i)))) ") "
+                  (emit-quoted-map-value (into {} form)) ")")
+        m (meta form)]
+    (q-intern (if (seq m) (str "(jolt-with-meta " ctor " " (emit-quoted m) ")") ctor))))
+
+;; A deftype instance is rebuilt through its type's ->T from its field values in
+;; declaration order, as the JVM compiler emits an IType constant through its
+;; constructor.
+(defn- emit-quoted-deftype [form tag]
+  (let [i (str/last-index-of tag ".")]
+    (q-intern (str "((var-deref " (chez-str-lit (subs tag 0 i)) " "
+                   (chez-str-lit (str "->" (subs tag (inc i)))) ")"
+                   (apply str (map #(str " " (emit-quoted %)) (jolt.host/deftype-value-fields form)))
+                   ")"))))
+
 ;; plain jolt VALUES (metadata maps and anything nested in them), after the
-;; reader forms: a tagged literal first, since it is a map too.
+;; reader forms: a record and a tagged literal first, since both are maps too.
 (defn- emit-quoted-value [form]
   (cond
+    (jolt.host/record-value-tag form) (emit-quoted-record form (jolt.host/record-value-tag form))
+    (jolt.host/deftype-value-tag form) (emit-quoted-deftype form (jolt.host/deftype-value-tag form))
     (and (map? form) (= :jolt/tagged (get form :jolt/type))) (emit-quoted-tagged form)
     (map? form) (emit-quoted-map-value form)
     (vector? form) (q-intern (str "(jolt-vector " (str/join " " (map emit-quoted form)) ")"))
@@ -223,7 +258,7 @@
         ;; one runtime call that builds {:line l :column c}, rather than a map
         ;; literal emitted (pairs sorted, keys re-emitted) once per list --
         ;; that doubled the compile time of a quoted form (natives-meta.ss)
-        (str "(jolt-with-pos " ctor " " l " " c ")")
+        (str "(jolt-with-pos " ctor " " (hoisted-line-text l) " " c ")")
         (str "(jolt-with-meta " ctor " " (emit-quoted m) ")")))
     ctor))
 ;; A list or vector's construction. One carrying only the reader's position --
@@ -249,7 +284,7 @@
     (if pos
       ;; spelled out, so each runtime name appears as itself (deadhost)
       (str "(" (if (= ctor "jolt-list") "jolt-list-pos" "jolt-vector-pos")
-           " " (nth pos 0) " " (nth pos 1) " " body ")")
+           " " (hoisted-line-text (nth pos 0)) " " (nth pos 1) " " body ")")
       ;; byte-identical to the rendering before positions, the bare one included
       (quoted-meta-text form (str "(" ctor " " body ")")))))
 ;; A set or map arrives already pooled (its sorted rendering interns itself);
@@ -277,3 +312,42 @@
     (form-map? form) (with-quoted-meta form (emit-quoted-map (form-map-pairs form)))
     :else (or (emit-quoted-sourced form) (emit-quoted-value form))))
 
+
+;; Whether A and B quote to the same construction: (= (emit-quoted a)
+;; (emit-quoted b)) with no pool and no quote metadata bound, but walked
+;; together and not rendered. Lists, vectors and reader maps compare item by
+;; item, taking emit-quoted's own branch on each side; anything else compares
+;; its emitted text, which for a leaf is short. It can answer false where the
+;; texts agree (a reader list against a seq value, both "(jolt-list ...)"),
+;; never true where they differ. The fn-source registration check
+;; (fnsrc.clj fnsrc-row-src) asks it once per fn literal; rendering both sides
+;; to text made a chain of N nested literals cost O(N^3).
+(defn- quoted-branch [form]
+  (cond
+    (or (form-char? form) (form-literal? form) (form-sym? form) (form-set? form)) :text
+    (form-list? form) :list
+    (form-vec? form) :vec
+    (form-map? form) :map
+    :else :text))
+(defn- quoted-items-same? [xs ys]
+  (and (= (count xs) (count ys))
+       (loop [xs (seq xs) ys (seq ys)]
+         (cond (nil? xs) true
+               (quoted-same? (first xs) (first ys)) (recur (next xs) (next ys))
+               :else false))))
+;; A symbol with no metadata quotes to its namespace and name alone.
+(defn- bare-sym? [x]
+  (and (form-sym? x) (let [m (form-sym-meta x)] (or (nil? m) (zero? (count m))))))
+(defn quoted-same? [a b]
+  (if (and (bare-sym? a) (bare-sym? b))
+    (and (= (form-sym-name a) (form-sym-name b)) (= (form-sym-ns a) (form-sym-ns b)))
+    (quoted-same-coll? a b)))
+(defn- quoted-same-coll? [a b]
+  (let [ka (quoted-branch a)]
+    (and (= ka (quoted-branch b))
+         (case ka
+           :list (quoted-items-same? (form-elements a) (form-elements b))
+           :vec (quoted-items-same? (form-vec-items a) (form-vec-items b))
+           :map (quoted-items-same? (mapcat identity (form-map-pairs a))
+                                    (mapcat identity (form-map-pairs b)))
+           (= (emit-quoted a) (emit-quoted b))))))

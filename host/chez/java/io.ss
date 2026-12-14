@@ -580,16 +580,33 @@
 ;; length — to locate and register the boot, so a boot that itself contains the
 ;; magic bytes can't be mistaken for the frame.
 (define jolt-payload-magic (string->utf8 "JOLTBOOT"))
-(define (jolt-append-payload! path boot-bv)
-  (let* ((head (read-file-bytes path))           ; the stub bytes already written
-         (lb (make-bytevector 8 0)))
-    (bytevector-u64-set! lb 0 (bytevector-length boot-bv) (endianness little))
-    (with-port (open-file-output-port path (file-options no-fail) (buffer-mode block))
-      (lambda (p)
-        (put-bytevector p head)
-        (put-bytevector p boot-bv)
-        (put-bytevector p lb)
-        (put-bytevector p jolt-payload-magic)))))
+
+;; The same frame, with the boot streamed from `boot-path` onto the end of the
+;; file in `chunk`-sized pieces (1 MiB by default). Reading the stub back and
+;; taking the boot as one bytevector, which get-bytevector-all grows by appending
+;; blocks, was enough on top of a build's live heap to pass the default heap
+;; ceiling on a mid-sized app.
+(define jolt-append-payload-file!
+  (case-lambda
+    ((path boot-path) (jolt-append-payload-file! path boot-path 1048576))
+    ((path boot-path chunk)
+     (let ((buf (make-bytevector chunk))
+           (lb (make-bytevector 8 0)))
+       (with-port (open-file-output-port path (file-options no-fail no-truncate append)
+                                         (buffer-mode block))
+         (lambda (out)
+           (let ((total
+                  (with-port (open-file-input-port boot-path)
+                    (lambda (in)
+                      (let loop ((total 0))
+                        (let ((n (get-bytevector-n! in buf 0 chunk)))
+                          (if (eof-object? n)
+                              total
+                              (begin (put-bytevector out buf 0 n)
+                                     (loop (+ total n))))))))))
+             (bytevector-u64-set! lb 0 total (endianness little))
+             (put-bytevector out lb)
+             (put-bytevector out jolt-payload-magic))))))))
 
 ;; chmod 0755 via libc, so the produced binary is executable. load-shared-object
 ;; with #f pulls the running process's own symbols (chmod is in libc, linked into
@@ -599,7 +616,7 @@
 ;; (libc always has chmod) while hiding a broken FFI. A libc without it is an
 ;; error that says so.
 (define jolt-chmod-755
-  (let ((c (jolt-foreign-proc-safe "chmod" '(string int) 'int)))
+  (let ((c (jolt-foreign-proc-collect-safe "chmod" '(cstring int) 'int)))
     (lambda (path)
       (cond
         (c (c path #o755))
@@ -994,7 +1011,7 @@
 ;; then passes for a symlink inside root pointing anywhere at all, so a static
 ;; file server built on it serves whatever the link names. ring.middleware.file
 ;; is written exactly that way.
-(define c-realpath (jolt-foreign-proc-safe "realpath" '(string u8*) 'iptr))
+(define c-realpath (jolt-foreign-proc-collect-safe "realpath" '(cstring buf) 'iptr))
 
 (define (jfile-cstr buf)                        ; buf up to the first NUL, as a string
   (let loop ((i 0))
@@ -1036,7 +1053,7 @@
 ;; through Chez: EEXIST when the name is taken, and its condition otherwise.
 (define c-mkdir
   (and (not (eq? (sa-os-family) 'windows))
-       (jolt-foreign-proc-safe "mkdir" '(string int) 'int)))
+       (jolt-foreign-proc-collect-safe "mkdir" '(cstring int) 'int)))
 (define (io-mkdir p mode)
   (if c-mkdir
       (let-values (((r err) (io-call+errno (c-mkdir p mode))))
@@ -1054,7 +1071,7 @@
 ;; open is variadic: the convention is what puts mode where its va_list reads it
 (define c-open-exclusive
   (and io-O-create-exclusive
-       (jolt-foreign-proc-safe (__varargs_after 2) "open" '(string int int) 'int)))
+       (jolt-foreign-proc-collect-safe (__varargs_after 2) "open" '(cstring int int) 'int)))
 (define c-close-fd (jolt-foreign-proc-safe "close" '(int) 'int))
 (define (io-create-exclusive p mode)
   (if (and c-open-exclusive c-close-fd)
@@ -1301,6 +1318,79 @@
   (let ((w (win32-wstr s)))
     (dynamic-wind (lambda () #f) (lambda () (proc w)) (lambda () (sa-foreign-free w)))))
 
+;; Win32 refuses a path as long as MAX_PATH unless it comes in the \\?\ form,
+;; which tells Win32 to take the path as given: no "/" for "\", no "." or "..",
+;; no relative path. The JDK passes every path to Win32 through
+;; WindowsPath.getPathForWin32Calls, which hands over a path whose full form is
+;; longer than 247 characters in that form, 247 leaving CreateDirectoryW the room
+;; it wants in MAX_PATH for an 8.3 file name. Chez's own file primitives do the
+;; same in jolt's kernel (chez-patches/0013); a path jolt hands to Win32 itself
+;; goes through win32-with-path-wstr, which does it here.
+(define win32-long-path-limit 247)
+
+;; P starts \\<C>\, backslashes only, for C one of CS.
+(define (win32-device-prefix? p cs)
+  (and (>= (string-length p) 4)
+       (char=? (string-ref p 0) #\\) (char=? (string-ref p 1) #\\)
+       (memv (string-ref p 2) cs)
+       (char=? (string-ref p 3) #\\)))
+
+;; A \\?\ path, which Win32 already takes as given. Not \\.\: Win32 still holds
+;; that one to MAX_PATH, so a long one is rewritten like any other path.
+(define (win32-verbatim-path? p) (win32-device-prefix? p '(#\?)))
+
+;; FULL, a full path as GetFullPathNameW makes it, in the \\?\ form: a UNC path
+;; \\server\share\x is \\?\UNC\server\share\x, and a \\?\x or \\.\x path (what
+;; //?/x and //./x come out as) is \\?\x. Pure, so it is pinned from any host
+;; (test/chez/win-platform-test.ss).
+(define (win32-verbatim-full-path full)
+  (let ((len (string-length full)))
+    (cond
+      ((win32-device-prefix? full '(#\? #\.))
+       (string-append "\\\\?\\" (substring full 4 len)))
+      ((and (>= len 2) (char=? (string-ref full 0) #\\) (char=? (string-ref full 1) #\\))
+       (string-append "\\\\?\\UNC\\" (substring full 2 len)))
+      (else (string-append "\\\\?\\" full)))))
+
+(define-win32-proc win32-get-full-path-name-w
+  "kernel32.dll" "GetFullPathNameW" (void* unsigned-32 void* void*) unsigned-32)
+
+;; PATH in the \\?\ form when its full form is too long for Win32 as it is, or
+;; #f when it is not. W is PATH's wide copy. GetFullPathNameW makes the full form
+;; from the string alone, without asking the disk. Asked with no buffer, it
+;; answers a size that bounds the full form, counting its NUL, but is not its
+;; length: "." and ".." and doubled separators collapse only once it writes the
+;; form out, so M, the length it writes, is what is held to the limit. M at or
+;; past N is the size it now wants (the current directory changed in between),
+;; and it is asked again.
+(define (win32-long-call-path path w)
+  (let ((full-path (win32-get-full-path-name-w)))
+    (and full-path
+         (not (win32-verbatim-path? path))
+         (let loop ((n (full-path w 0 0 0)) (tries 0))
+           (and (> (- n 1) win32-long-path-limit) (< tries 3)
+                (let* ((buf (sa-foreign-alloc (* 2 n)))
+                       (r (dynamic-wind
+                            (lambda () #f)
+                            (lambda ()
+                              (let ((m (full-path w n buf 0)))
+                                (cond
+                                  ((= m 0) #f)
+                                  ((>= m n) m)
+                                  ((> m win32-long-path-limit)
+                                   (win32-verbatim-full-path (win32-wstr-at buf 0 m)))
+                                  (else #f))))
+                            (lambda () (sa-foreign-free buf)))))
+                  (if (fixnum? r) (loop r (+ tries 1)) r)))))))
+
+;; win32-with-wstr for an argument that names a file: PROC gets the path as a
+;; Win32 call takes it at any length.
+(define (win32-with-path-wstr path proc)
+  (win32-with-wstr path
+    (lambda (w)
+      (let ((long (win32-long-call-path path w)))
+        (if long (win32-with-wstr long proc) (proc w))))))
+
 ;; The executable this process is running, asked of Windows (GetModuleFileNameW),
 ;; or #f off Windows or when it cannot say. argv[0] is no substitute: it is the
 ;; name as typed, or the script under `scheme --script`. The loader's
@@ -1333,7 +1423,7 @@
 (define (win32-file-attributes path)
   (let ((f (win32-get-file-attributes-w)))
     (and f
-         (let ((a (win32-with-wstr path
+         (let ((a (win32-with-path-wstr path
                     (lambda (w) (guard (e (#t win32-INVALID-FILE-ATTRIBUTES)) (f w))))))
            (and (not (= a win32-INVALID-FILE-ATTRIBUTES)) a)))))
 
@@ -1383,7 +1473,7 @@
 (define (win32-with-attr-handle path access follow? proc)
   (let ((create (win32-create-file-w)) (close (win32-close-handle)))
     (and create close
-         (let ((h (win32-with-wstr path
+         (let ((h (win32-with-path-wstr path
                     (lambda (w)
                       (create w access win32-FILE-SHARE-ALL 0
                               win32-OPEN-EXISTING (win32-attr-open-flags follow?) 0)))))
@@ -1414,8 +1504,8 @@
 (define (win32-create-hard-link! link existing)
   (let ((f (win32-create-hard-link-w)))
     (and f
-         (win32-with-wstr link
-           (lambda (l) (win32-with-wstr existing
+         (win32-with-path-wstr link
+           (lambda (l) (win32-with-path-wstr existing
                          (lambda (e) (not (= 0 (f l e 0))))))))))
 
 ;; Files.move with ATOMIC_MOVE on Windows: MoveFileExW replacing the target, in one
@@ -1429,9 +1519,9 @@
   "kernel32.dll" "GetLastError" () unsigned-32)
 (define (win32-move-replacing! from to)
   (let ((move (win32-move-file-ex-w)) (last-error (win32-get-last-error)))
-    (win32-with-wstr from
+    (win32-with-path-wstr from
       (lambda (f)
-        (win32-with-wstr to
+        (win32-with-path-wstr to
           (lambda (t)
             (disable-interrupts)
             (let ((err (if (= 0 (move f t win32-MOVEFILE-REPLACE-EXISTING)) (last-error) 0)))
@@ -1472,7 +1562,7 @@
   (let ((f (win32-get-file-attributes-ex-w)))
     (and f
          (let ((buf (make-bytevector 36 0)))
-           (and (win32-with-wstr path
+           (and (win32-with-path-wstr path
                   (lambda (w) (guard (e (#t #f)) (not (= 0 (f w 0 buf))))))
                 buf)))))
 (define (win32-file-times path follow?)
@@ -1725,7 +1815,7 @@
            (dynamic-wind
              (lambda () #f)
              (lambda ()
-               (let ((h (win32-with-wstr path (lambda (w) (ff w data)))))
+               (let ((h (win32-with-path-wstr path (lambda (w) (ff w data)))))
                  (and (not (= h win32-INVALID-HANDLE-VALUE))
                       (let ((nm (win32-wstr-at data win32-find-data-name-offset 260)))
                         (fc h)
@@ -1790,18 +1880,24 @@
 ;; Resolved through jolt-foreign-proc-safe like utimes above — a literal
 ;; foreign-procedure is a fasl relocation that aborts the boot where the symbol
 ;; is absent. Windows' CRT spells it _access and has no X_OK: mode 1 is EINVAL
-;; there, so an execute test falls back to existence.
-(define c-access (or (jolt-foreign-proc-safe "access" '(string int) 'int)
-                     (jolt-foreign-proc-safe "_access" '(string int) 'int)))
+;; there, so an execute test falls back to existence. On Windows it is _waccess
+;; on the path as Win32 takes it at any length (win32-with-path-wstr): the
+;; narrow access reads its string in the ANSI code page, not UTF-8, and is held
+;; to MAX_PATH, so past it canWrite answered #f for every file.
+(define c-access (or (jolt-foreign-proc-collect-safe "access" '(cstring int) 'int)
+                     (jolt-foreign-proc-collect-safe "_access" '(cstring int) 'int)))
+(define-win32-proc win32-waccess "msvcrt.dll" "_waccess" (void* int) int)
 (define access-r-ok 4)
 (define access-w-ok 2)
 (define access-x-ok 1)
 (define (file-accessible? p mode)
-  (if (and c-access
-           (not (and (fx=? mode access-x-ok) (eq? (sa-os-family) 'windows))))
-      (= (c-access p mode) 0)
+  (let ((waccess (win32-waccess)))
+    (cond
       ;; no access(2) to ask (or X_OK on Windows): the old answer, existence.
-      (if (file-exists? p) #t #f)))
+      ((and (fx=? mode access-x-ok) (eq? (sa-os-family) 'windows)) (if (file-exists? p) #t #f))
+      (waccess (= (win32-with-path-wstr p (lambda (w) (waccess w mode))) 0))
+      (c-access (= (c-access p mode) 0))
+      (else (if (file-exists? p) #t #f)))))
 ;; utimes(2) is the fallback for a host without utimensat: struct timeval is
 ;; sec + usec, 16 bytes each on the 64-bit platforms Chez targets. Resolved via jolt-foreign-proc-safe — a literal foreign-procedure here is a
 ;; fasl relocation that aborts the boot on platforms lacking the symbol.
@@ -1810,14 +1906,14 @@
 ;; directory's mtime was never set (jolt-lang/jolt#1119) — and it has second
 ;; resolution. win32-set-file-times! (SetFileTime) is what the JDK's Windows
 ;; provider does. Answers whether the time was set.
-(define c-utimes (jolt-foreign-proc-safe "utimes" '(string u8*) 'int))
+(define c-utimes (jolt-foreign-proc-collect-safe "utimes" '(cstring buf) 'int))
 ;; utimensat(2) sets either time alone (UTIME_OMIT in the other slot) at
 ;; nanosecond resolution, and can leave a symbolic link's target alone
 ;; (AT_SYMLINK_NOFOLLOW). Setting the mtime through utimes moved the access time
 ;; to it as well, where the JDK keeps the access time as it was, for
 ;; File.setLastModified and Files.setLastModifiedTime both. The constants are
 ;; per-OS, measured with cc/gcc: #(AT_FDCWD UTIME_OMIT AT_SYMLINK_NOFOLLOW).
-(define c-utimensat (jolt-foreign-proc-safe "utimensat" '(int string u8* int) 'int))
+(define c-utimensat (jolt-foreign-proc-collect-safe "utimensat" '(int cstring buf int) 'int))
 (define utimensat-consts
   (case (sa-os-family)
     ((linux) '#(-100 1073741822 #x100))
@@ -1930,20 +2026,71 @@
     (and (> (vector-length st) 1)
          (let ((h (vector-ref st 1))) (and (not (jolt-nil? h)) h)))))
 (define-jhost-tag-pred (url-jhost? t) (string=? t "url"))
-;; The path component: the spec without its scheme, and without an authority when
-;; one is present. "https://example.com/a.html" -> "/a.html", "file:/a/b" -> "/a/b"
-;; (a file: URL keeps giving the filesystem path callers read it for).
-(define (url-path spec)
-  (let* ((i (let loop ((j 0)) (cond ((>= j (string-length spec)) #f)
-                                    ((char=? (string-ref spec j) #\:) j)
-                                    (else (loop (+ j 1))))))
-         (rest (if i (substring spec (+ i 1) (string-length spec)) spec)))
-    (if (and (>= (string-length rest) 2) (string=? (substring rest 0 2) "//"))
-        (let loop ((j 2))
-          (cond ((>= j (string-length rest)) "")
-                ((char=? (string-ref rest j) #\/) (substring rest j (string-length rest)))
-                (else (loop (+ j 1)))))
-        rest)))
+;; A spec's components, as URLStreamHandler.parseURL splits them: the ref after
+;; the first #, then, past the scheme, an authority when the rest starts with
+;; "//" (up to the next / or ?), the path, and the query after the first ?.
+;; Answers #(authority path query ref), each part #f when the spec has none.
+;; "http://x.com/a?b=1#c" -> #("x.com" "/a" "b=1" "c"); "file:/a/b" ->
+;; #(#f "/a/b" #f #f), so a file: URL keeps giving the filesystem path callers
+;; read it for.
+(define (url-index-of s ch from)
+  (let loop ((j from))
+    (cond ((>= j (string-length s)) #f)
+          ((char=? (string-ref s j) ch) j)
+          (else (loop (+ j 1))))))
+(define (url-parts spec)
+  (let* ((i (url-index-of spec #\: 0))
+         (rest (if i (substring spec (+ i 1) (string-length spec)) spec))
+         (h (url-index-of rest #\# 0))
+         (ref (and h (substring rest (+ h 1) (string-length rest))))
+         (rest (if h (substring rest 0 h) rest))
+         (auth? (and (>= (string-length rest) 2) (string=? (substring rest 0 2) "//")))
+         (aend (and auth?
+                    (let loop ((j 2))
+                      (cond ((>= j (string-length rest)) j)
+                            ((memv (string-ref rest j) '(#\/ #\?)) j)
+                            (else (loop (+ j 1)))))))
+         (authority (and auth? (substring rest 2 aend)))
+         (pq (if auth? (substring rest aend (string-length rest)) rest))
+         (q (url-index-of pq #\? 0)))
+    (vector authority
+            (if q (substring pq 0 q) pq)
+            (and q (substring pq (+ q 1) (string-length pq)))
+            ref)))
+(define (url-path spec) (vector-ref (url-parts spec) 1))
+;; getFile is the path with its query
+(define (url-file spec)
+  (let ((p (url-parts spec)))
+    (if (vector-ref p 2) (string-append (vector-ref p 1) "?" (vector-ref p 2)) (vector-ref p 1))))
+;; The authority's pieces: user info before the last @, then the host and the
+;; port after its colon (past the ] of an IPv6 literal). No port is -1.
+(define (url-user-info spec)
+  (let ((a (vector-ref (url-parts spec) 0)))
+    (or (and a (let loop ((j (- (string-length a) 1)))
+                 (cond ((< j 0) #f)
+                       ((char=? (string-ref a j) #\@) (substring a 0 j))
+                       (else (loop (- j 1))))))
+        jolt-nil)))
+(define (url-host-port spec)
+  (let* ((a (or (vector-ref (url-parts spec) 0) ""))
+         (at (let loop ((j (- (string-length a) 1)))
+               (cond ((< j 0) #f) ((char=? (string-ref a j) #\@) j) (else (loop (- j 1))))))
+         (hp (if at (substring a (+ at 1) (string-length a)) a))
+         (c (url-index-of hp #\: (or (and (> (string-length hp) 0)
+                                          (char=? (string-ref hp 0) #\[)
+                                          (url-index-of hp #\] 0))
+                                     0))))
+    (if c
+        (values (substring hp 0 c)
+                (let ((n (string->number (substring hp (+ c 1) (string-length hp)) 10)))
+                  (if (and n (exact? n) (integer? n)) n -1)))
+        (values hp -1))))
+(define (url-default-port spec)
+  (let ((proto (url-protocol spec)))
+    (cond ((string=? proto "http") 80)
+          ((string=? proto "https") 443)
+          ((string=? proto "ftp") 21)
+          (else -1))))
 ;; The filesystem path a URL names for WRITING. Reading a URL is broad — a stream
 ;; handler decides, and url-content knows several protocols — but there is nowhere
 ;; to write anything except a file: one, so every other protocol is the JVM's
@@ -1957,17 +2104,6 @@
         (throw-jvm (quote IllegalArgumentException)
                    (string-append "Can not write to non-file URL <" spec ">")))))
 
-(define (url-authority spec)
-  (let* ((i (let loop ((j 0)) (cond ((>= j (string-length spec)) #f)
-                                    ((char=? (string-ref spec j) #\:) j)
-                                    (else (loop (+ j 1))))))
-         (rest (if i (substring spec (+ i 1) (string-length spec)) spec)))
-    (if (and (>= (string-length rest) 2) (string=? (substring rest 0 2) "//"))
-        (let loop ((j 2))
-          (cond ((>= j (string-length rest)) (substring rest 2 (string-length rest)))
-                ((char=? (string-ref rest j) #\/) (substring rest 2 j))
-                (else (loop (+ j 1)))))
-        "")))
 (define (url-protocol spec)
   (let ((i (let loop ((j 0)) (cond ((>= j (string-length spec)) #f)
                                    ((char=? (string-ref spec j) #\:) j) (else (loop (+ j 1)))))))
@@ -2200,8 +2336,14 @@
         (cons "hashCode"       (lambda (self) (java-string-hashcode (url-spec self))))
         (cons "getProtocol"    (lambda (self) (url-protocol (url-spec self))))
         (cons "getPath"        (lambda (self) (url-path (url-spec self))))
-        (cons "getFile"        (lambda (self) (url-path (url-spec self))))
-        (cons "getHost"        (lambda (self) (url-authority (url-spec self))))
+        (cons "getFile"        (lambda (self) (url-file (url-spec self))))
+        (cons "getQuery"       (lambda (self) (or (vector-ref (url-parts (url-spec self)) 2) jolt-nil)))
+        (cons "getRef"         (lambda (self) (or (vector-ref (url-parts (url-spec self)) 3) jolt-nil)))
+        (cons "getAuthority"   (lambda (self) (or (vector-ref (url-parts (url-spec self)) 0) jolt-nil)))
+        (cons "getUserInfo"    (lambda (self) (url-user-info (url-spec self))))
+        (cons "getHost"        (lambda (self) (let-values (((h p) (url-host-port (url-spec self)))) h)))
+        (cons "getPort"        (lambda (self) (let-values (((h p) (url-host-port (url-spec self)))) p)))
+        (cons "getDefaultPort" (lambda (self) (url-default-port (url-spec self))))
         (cons "getName"        (lambda (self) (path-last-segment (url-path (url-spec self)))))
         ;; openStream / io/input-stream: a URL built with a stream handler reads
         ;; through it; a file: URL reads its target from disk; a URL of any other
@@ -2327,11 +2469,11 @@
                (if parent (make-jfile parent) jolt-nil))))
       ((string=? name "getParent")
        (list (let ((parent (jfile-parent-path p))) (if parent (path-native parent) jolt-nil))))
+      ;; File.compareTo(File): a resolved call casts first (records-interop.ss
+      ;; jolt-checkcast), so this is the reflector's cast
       ((string=? name "compareTo")
        (unless (jfile? (car args))
-         (throw-jvm 'ClassCastException
-                    (string-append "class " (jolt-class-name (car args))
-                                   " cannot be cast to class java.io.File")))
+         (jolt-compare-to-fail (car args) "java.io.File"))
        (list (->num (jfile-compare-for (win32?) p (jfile-path (car args))))))
       ((string=? name "equals")         (list (and (jfile? (car args)) (string=? p (jfile-path (car args))))))
       ((string=? name "hashCode")       (list (jfile-hashcode f)))
@@ -2473,6 +2615,17 @@
     (when (and (vector? sink) (string? path)
                (not (member path (vector-ref sink 0))))
       (vector-set! sink 0 (cons path (vector-ref sink 0))))))
+;; An environment variable read is a compile-time answer the same way (#2178): a
+;; macro that expands (System/getenv "MODE") bakes the value in, and the next run
+;; with MODE set otherwise loaded the old expansion. It goes into the same list,
+;; under a name no path can spell (a NUL can't occur in one), and the loader's
+;; fold (aot-file-digest) digests the variable's value instead of a file. NAME
+;; #f stands for the whole environment, (System/getenv) with no argument.
+(define io-env-read-prefix "\x0;env:")
+(define (io-note-env-read! name)
+  (when (vector? (io-file-read-sink))
+    (io-note-file-read! (if name (string-append io-env-read-prefix name)
+                            (string-append io-env-read-prefix "\x0;*")))))
 
 ;; --- slurp / spit / flush ---------------------------------------------------
 ;; NOT announced: the loader reads namespace SOURCE through this too, and those
@@ -3726,9 +3879,13 @@
 ;;
 ;; State (concurrency.ss reads the same slots):
 ;;   #(thunk done? mutex cond interrupt-box started? name-box thread-id daemon
-;;     priority java-id uncaught-handler thread-group fiber)
+;;     priority java-id uncaught-handler thread-group fiber proxy)
 ;; fiber is the fiber a VIRTUAL thread's object stands for, #f for a platform
-;; thread's (virtual-thread-object below).
+;; thread's (virtual-thread-object below). proxy is the (proxy [Thread] ...)
+;; standing over this object, #f when there is none: the tables below keep this
+;; object, and what Java code is handed (currentThread, getAllStackTraces, an
+;; uncaught handler's argument) is jthread-visible-object, the proxy when there
+;; is one, so a call on it reaches the proxy's overrides.
 ;; thread-id is the runtime's (get-thread-id) of the running thread, #f before
 ;; start; java-id is getId/threadId, assigned at construction as the JVM assigns
 ;; it, 1 for the boot thread as the JVM's main is. Once a thread runs, its name,
@@ -3739,12 +3896,15 @@
 (define (next-java-thread-id!)
   (jolt-with-mutex java-thread-id-mu
     (let ((n java-thread-id-next)) (set! java-thread-id-next (+ n 1)) n)))
+(define jthread-proxy-slot 14)
+(define (jthread-visible-object t)
+  (or (vector-ref (jhost-state t) jthread-proxy-slot) t))
 (define (make-thread-object thunk name started? tid daemon priority ibox)
   (make-jhost "user-thread"
               (vector thunk #f (make-mutex) (jolt-make-cv) ibox started? (box name) tid
                       daemon priority
                       (if (eqv? tid jolt-boot-thread-id) 1 (next-java-thread-id!))
-                      #f #f #f)))
+                      #f #f #f #f)))
 ;; A fiber's Thread object: a JVM virtual thread's surface. Its flag is the fiber's
 ;; own box, it is a daemon, its name is the empty string a virtual thread gets when
 ;; none is given, and it has no runtime thread id (slot 7 #f), since the OS thread
@@ -3904,9 +4064,9 @@
     (cond ((null? ids) m)
           ((memv (car ids) seen) (loop (cdr ids) seen m))
           (else (loop (cdr ids) (cons (car ids) seen)
-                      (jolt-assoc m (thread-handle-for-id (car ids))
+                      (jolt-assoc m (jthread-visible-object (thread-handle-for-id (car ids)))
                                   (jolt-ref-array '() "java.lang.StackTraceElement")))))))
-(let ((statics (list (cons "currentThread" current-thread-handle)
+(let ((statics (list (cons "currentThread" (lambda () (jthread-visible-object (current-thread-handle))))
                      (cons "getAllStackTraces" all-stack-traces))))
   (register-class-statics! "Thread" statics)
   (register-class-statics! "java.lang.Thread" statics))
@@ -3988,6 +4148,8 @@
 (register-class-ctor! "File" jolt-file-ctor)
 ;; File statics: the platform separators plus createTempFile / listRoots.
 (define (file-create-temp prefix suffix . dir)
+  (when (jolt-nil? prefix)
+    (throw-jvm (quote NullPointerException) "Cannot invoke \"String.length()\" because \"prefix\" is null"))
   ;; the JVM rejects a prefix under three characters, so a caller that works here
   ;; works there too
   (when (< (string-length (jolt-str-render-one prefix)) 3)
@@ -4046,14 +4208,16 @@
   (register-class-statics! "File" statics)
   (register-class-statics! "java.io.File" statics))
 (register-class-ctor! "java.io.File" jolt-file-ctor)
-;; java.nio.charset.StandardCharsets: the constants ARE the charset names —
-;; every jolt charset seam (.getBytes, String ctors, InputStreamReader) takes
-;; the name string, so the constant composes with all of them (clj-uuid's v3/v5
-;; digest .getBytes with StandardCharsets/UTF_8).
+;; java.nio.charset.StandardCharsets: the constants are Charsets, the same
+;; #(canonical-name encode-max) value Charset/forName makes (host-static-classes.ss),
+;; so they answer Charset's methods and equal what forName returns. Every charset
+;; seam (.getBytes, String ctors, InputStreamReader, Files) reads a Charset or a
+;; name through charset-arg-name.
 (register-class-statics! "java.nio.charset.StandardCharsets"
-  (list (cons "UTF_8" "UTF-8") (cons "US_ASCII" "US-ASCII")
-        (cons "ISO_8859_1" "ISO-8859-1") (cons "UTF_16" "UTF-16")
-        (cons "UTF_16BE" "UTF-16BE") (cons "UTF_16LE" "UTF-16LE")))
+  (map (lambda (e) (cons (car e) (make-jhost "charset" (vector (cadr e) (caddr e)))))
+       '(("UTF_8" "UTF-8" #x10FFFF) ("US_ASCII" "US-ASCII" 127)
+         ("ISO_8859_1" "ISO-8859-1" 255) ("UTF_16" "UTF-16" #x10FFFF)
+         ("UTF_16BE" "UTF-16BE" #x10FFFF) ("UTF_16LE" "UTF-16LE" #x10FFFF))))
 ;; UUID: randomUUID / fromString statics + a (UUID. s) string ctor. Registering
 ;; under the FQN also registers the short name (shared member table).
 ;;
@@ -4064,98 +4228,114 @@
 ;; else throws IllegalArgumentException — returning nil here sent library code
 ;; down a wrong branch silently. parse-uuid stays the nil-returning Clojure
 ;; surface; only the java.util.UUID spellings throw.
-(define (uuid-split-dashes s)
-  (let ((len (string-length s)))
-    (let loop ((i 0) (start 0) (acc '()))
-      (cond ((fx=? i len) (reverse (cons (substring s start len) acc)))
-            ((char=? (string-ref s i) #\-)
-             (loop (fx+ i 1) (fx+ i 1) (cons (substring s start i) acc)))
-            (else (loop (fx+ i 1) start acc))))))
-(define (uuid-from-string-jvm s0)
-  (let ((s (jolt-str-render-one s0)))
-    (define (bad!)
-      (throw-jvm (quote IllegalArgumentException) (string-append "Invalid UUID string: " s)))
-    (define (part-u p)          ; unsigned hex value; JVM parses each group as a signed long
-      (let ((n (string-length p)))
-        (when (or (fx=? n 0) (fx>? n 16)) (bad!))
-        (let loop ((i 0) (acc 0))
-          (if (fx=? i n)
-              (if (> acc #x7FFFFFFFFFFFFFFF) (bad!) acc)
-              (let ((c (string-ref p i)))
-                (if (hex-char? c)
-                    (loop (fx+ i 1) (+ (* acc 16) (uuid-hexv (char-downcase c))))
-                    (bad!)))))))
-    (if (uuid-shape? s)
-        (make-juuid (string-downcase s))
-        (let ((parts (uuid-split-dashes s)))
-          (if (not (= (length parts) 5))
-              (bad!)
-              (let ((p0 (part-u (car parts)))    (p1 (part-u (cadr parts)))
-                    (p2 (part-u (caddr parts)))  (p3 (part-u (cadddr parts)))
-                    (p4 (part-u (car (cddddr parts)))))
-                (uuid-from-halves
-                 (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and p0 #xFFFFFFFF) 32)
-                              (bitwise-arithmetic-shift-left (bitwise-and p1 #xFFFF) 16)
-                              (bitwise-and p2 #xFFFF))
-                 (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and p3 #xFFFF) 48)
-                              (bitwise-and p4 #xFFFFFFFFFFFF)))))))))
+;; RFC 1321 MD5 of a bytevector, as 16 bytes: what UUID.nameUUIDFromBytes digests.
+(define md5-s '#(7 12 17 22 7 12 17 22 7 12 17 22 7 12 17 22 5 9 14 20 5 9 14 20 5 9 14 20 5 9 14 20
+                 4 11 16 23 4 11 16 23 4 11 16 23 4 11 16 23 6 10 15 21 6 10 15 21 6 10 15 21 6 10 15 21))
+(define md5-k
+  (let ((v (make-vector 64)))
+    (do ((i 0 (+ i 1))) ((= i 64) v)
+      (vector-set! v i (exact (floor (* (abs (sin (inexact (+ i 1)))) 4294967296.0)))))))
+(define (md5-bytes bv)
+  (define (u32 x) (bitwise-and x #xFFFFFFFF))
+  (define (rotl x c) (u32 (bitwise-ior (bitwise-arithmetic-shift-left x c)
+                                       (bitwise-arithmetic-shift-right x (- 32 c)))))
+  (let* ((n (bytevector-length bv))
+         (padded (* 64 (quotient (+ n 8 64) 64)))
+         (m (make-bytevector padded 0)))
+    (bytevector-copy! bv 0 m 0 n)
+    (bytevector-u8-set! m n #x80)
+    (bytevector-u64-set! m (- padded 8) (* n 8) (endianness little))
+    (let chunk ((off 0) (a0 #x67452301) (b0 #xefcdab89) (c0 #x98badcfe) (d0 #x10325476))
+      (if (= off padded)
+          (let ((out (make-bytevector 16)))
+            (bytevector-u32-set! out 0 a0 (endianness little))
+            (bytevector-u32-set! out 4 b0 (endianness little))
+            (bytevector-u32-set! out 8 c0 (endianness little))
+            (bytevector-u32-set! out 12 d0 (endianness little))
+            out)
+          (let round ((i 0) (a a0) (b b0) (c c0) (d d0))
+            (if (= i 64)
+                (chunk (+ off 64) (u32 (+ a0 a)) (u32 (+ b0 b)) (u32 (+ c0 c)) (u32 (+ d0 d)))
+                (let-values (((f g)
+                              (cond ((< i 16) (values (bitwise-ior (bitwise-and b c) (bitwise-and (u32 (bitwise-not b)) d)) i))
+                                    ((< i 32) (values (bitwise-ior (bitwise-and d b) (bitwise-and (u32 (bitwise-not d)) c))
+                                                      (modulo (+ (* 5 i) 1) 16)))
+                                    ((< i 48) (values (bitwise-xor b c d) (modulo (+ (* 3 i) 5) 16)))
+                                    (else (values (bitwise-xor c (bitwise-ior b (u32 (bitwise-not d))))
+                                                  (modulo (* 7 i) 16))))))
+                  (let ((f (u32 (+ f a (vector-ref md5-k i)
+                                  (bytevector-u32-ref m (+ off (* 4 g)) (endianness little))))))
+                    (round (+ i 1) d (u32 (+ b (rotl f (vector-ref md5-s i)))) b c)))))))))
+;; UUID.nameUUIDFromBytes: a version 3 UUID, the MD5 of the bytes with the
+;; version nibble set to 3 and the IETF variant bits.
+(define (uuid-name-from-bytes arr)
+  (when (jolt-nil? arr)
+    (throw-jvm 'NullPointerException "Cannot read the array length because \"input\" is null"))
+  (let ((h (md5-bytes (na-bytearray->bv arr))))
+    (bytevector-u8-set! h 6 (bitwise-ior (bitwise-and (bytevector-u8-ref h 6) #x0f) #x30))
+    (bytevector-u8-set! h 8 (bitwise-ior (bitwise-and (bytevector-u8-ref h 8) #x3f) #x80))
+    (make-juuid (bytevector-s64-ref h 0 (endianness big))
+                (bytevector-s64-ref h 8 (endianness big))
+                #f)))
 (register-class-statics! "java.util.UUID"
   (list (cons "randomUUID" (lambda () (jolt-random-uuid)))
-        (cons "fromString" uuid-from-string-jvm)))
+        (cons "fromString" uuid-from-string-jvm)
+        (cons "nameUUIDFromBytes" uuid-name-from-bytes)))
 ;; (UUID. msb lsb): build from the most/least-significant 64-bit halves (the JVM's
 ;; 2-long ctor), the form test.check's uuid generator uses. (UUID. s) parses a
-;; string. The 128 bits format as the canonical 8-4-4-4-12 lowercase hex string.
-(define (uuid-long->hex16 n)
-  (let* ((u (bitwise-and (jnum->exact n) #xFFFFFFFFFFFFFFFF))
-         (s (string-downcase (number->string u 16))))   ; JVM UUIDs are lowercase
-    (string-append (make-string (- 16 (string-length s)) #\0) s)))
-(define (uuid-from-halves msb lsb)
-  (let ((h (uuid-long->hex16 msb)) (l (uuid-long->hex16 lsb)))
-    (make-juuid (string-append (substring h 0 8) "-" (substring h 8 12) "-" (substring h 12 16)
-                               "-" (substring l 0 4) "-" (substring l 4 16)))))
-(define (uuid-ctor . args)
-  (if (= (length args) 2)
-      (uuid-from-halves (car args) (cadr args))
-      (uuid-from-string-jvm (car args))))
+;; string. The 128 bits format lazily to the canonical 8-4-4-4-12 lowercase hex string.
+(define uuid-ctor
+  (case-lambda
+    ((s) (uuid-from-string-jvm s))
+    ((msb lsb) (uuid-from-halves msb lsb))))
 (register-class-ctor! "UUID" uuid-ctor)
 (register-class-ctor! "java.util.UUID" uuid-ctor)
 ;; a uuid's java.util.UUID method surface (record-method-dispatch arm; shares
 ;; the date tier — disjoint receiver types). The bit accessors answer SIGNED
 ;; longs (natives-misc.ss); timestamp/clockSequence/node are v1-only, like the
 ;; JVM. Unknown names 'pass so the base still answers toString/equals/getClass.
-(define (uuid-version-of u) (uuid-hexv (string-ref (juuid-s u) 14)))
+(define (uuid-version-of u)
+  (bitwise-and (bitwise-arithmetic-shift-right (juuid-msb u) 12) #xF))
+(define (uuid-need-v1! u)
+  (unless (= 1 (uuid-version-of u))
+    (throw-jvm (quote UnsupportedOperationException) "Not a time-based UUID")))
+(define (uuid-variant-of u)
+  ;; top 3 bits of the lsb: 0xx -> 0 (NCS), 10x -> 2 (RFC 4122), 110 -> 6
+  ;; (Microsoft), 111 -> 7 (reserved) — UUID.variant's decoding.
+  (let ((top (bitwise-and (bitwise-arithmetic-shift-right (juuid-lsb u) 61) 7)))
+    (cond ((fx<? top 4) 0) ((fx<? top 6) 2) ((fx=? top 6) 6) (else 7))))
+(define (uuid-timestamp-of u)
+  (uuid-need-v1! u)
+  (let ((msb (juuid-msb u)))
+    (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and msb #xFFF) 48)
+                 (bitwise-arithmetic-shift-left
+                  (bitwise-and (bitwise-arithmetic-shift-right msb 16) #xFFFF) 32)
+                 (bitwise-and (bitwise-arithmetic-shift-right msb 32) #xFFFFFFFF))))
+(define (uuid-clock-sequence-of u)
+  (uuid-need-v1! u)
+  (bitwise-and (bitwise-arithmetic-shift-right (juuid-lsb u) 48) #x3FFF))
+(define (uuid-node-of u)
+  (uuid-need-v1! u)
+  (bitwise-and (juuid-lsb u) #xFFFFFFFFFFFF))
+(define (uuid-compare-to u o)
+  (if (juuid? o)
+      (uuid-cmp u o)
+      (jolt-compare-to-fail o "java.util.UUID")))
+(define (uuid-equals? u o)
+  (or (eq? u o)
+      (and (juuid? o)
+           (= (juuid-msb u) (juuid-msb o))
+           (= (juuid-lsb u) (juuid-lsb o)))))
 (define (uuid-method u m args)
-  (define (need-v1!)
-    (unless (= 1 (uuid-version-of u))
-      (throw-jvm (quote UnsupportedOperationException) "Not a time-based UUID")))
   (cond
-    ((string=? m "getMostSignificantBits") (uuid-u64->s64 (uuid-msb-u u)))
-    ((string=? m "getLeastSignificantBits") (uuid-u64->s64 (uuid-lsb-u u)))
+    ((string=? m "getMostSignificantBits") (juuid-msb u))
+    ((string=? m "getLeastSignificantBits") (juuid-lsb u))
     ((string=? m "version") (uuid-version-of u))
-    ((string=? m "variant")
-     ;; top 3 bits of the lsb: 0xx -> 0 (NCS), 10x -> 2 (RFC 4122), 110 -> 6
-     ;; (Microsoft), 111 -> 7 (reserved) — UUID.variant's decoding.
-     (let ((top (fxarithmetic-shift-right (uuid-hexv (string-ref (juuid-s u) 19)) 1)))
-       (cond ((fx<? top 4) 0) ((fx<? top 6) 2) ((fx=? top 6) 6) (else 7))))
-    ((string=? m "timestamp")
-     (need-v1!)
-     (let ((msb (uuid-msb-u u)))
-       (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and msb #xFFF) 48)
-                    (bitwise-arithmetic-shift-left
-                     (bitwise-and (bitwise-arithmetic-shift-right msb 16) #xFFFF) 32)
-                    (bitwise-arithmetic-shift-right msb 32))))
-    ((string=? m "clockSequence")
-     (need-v1!)
-     (bitwise-and (bitwise-arithmetic-shift-right (uuid-lsb-u u) 48) #x3FFF))
-    ((string=? m "node")
-     (need-v1!)
-     (bitwise-and (uuid-lsb-u u) #xFFFFFFFFFFFF))
-    ((string=? m "compareTo")
-     (let ((o (if (pair? args) (car args) jolt-nil)))
-       (if (juuid? o)
-           (uuid-cmp u o)
-           (throw-jvm (quote ClassCastException)
-                      (string-append (jolt-final-str o) " cannot be cast to java.util.UUID")))))
+    ((string=? m "variant") (uuid-variant-of u))
+    ((string=? m "timestamp") (uuid-timestamp-of u))
+    ((string=? m "clockSequence") (uuid-clock-sequence-of u))
+    ((string=? m "node") (uuid-node-of u))
+    ((string=? m "compareTo") (uuid-compare-to u (if (pair? args) (car args) jolt-nil)))
     ;; (int)(hilo >> 32) ^ (int)hilo where hilo = msb ^ lsb — the JVM fold.
     ((string=? m "hashCode") (uuid-hashcode u))
     (else 'pass)))
@@ -4164,6 +4344,23 @@
     (if (juuid? obj)
         (uuid-method obj method-name (method-rest-args->list rest-args))
         'pass)))
+;; Record call-site resolver for java.util.UUID (host-static.ss rec-site-miss):
+;; no arm ahead of arm-priority-date claims a juuid, arm-priority-user-override
+;; disables the resolver, and toString/equals match record-method-dispatch-base.
+(register-record-method-resolver! (record-type-descriptor juuid)
+  (lambda (name n)
+    (cond ((string=? name "getMostSignificantBits")  (and (fx=? n 0) juuid-msb))
+          ((string=? name "getLeastSignificantBits") (and (fx=? n 0) juuid-lsb))
+          ((string=? name "toString")                (and (fx=? n 0) juuid-s))
+          ((string=? name "hashCode")                (and (fx=? n 0) uuid-hashcode))
+          ((string=? name "compareTo")               (and (fx=? n 1) uuid-compare-to))
+          ((string=? name "equals")                  (and (fx=? n 1) uuid-equals?))
+          ((string=? name "version")                 (and (fx=? n 0) uuid-version-of))
+          ((string=? name "variant")                 (and (fx=? n 0) uuid-variant-of))
+          ((string=? name "timestamp")               (and (fx=? n 0) uuid-timestamp-of))
+          ((string=? name "clockSequence")           (and (fx=? n 0) uuid-clock-sequence-of))
+          ((string=? name "node")                    (and (fx=? n 0) uuid-node-of))
+          (else #f))))
 ;; (Long. n) / (Long. "n"): a Long is just jolt's integer; return it (parse a string).
 (register-class-ctor! "Long" (lambda (x) (if (string? x) (parse-int-or-throw x 10 "long") (->num (jnum->exact x)))))
 (register-class-ctor! "java.lang.Long" (lambda (x) (if (string? x) (parse-int-or-throw x 10 "long") (->num (jnum->exact x)))))
@@ -4189,6 +4386,10 @@
         (else #f)))
 (register-class-ctor! "Boolean" boolean-ctor)
 (register-class-ctor! "java.lang.Boolean" boolean-ctor)
+;; new Character(char): the char itself, jolt's Character
+(let ((char-ctor (lambda (c) (if (or (char? c) (jsurr? c)) c (jolt-checkcast-fail c "java.lang.Character")))))
+  (register-class-ctor! "Character" char-ctor)
+  (register-class-ctor! "java.lang.Character" char-ctor))
 
 ;; --- java.net.URI -----------------------------------------------------------
 ;; An RFC-2396 parse that follows java.net.URI's, because the single-argument
@@ -4722,7 +4923,11 @@
     (if (uri-error? r)
         (throw-jvm (quote IllegalArgumentException) (uri-error-message s r))
         r)))
-(register-class-statics! "java.net.URI" (list (cons "create" (lambda (s) (uri-create (jolt-str-render-one s))))))
+(register-class-statics! "java.net.URI"
+  (list (cons "create" (lambda (s)
+                         (when (jolt-nil? s)
+                           (throw-jvm (quote NullPointerException) "Cannot invoke \"String.length()\" because \"this.input\" is null"))
+                         (uri-create (jolt-str-render-one s))))))
 (register-host-methods! "uri"
   ;; The getX / getRawX pairs answer DIFFERENT strings: raw is the substring the
   ;; parse produced, getX is that percent-decoded. They used to share one field,
@@ -4753,7 +4958,10 @@
         (cons "resolve" (lambda (u x) (uri-resolve u (uri-arg->uri x))))
         (cons "normalize" (lambda (u) (uri-normalize u)))
         (cons "relativize" (lambda (u x) (uri-relativize u (uri-arg->uri x))))
-        (cons "compareTo" (lambda (u o) (uri-compare u o)))
+        (cons "compareTo" (lambda (u o)
+                            (unless (and (jhost? o) (string=? (jhost-tag o) "uri"))
+                              (jolt-compare-to-fail o "java.net.URI"))
+                            (uri-compare u o)))
         (cons "hashCode" (lambda (u) (uri-hashcode u)))
         (cons "equals" (lambda (u o) (and (jhost? o) (string=? (jhost-tag o) "uri") (uri-equals? u o))))))
 

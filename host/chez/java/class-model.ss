@@ -130,7 +130,7 @@
 ;; must print in for the JVM's reader to find the class. Every other name is
 ;; already its JVM spelling (jch-munge-segments is the identity on it). Lookups
 ;; keep asking jclass-name: the registered name is the identity.
-(define (jclass-jvm-name x) (jch-munge-segments (jclass-name x)))
+(define (jclass-jvm-name x) (jch-jvm-spelling (jclass-name x)))
 
 ;; Global interner: class tokens resolve to the same eq? object per name, so
 ;; identity, =, and defmethod table keys are stable. Called by the analyzer for
@@ -180,6 +180,26 @@
 (define (jclass-retired? x)
   (let ((st (jhost-state x)))
     (and (fx>? (vector-length st) 1) (eq? (vector-ref st 1) 'retired))))
+;; A redefinition makes the token the name interned to so far the OLD class's,
+;; as on the JVM, where a Class held before -- (def c (class x)), a defmethod
+;; key -- keeps naming the class it was, and the type's name now names a new
+;; one: the token is marked retired in place and filed as the old descriptor's,
+;; and every name it was interned under (the tag and its JVM spelling) is dropped
+;; so the next lookup mints the new class's token. The drop epoch retires the
+;; per-site and (class x) caches that held it.
+(set! retire-class-token-hook
+  (lambda (tag old-desc)
+    (jolt-with-mutex hsc-mu
+      (let ((tok (hashtable-ref jolt-class-for-tbl tag #f)))
+        (when (and tok (not (jclass-retired? tok))
+                   (not (hashtable-ref retired-class-tokens old-desc #f)))
+          (jhost-state-set! tok (vector (jrdesc-tag old-desc) 'retired))
+          (hashtable-set! retired-class-tokens old-desc tok)
+          (vector-for-each
+            (lambda (k) (when (eq? tok (hashtable-ref jolt-class-for-tbl k #f))
+                          (hashtable-delete! jolt-class-for-tbl k)))
+            (hashtable-keys jolt-class-for-tbl))
+          (set! jolt-class-for-drop-epoch (fx+ jolt-class-for-drop-epoch 1)))))))
 ;; extends? asks it of its type argument: such a class is matched by identity
 ;; alone, its name being the new class's
 (def-var! "jolt.host" "retired-class?" (lambda (x) (and (jclass? x) (jclass-retired? x))))
@@ -199,6 +219,29 @@
                (tok (jolt-class-for name)))
           (memory-order-release)
           (set-box! site (cons epoch tok))
+          tok))))
+
+;; (class x)'s interner: jolt-class-for keyed by the IDENTITY of the name string,
+;; in front of its string-keyed table. The class-name walk answers each type
+;; with the same string object every time (a literal, or a tag held by the
+;; type's descriptor), so an eq? probe finds it without hashing and comparing
+;; the characters -- that hash was most of what (class x) cost: 100 ns for a
+;; java.io.File or a Long, 40 with this. Only (class x) asks it: the analyzer
+;; and resolve hand jolt-class-for names they just built, which would only
+;; churn this table. An entry carries the drop epoch it was made in, so a token
+;; the hook below drops is never served from here. Ephemeron-keyed: a name's
+;; own token may hold that string as its canonical name. Reads are lock-free
+;; like every runtime table; inserts take their own mutex.
+(define jolt-class-for-eq-tbl (make-ephemeron-eq-hashtable))
+(define jolt-class-for-eq-mu (make-mutex))
+(define (jolt-class-for/eq name)
+  (let ((e (hashtable-ref jolt-class-for-eq-tbl name #f)))
+    (if (and e (fx= (car e) jolt-class-for-drop-epoch))
+        (cdr e)
+        (let* ((epoch jolt-class-for-drop-epoch)
+               (tok (jolt-class-for name)))
+          (jolt-with-mutex jolt-class-for-eq-mu
+            (hashtable-set! jolt-class-for-eq-tbl name (cons epoch tok)))
           tok))))
 
 ;; Long/TYPE and its eight siblings are the primitive CLASSES, not their names.
@@ -223,14 +266,17 @@
 ;; graph. Runs outside the graph's mutex (class-hierarchy.ss), so the
 ;; hsc-mu -> jch-cache-mutex order jolt-class-for takes is never inverted.
 (set! jch-class-registered-hook
+  ;; both spellings the JVM-name table maps back to NAME (jch-jvm-name-add!)
   (lambda (name)
-    (let ((m (jch-munge-segments name)))
-      (unless (string=? m name)
-        (jolt-with-mutex hsc-mu
-          (let ((tok (hashtable-ref jolt-class-for-tbl m #f)))
-            (when (and tok (not (string=? (jclass-name tok) name)))
-              (hashtable-delete! jolt-class-for-tbl m)
-              (set! jolt-class-for-drop-epoch (fx+ jolt-class-for-drop-epoch 1)))))))))
+    (for-each
+     (lambda (m)
+       (unless (string=? m name)
+         (jolt-with-mutex hsc-mu
+           (let ((tok (hashtable-ref jolt-class-for-tbl m #f)))
+             (when (and tok (not (string=? (jclass-name tok) name)))
+               (hashtable-delete! jolt-class-for-tbl m)
+               (set! jolt-class-for-drop-epoch (fx+ jolt-class-for-drop-epoch 1)))))))
+     (list (jch-munge-segments name) (jch-munge-ns-part name)))))
 
 (define (class-key x)
   (cond ((jclass? x) (jclass-name x))
@@ -241,11 +287,23 @@
 ;; = compares jclass values by name (stable interning makes this eq?-level);
 ;; strings are no longer = to a jclass — class-key survives for internal
 ;; dispatch boundaries only (multimethod tables, catch dispatch, isa?).
-(register-eq-arm! (lambda (a b) (and (jclass? a) (jclass? b)))
-                  (lambda (a b) (if (or (jclass-retired? a) (jclass-retired? b))
-                                    (eq? a b)
-                                    (let ((ka (class-key a)) (kb (class-key b)))
-                                      (and ka kb (string=? ka kb) #t)))))
+;;
+;; Two classes, and a class's hash, are answered by jolt=2, jolt-hash and
+;; jolt-hasheq ahead of their arm walks, through these two. Before, a class
+;; reached its own arm only after ~28 others: (= Long Double) cost 373 ns against the JVM's
+;; 9, and (get m SomeClass) 361 ns against 18, because every library that loads
+;; adds arms ahead of it. Fressian's writer looks its handler up by class for
+;; every value it writes, which made class compares 70% of a datahike commit's
+;; CPU.
+;; Both are classes, so class-key's answer is the name: read it directly. Two
+;; tokens of one name can coexist (a dropped spelling re-interned, above), so
+;; the name compare stays; eq? settles the common case first.
+(define (jclass-equiv=? a b)
+  (or (eq? a b)
+      (let ((sa (jhost-state a)) (sb (jhost-state b)))
+        (and (fx=? (vector-length sa) 1) (fx=? (vector-length sb) 1)   ; neither retired
+             (string=? (vector-ref sa 0) (vector-ref sb 0))))))
+(register-eq-arm! (lambda (a b) (and (jclass? a) (jclass? b))) jclass-equiv=?)
 ;; A deftype/defrecord TYPE TOKEN and (class inst) are the same Class object on
 ;; the JVM — identical?, not merely =. jolt spells them differently (the token is
 ;; the ctor procedure, so it stays callable) and they compared unequal, so
@@ -265,9 +323,33 @@
                                        (and ka kb (string=? ka kb) #t)))))
 ;; A retired token is = only to itself, so it need not hash with its name; it
 ;; hashes apart from it, as the JVM's two Class objects do.
-(register-hash-arm! jclass? (lambda (x) (if (jclass-retired? x)
-                                            (jolt-hash (string-append (jclass-name x) retired-tag-marker))
-                                            (jolt-hash (jclass-name x)))))
+(define (jclass-hash x)
+  (if (jclass-retired? x)
+      (jolt-hash (string-append (jclass-name x) retired-tag-marker))
+      (jolt-hash (jclass-name x))))
+(register-hash-arm! jclass? jclass-hash)
+;; (jclass-compare c x) — c a class, x anything not eq? to it: what the two eq
+;; arms above answer for the pair, or 'walk when neither claims it and the walk
+;; must decide. A class equals another class by jclass-equiv=?, and a deftype's
+;; ctor token of the same name unless c is retired (the second arm); a base
+;; scalar or any other procedure never. jolt=2 calls this ahead of its walk for
+;; a pair with a class on either side. Fressian's handler table scans keys AND
+;; handler fns with =, so class-vs-fn is its hottest pair.
+(define (jclass-compare c x)
+  (cond ((jclass? x) (jclass-equiv=? c x))
+        ((procedure? x)
+         (and (deftype-ctor-tag x) (not (jclass-retired? c))
+              (let ((ka (class-key c)) (kb (class-key x)))
+                (and ka kb (string=? ka kb) #t))))
+        ((base-scalar? x) #f)
+        (else 'walk)))
+;; The arms above stay registered, so every walk still finds them (Gambit's
+;; jolt-hasheq, jolt-identity-hashed?, the image writer); jolt=2, jolt-hash and
+;; jolt-hasheq just answer a class first, with the same values. Installed AFTER
+;; the registrations, because from here on eq-fast-probes and hash-fast-probes
+;; hold class probes, and they would refuse the very arms that define class
+;; equality. Every arm registered later is checked against them.
+(jolt-class-value-install! jclass? jclass-compare (make-class-obj "java.lang.Long") (make-class-obj "java.lang.String"))
 ;; The nine primitive classes. jolt names them exactly as the JVM does — the
 ;; class `long` is spelled "long" — and they are in no class graph row, so this
 ;; literal set is what tells them from a reference class.
@@ -352,15 +434,21 @@
         ;; interface (the JVM's null), and for a name the graph does not model
         ;; (statics-only shims like Math; recorded divergence).
         (cons "getSuperclass" (lambda (self)
-                                (let ((s (jch-superclass (jclass-name self))))
-                                  (if s (jolt-class-for s) jolt-nil))))
-        ;; getInterfaces: the DIRECT super-interfaces, as a Class[].
+                                (let ((name (jclass-name self)))
+                                  (if (jch-array-class-name? name)
+                                      (array-class-fact 2)
+                                      (let ((s (jch-superclass name)))
+                                        (if s (jolt-class-for s) jolt-nil))))))
+        ;; getInterfaces: the DIRECT super-interfaces, as a Class[] (a fresh one
+        ;; per call, as the JVM's is a copy).
         (cons "getInterfaces" (lambda (self)
-                                (jolt-ref-array
-                                 (map jolt-class-for
-                                      (filter jch-interface?
-                                              (jch-direct-supers (jclass-name self))))
-                                 "java.lang.Class")))
+                                (let ((name (jclass-name self)))
+                                  (jolt-ref-array
+                                   (if (jch-array-class-name? name)
+                                       (array-class-fact 1)
+                                       (map jolt-class-for
+                                            (filter jch-interface? (jch-direct-supers name))))
+                                   "java.lang.Class"))))
         (cons "isInterface" (lambda (self) (if (jch-interface? (jclass-name self)) #t #f)))
         (cons "isPrimitive" (lambda (self) (jclass-primitive? self)))
         ;; isAssignableFrom: the graph's isa?, JVM argument order — self is the
@@ -384,11 +472,7 @@
         (cons "cast" (lambda (self o)
                        (if (or (jolt-nil? o) (instance-check self o))
                            o
-                           (throw-jvm
-                            'ClassCastException
-                            (string-append "class " (jclass-jvm-name (jolt-class o))
-                                           " cannot be cast to class "
-                                           (jclass-jvm-name self))))))
+                           (jolt-reflect-cast-fail o (jclass-jvm-name self)))))
         ;; getModifiers: the JVM bitmask, derived from the class graph (jolt has
         ;; no bytecode to read one out of). Modifier's predicates read it.
         (cons "getModifiers" (lambda (self) (->num (jch-modifiers (jclass-name self)))))
@@ -419,6 +503,9 @@
 ;; modeled ancestor of child. A last-segment match counts only when one side is a
 ;; simple name, as in jch-isa?: java.lang.Process is not babashka.process.Process.
 ;; nil for non-class args, so isa? falls through to its hierarchy/vector logic.
+(define array-super-names
+  '("java.io.Serializable" "Serializable" "java.lang.Cloneable" "Cloneable"
+    "java.lang.Object" "Object"))
 (def-var! "jolt.host" "class-isa?"
   (lambda (child parent)
     (let ((cc (class-key child)) (pp (class-key parent)))
@@ -429,6 +516,9 @@
         ((and cc pp (jclass? child) (jclass-retired? child)
               (or (string=? cc pp) (string=? (hsc-last-segment cc) (hsc-last-segment pp))))
          jolt-nil)
+        ;; an array class against the three supers every array has, with no
+        ;; walk (class-hierarchy.ss jch-array-supers)
+        ((and cc pp (jch-array-class-name? cc) (member pp array-super-names)) #t)
         ((and cc pp)
           (let ((pseg (hsc-last-segment pp))
                 (pdot? (memv #\. (string->list pp))))
@@ -457,10 +547,28 @@
 (def-var! "jolt.host" "class-supers"
   (lambda (x)
     (let ((name (class-key x)))
-      (if name
-          (let ((as (jch-ancestors-rooted name)))
-            (if (null? as) jolt-nil (list->cseq (map jolt-class-for as))))
-          jolt-nil))))
+      (cond ((not name) jolt-nil)
+            ((jch-array-class-name? name) (array-class-fact 0))
+            (else
+             (let ((as (jch-ancestors-rooted name)))
+               (if (null? as) jolt-nil (list->cseq (map jolt-class-for as)))))))))
+;; Every array class has the same supers (Cloneable, Serializable, Object;
+;; class-hierarchy.ss jch-array-supers), so its supers seq, interface list and
+;; superclass are worked out once, not per call: #(epoch supers interfaces
+;; superclass), rebuilt only when the class graph has changed since.
+(define array-class-facts #f)
+(define (array-class-fact i)
+  (let ((f array-class-facts))
+    (if (and f (fx= (vector-ref f 0) jch-graph-epoch))
+        (vector-ref f (fx+ i 1))
+        (let* ((epoch jch-graph-epoch)
+               (as (jch-ancestors-rooted "[Ljava.lang.Object;"))
+               (f (vector epoch
+                          (if (null? as) jolt-nil (list->cseq (map jolt-class-for as)))
+                          (map jolt-class-for (filter jch-interface? jch-array-supers))
+                          (jolt-class-for "java.lang.Object"))))
+          (set! array-class-facts f)
+          (vector-ref f (fx+ i 1))))))
 (def-var! "jolt.host" "class-ancestors"
   (lambda (x)
     (let ((name (class-key x)))

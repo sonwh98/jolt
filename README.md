@@ -132,8 +132,16 @@ on the docs site.
 - `jolt repl` starts a line REPL, and `jolt nrepl-server` starts an nREPL
   server that CIDER, Calva, and Cursive connect to. See
   [REPL-Driven Development](https://jolt-lang.github.io/docs/repl-driven-development.html).
+- `jolt watch -m app.main` runs a program and reloads each namespace whose
+  file changes while it runs, through `jolt.reload`; a bare `jolt watch`
+  does the same around a REPL.
 - Projects can define babashka-style tasks in `bb.edn` or `deps.edn` can be run with
   `jolt task-name`.
+- A namespace that a program requires is compiled once and cached in
+  `~/.jolt/aot-cache` (`JOLT_CACHE_DIR` moves it). The cached copy is used
+  until the namespace's source changes, or one of the namespaces it requires,
+  the files its compile read, or the environment variables its compile read
+  through `System/getenv`. `JOLT_AOT_CACHE=0` turns the cache off.
 
 ## Documentation
 

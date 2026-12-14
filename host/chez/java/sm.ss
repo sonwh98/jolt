@@ -63,7 +63,7 @@
 ;;
 ;; What keeps it true is the pass, not this file, and the two heads it turns on
 ;; are opaque for DIFFERENT reasons. `try` is the only head the back end emits a
-;; dynamic-wind for, and only for its finally clause (backend_scheme emit-try).
+;; dynamic-wind for, and only for its finally clause (sentinel.clj emit-standard-try).
 ;; `fn*` emits a plain lambda and no wind at all; it is opaque because the pass
 ;; cannot see what the thunk is handed to, and a host form that takes one winds
 ;; around the call. That distinction is load-bearing and not pedantic: the pass
@@ -334,13 +334,15 @@
 ;; Each op is (op args... k). Off a fiber it is today's blocking op with k applied
 ;; to the result in tail position — so a CPS'd body costs a thread backend nothing
 ;; and grows no stack per park. On a fiber a ready channel completes inline and an
-;; empty/full one parks cheaply.
+;; empty/full one parks cheaply. A port that is not a native channel (a ReadPort
+;; or WritePort of your own) takes the blocking op's custom-port path on a fiber
+;; too, whose promise deref parks by capturing.
 
 ;; The fiber branch checks the driver invariant BEFORE the channel mutex, so a
 ;; misuse throws with the channel and the waiter lists exactly as it found them.
 (define (jolt-sm-take ch k)
   (let ((f (jolt-current-fiber)))
-    (if f
+    (if (and f (async-chan? ch))
         (begin (jolt-sm-check-driver! 'clojure.core.async/__sm-take f)
                (jolt-sm-fiber-take f ch k #f))
         (jolt-invoke k (jolt-async-take ch)))))
@@ -349,7 +351,7 @@
 ;; the interruptible blocking take.
 (define (jolt-sm-take!! ch k)
   (let ((f (jolt-current-fiber)))
-    (if f
+    (if (and f (async-chan? ch))
         (begin (jolt-sm-check-driver! 'clojure.core.async/__sm-take!! f)
                (jolt-sm-fiber-take f ch k #t))
         (jolt-invoke k (jolt-async-take!! ch)))))
@@ -365,9 +367,8 @@
   (jolt-chan-lock! ch)
   (let ((r (ac-poll!/locked ch)))
     (if (eq? r ac-poll-empty)
-        (let ((h (jolt-fiber-waiter f)))
-          (async-chan-alt-takers-set! ch (append (async-chan-alt-takers ch) (list h)))
-          (ac-notify! ch)
+        (let ((h (begin (ac-check-pending/unlock! ch #f) (jolt-fiber-waiter f))))
+          (ac-add-taker! ch h)
           (if (vector-ref (alt-handler-mailbox h) 0)
               (let ((v (vector-ref (alt-handler-mailbox h) 1)))
                 (jolt-chan-unlock! ch)
@@ -382,14 +383,14 @@
 
 (define (jolt-sm-put ch v k)
   (let ((f (jolt-current-fiber)))
-    (if f
+    (if (and f (async-chan? ch))
         (begin (jolt-sm-check-driver! 'clojure.core.async/__sm-put f)
                (jolt-sm-fiber-put f ch v k #f))
         (jolt-invoke k (jolt-async-give ch v)))))
 
 (define (jolt-sm-put!! ch v k)
   (let ((f (jolt-current-fiber)))
-    (if f
+    (if (and f (async-chan? ch))
         (begin (jolt-sm-check-driver! 'clojure.core.async/__sm-put!! f)
                (jolt-sm-fiber-put f ch v k #t))
         (jolt-invoke k (jolt-async-give!! ch v)))))
@@ -404,10 +405,8 @@
       ((eq? r 'ok) (jolt-chan-unlock! ch) (jolt-invoke k #t))
       ((eq? r 'closed) (jolt-chan-unlock! ch) (jolt-invoke k #f))
       (else
-       (let ((h (jolt-fiber-waiter f)))
-         (async-chan-alt-putters-set! ch
-           (append (async-chan-alt-putters ch) (list (cons h v))))
-         (ac-notify! ch)
+       (let ((h (begin (ac-check-pending/unlock! ch #t) (jolt-fiber-waiter f))))
+         (ac-add-putter! ch h v)
          (if (vector-ref (alt-handler-mailbox h) 0)
              (let ((ok (vector-ref (alt-handler-mailbox h) 1)))
                (jolt-chan-unlock! ch)

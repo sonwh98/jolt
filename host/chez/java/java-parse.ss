@@ -45,23 +45,29 @@
                  (if (= radix 10) "" (string-append " under radix " (number->string radix)))))
 
 (define (parse-int-or-throw s radix type)
+  (when (jolt-nil? s)
+    (jolt-throw (jolt-host-throwable "java.lang.NumberFormatException" "Cannot parse null string")))
   (let* ((str (if (string? s) s (jolt-str-render-one s)))
          (row (assoc type java-int-types))
          (v (java-int-parse str radix (cadr row) (caddr row))))
     (if (symbol? v)
         (jolt-throw
-         (jolt-host-throwable
-          "java.lang.NumberFormatException"
-          (cond
-            ((eq? v (quote radix))
-             (string-append "radix " (number->string radix)
-                            (if (< radix 2) " less than Character.MIN_RADIX"
-                                " greater than Character.MAX_RADIX")))
-            ((and (eq? v (quote range)) (cadddr row))
-             (string-append "Value out of range. Value:\"" str "\" Radix:"
-                            (number->string radix)))
-            (else (java-int-input-msg str radix)))))
+         (jolt-host-throwable "java.lang.NumberFormatException"
+                              (java-int-error-message str radix type v)))
         (->num v))))
+;; The NumberFormatException message for java-int-parse's failure symbol V on STR
+;; in RADIX as TYPE. Scanner's nextInt & co. reuse it: the JDK hands the parse's
+;; message on in the InputMismatchException it throws.
+(define (java-int-error-message str radix type v)
+  (cond
+    ((eq? v (quote radix))
+     (string-append "radix " (number->string radix)
+                    (if (< radix 2) " less than Character.MIN_RADIX"
+                        " greater than Character.MAX_RADIX")))
+    ((and (eq? v (quote range)) (cadddr (assoc type java-int-types)))
+     (string-append "Value out of range. Value:\"" str "\" Radix:"
+                    (number->string radix)))
+    (else (java-int-input-msg str radix))))
 
 ;; Integer.decode(String) and its three siblings: the same grammar with a RADIX
 ;; PREFIX in front of it -- 0x / 0X / # for hex, a bare leading 0 for octal,
@@ -93,6 +99,8 @@
       (else (values neg? (substring str i n) 10)))))
 
 (define (decode-or-throw s type)
+  (when (jolt-nil? s)
+    (throw-jvm (quote NullPointerException) "Cannot invoke \"String.isEmpty()\" because \"nm\" is null"))
   (let ((str (if (string? s) s (jolt-str-render-one s))))
     (if (fx=? 0 (string-length str))
         (jolt-throw (jolt-host-throwable "java.lang.NumberFormatException" "Zero length string"))
@@ -130,6 +138,8 @@
 (define (parse-double-str s)
   (java-double-parse (if (string? s) s (jolt-str-render-one s))))
 (define (parse-double-or-throw s)
+  (when (jolt-nil? s)
+    (throw-jvm (quote NullPointerException) "Cannot invoke \"String.trim()\" because \"in\" is null"))
   (or (parse-double-str s)
       (jolt-throw (jolt-host-throwable "java.lang.NumberFormatException"
                     (string-append "For input string: \""

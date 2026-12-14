@@ -91,6 +91,64 @@
   (let ((outer (dyn-binding-stack)))
     (jolt-wind* (lambda () #f) (dyn-push-frame! pairs) thunk (dyn-binding-stack outer))))
 
+;; Var.getThreadBindingFrame / Var.resetThreadBindingFrame: the whole stack as
+;; an opaque value, and installing one. For embedders that suspend a computation
+;; on a host thread and resume it on another (or later on the same one): save the
+;; caller's stack, install the computation's, restore the caller's on the way out.
+;; The stack is handed out as it is, frames, pairs, owners and memos all shared,
+;; as the JVM hands out its Frame: a set! under a restored stack writes the same
+;; pair, and the owner check refuses it from any thread or fiber but the one that
+;; bound it, exactly as Var$TBox.thread does.
+;;
+;; Both invariants this file rests on survive the reinstall. The dyn-bound? flag
+;; (THE GATE below): every frame came from a push, which flagged its cells first,
+;; and a stack handed to another thread is published after those writes by
+;; whatever handoff carried it, as a conveyed one is. The memo: a frame heads the
+;; same tail it was pushed onto, since the whole list is reinstalled, never
+;; re-spliced. Only a list of frames is accepted; the head check is the cheap
+;; guard, and nothing but this file makes a dyn-frame.
+(define (jolt-reset-thread-binding-frame! frames)
+  (unless (or (null? frames) (and (pair? frames) (dyn-frame? (car frames))))
+    (throw-jvm 'ClassCastException "Expected a thread binding frame"))
+  (dyn-binding-stack frames)
+  jolt-nil)
+
+;; jolt.host/capture-binding-frame-without: the current stack as if V had never
+;; been bound, for an embedder recording a computation's bindings without one var
+;; that would retain more than it should. The installed stack is untouched.
+;;
+;; Only the VISIBLE binding of each other var is kept, in its original pair under
+;; its original owner, so a set! through the capture is seen by the stack it came
+;; from. V's pairs go, and so does every shadowed pair: none is visible, and any
+;; could retain what the embedder means to let go. The frame spines are new, so
+;; each starts with an empty memo (an old one may name a dropped pair, and speaks
+;; for a tail that no longer exists). A frame left with nothing is dropped,
+;; except a conveyed floor (dyn-conveyed): it is what makes a pop past the
+;; conveyance throw, and that must hold under the capture too.
+(define (jolt-capture-binding-frame-without v)
+  (unless (var-cell? v)
+    (throw-jvm 'ClassCastException "Expected a var"))
+  (if (not (dyn-find-binding v))
+      (dyn-binding-stack)
+      (let ((seen (make-eq-hashtable)))
+        (hashtable-set! seen v #t)
+        (let loop ((frames (dyn-binding-stack)))
+          (if (null? frames)
+              '()
+              (let* ((frame (car frames))
+                     (pairs (filter (lambda (pair)
+                                      (let ((cell (car pair)))
+                                        (and (not (hashtable-contains? seen cell))
+                                             (begin (hashtable-set! seen cell #t) #t))))
+                                    (dyn-frame-alist frame)))
+                     (rest (loop (cdr frames))))
+                (if (and (null? pairs) (not (eq? (dyn-frame-owner frame) 'conveyed)))
+                    rest
+                    (cons (make-dyn-frame (dyn-frame-owner frame) pairs dyn-cache-empty)
+                          rest))))))))
+
+(def-var! "jolt.host" "capture-binding-frame-without" jolt-capture-binding-frame-without)
+
 ;; --- reading a var -----------------------------------------------------------
 ;; THE GATE, and why every read below opens with it.
 ;;
@@ -114,7 +172,8 @@
 ;; THREAD's stack, its flag is set. Every way a stack comes to be preserves it —
 ;; a push flags the frame's cells before publishing it (dyn-push-frame!, the only
 ;; one), a pop only removes, and the future / agent / executor / fiber-slice paths
-;; install a stack some earlier push already built. The flag is never cleared, so
+;; and Var.resetThreadBindingFrame install a stack some earlier push already
+;; built (a capture-binding-frame-without only drops pairs from one). The flag is never cleared, so
 ;; nothing can un-flag a cell that is still bound somewhere.
 ;;
 ;; That is also why it needs no synchronisation. A binding is visible only to the
@@ -145,23 +204,35 @@
 ;; #f): a repeat under the same frame is a few eq?s. The memo is a vector
 ;; replaced whole, never written in place, so a thread sharing the frame (a
 ;; conveyed stack) reads either the old memo or the new one.
+(define (dyn-memo-ref c cell)
+  (cond ((eq? (vector-ref c 0) cell) (vector-ref c 1))
+        ((eq? (vector-ref c 2) cell) (vector-ref c 3))
+        ((eq? (vector-ref c 4) cell) (vector-ref c 5))
+        ((eq? (vector-ref c 6) cell) (vector-ref c 7))
+        (else dyn-cache-none)))
+;; A miss under the top frame walks down, and stops at the first frame that binds
+;; CELL or whose memo already answers for it: a memo is true of its frame and
+;; everything below, which nothing can change. Without that stop each new frame
+;; paid the whole walk again, so code that binds a var per nesting level and reads
+;; another bound below it (the emitter, once per nested fn literal) was quadratic
+;; in the nesting depth.
 (define (dyn-walk-frames cell)
   (let ((frames (dyn-binding-stack)))
     (and (pair? frames)
-         (let* ((top (car frames)) (c (dyn-frame-cache top)))
-           (cond ((eq? (vector-ref c 0) cell) (vector-ref c 1))
-                 ((eq? (vector-ref c 2) cell) (vector-ref c 3))
-                 ((eq? (vector-ref c 4) cell) (vector-ref c 5))
-                 ((eq? (vector-ref c 6) cell) (vector-ref c 7))
-                 (else
-                  (let ((p (let loop ((fs frames))
-                             (and (pair? fs)
-                                  (or (assq cell (dyn-frame-alist (car fs)))
-                                      (loop (cdr fs)))))))
-                    (dyn-frame-cache-set! top
-                      (vector cell p (vector-ref c 0) (vector-ref c 1)
-                              (vector-ref c 2) (vector-ref c 3) (vector-ref c 4) (vector-ref c 5)))
-                    p)))))))
+         (let* ((top (car frames)) (c (dyn-frame-cache top)) (m (dyn-memo-ref c cell)))
+           (if (not (eq? m dyn-cache-none))
+               m
+               (let ((p (or (assq cell (dyn-frame-alist top))
+                            (let loop ((fs (cdr frames)))
+                              (and (pair? fs)
+                                   (let ((f (car fs)))
+                                     (or (assq cell (dyn-frame-alist f))
+                                         (let ((m (dyn-memo-ref (dyn-frame-cache f) cell)))
+                                           (if (eq? m dyn-cache-none) (loop (cdr fs)) m)))))))))
+                 (dyn-frame-cache-set! top
+                   (vector cell p (vector-ref c 0) (vector-ref c 1)
+                           (vector-ref c 2) (vector-ref c 3) (vector-ref c 4) (vector-ref c 5)))
+                 p))))))
 ;; The FRAME holding the innermost binding of CELL, or #f — for the one caller
 ;; that needs the owner as well as the pair (jolt-set-var!).
 (define (dyn-find-binding-frame cell)
@@ -238,9 +309,22 @@
   jolt-nil)
 (def-var! "jolt.host" "push-binding1!" jolt-push-binding1!)
 
+;; A stack conveyed to a future starts at a FLOOR: an empty frame marking where
+;; the conveyed frames begin, as binding-conveyor-fn hands the worker
+;; Frame.clone(), a frame with no prev. Popping at the floor, or on an empty
+;; stack (Frame.TOP), is the JVM's "Pop without matching push". The floor is a
+;; frame of its own per conveyance, never shared: a frame's lookup cache speaks
+;; for the frames under it. Ownership can't stand in for it: a fiber's frames
+;; are pushed and popped across carriers, so who pushed the head is not who
+;; pops it (#2174).
+(define (dyn-conveyed snap)
+  (cons (make-dyn-frame 'conveyed '() dyn-cache-empty) snap))
+
 (define (jolt-pop-thread-bindings)
-  (when (pair? (dyn-binding-stack))
-    (dyn-binding-stack (cdr (dyn-binding-stack))))
+  (let ((s (dyn-binding-stack)))
+    (when (or (null? s) (eq? (dyn-frame-owner (car s)) 'conveyed))
+      (throw-jvm (quote IllegalStateException) "Pop without matching push"))
+    (dyn-binding-stack (cdr s)))
   jolt-nil)
 
 ;; RT.load parity for BUILT binaries. An AOT'd namespace's top-level forms

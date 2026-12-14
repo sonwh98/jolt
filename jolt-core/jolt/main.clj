@@ -4,6 +4,7 @@
   which hands it the raw argv; the project directory is JOLT_PWD (the user's cwd
   before the launcher cd'd to the jolt repo)."
   (:require [jolt.deps :as deps]
+            [jolt.deps.path :as dpath]
             [jolt.main.natives :as natives]
             [clojure.string :as str]))
 
@@ -110,7 +111,11 @@
      (resolve-current [] {:tasks? true}))))
 
 (defn- print-roots [{:keys [roots]}]
-  (println (str/join ":" roots)))
+  (println (str/join java.io.File/pathSeparator roots)))
+
+(defn- split-classpath [cp]
+  (vec (remove str/blank?
+               (str/split cp (re-pattern (java.util.regex.Pattern/quote java.io.File/pathSeparator))))))
 
 ;; -Sdescribe's answer: the environment as one readable EDN map. Rendered a key
 ;; per line, in a fixed order, so it stays diffable — a jolt map of this size is
@@ -281,7 +286,7 @@
     :else (str dir "/" x)))
 
 (defn- file-arg [x]
-  (file-arg-for (deps/path-kind x) (= :windows (natives/current-platform)) (project-dir) x))
+  (file-arg-for (dpath/path-kind x) (= :windows (natives/current-platform)) (project-dir) x))
 
 ;; main-opts is a vector like ["-m" "app.core"] or ["-e" "(prn :hi)"] (optionally
 ;; with trailing args). The user-supplied extra args are appended, so an alias's
@@ -644,7 +649,9 @@
            (let [n (.getSimpleName (class c))]
              (when-not (#{"Exception" "RuntimeException"} n) (str " (" n ")")))
            " at ("
-           (when-let [s (:clojure.error/source d)] (str s ":"))
+           ;; an eval's names no file, which clojure.main reads as REPL
+           (when-let [s (:clojure.error/source d)]
+             (str (if (#{"NO_SOURCE_FILE" "NO_SOURCE_PATH"} s) "REPL" s) ":"))
            (:clojure.error/line d) ":" (:clojure.error/column d) ").\n"
            (or (ex-message c) (pr-str c))))))
 
@@ -711,6 +718,128 @@
           :else
           (do (repl-eval-entry! form)
               (recur read-entry)))))))
+
+;; `jolt watch` (#1968): run a program, or a REPL, and reload the namespaces
+;; whose files change while it runs, with jolt.reload doing the reloading: the
+;; changed namespace and everything that depends on it, loaded again in
+;; dependency order. The program keeps running across reloads, so a game loop
+;; or a server picks up each edit without a restart; a reload that fails is
+;; reported and the program carries on with the code it had.
+;;
+;; Every namespace loads ON TOP of itself (:no-unload), as figwheel's reload
+;; does, rather than being removed and made again as a REPL reload does. The
+;; running program holds the vars it was compiled against: a namespace that was
+;; removed leaves it calling the old vars forever, while one loaded on top
+;; redefines those same vars, which is what it calls next. A def deleted from
+;; the file stays defined until a restart.
+(def ^:private watch-default-interval-ms 500)
+
+(defn- watch-dirs
+  "The dirs to watch: the project's own source roots, which are what is being
+  edited. A dependency's root (a git lib, an unpacked jar) is not, and scanning
+  it would cost every poll."
+  [{:keys [roots immutable-roots]}]
+  (let [deps (set immutable-roots)]
+    (vec (filter (fn [r] (and (not (deps r)) (.isDirectory (java.io.File. (str r)))))
+                 roots))))
+
+(defn- watch-error-text [e]
+  (str (or (ex-message e) (pr-str e))
+       (when-let [c (ex-cause e)]
+         (str "\n" (or (repl-load-error c) (ex-message c) (pr-str c))))))
+
+(defn- watch-say [s]
+  (binding [*out* *err*] (println (str "jolt watch: " s)) (flush)))
+
+(defn- daemon! [f]
+  (doto (Thread. f) (.setDaemon true) (.start)))
+
+(defn- script-watcher
+  "A fn to call on each poll that runs SCRIPT (the file `jolt watch FILE` runs)
+  again, with ARGS, when its modification time has changed. It is no namespace
+  jolt.reload tracks. RUNNING is true while a run of it has not returned: a
+  script that blocks (a server's main) is not run again on top of itself."
+  [script args running]
+  (let [file (java.io.File. (file-arg script))
+        seen (atom (.lastModified file))
+        ;; the first run's namespace: the watch thread's own *ns* is
+        ;; clojure.core, where a script without an ns form would put its defs
+        script-ns *ns*
+        run (fn []
+              (try
+                (binding [*ns* script-ns
+                          *command-line-args* (seq (drop-end-of-options args))]
+                  (load-file (.getPath file)))
+                (watch-say (str "reloaded " script))
+                ;; run once per change, so a failure is reported once
+                (catch :default e (watch-say (watch-error-text e)))
+                (finally (reset! running false))))]
+    (fn []
+      (let [now (.lastModified file)]
+        (when (not= now @seen)
+          (reset! seen now)
+          (if (compare-and-set! running false true)
+            ;; on a thread of its own, so a run that blocks never stops the
+            ;; namespaces reloading
+            (daemon! run)
+            (watch-say (str script " is still running, so the edit was not run;"
+                            " restart to run it"))))))))
+
+(defn- start-watch!
+  "Scan DIRS now, then from a daemon thread every INTERVAL ms reload what changed
+  since the scan before, and call SCRIPT-POLL (a script-watcher) when given."
+  [dirs interval script-poll]
+  (require 'jolt.reload)
+  ((resolve 'jolt.reload/init) {:dirs dirs :output :quiet :no-unload (constantly true)})
+  (let [reload (resolve 'jolt.reload/reload)
+        reload-once (fn [last-error]
+                      (try
+                        (let [{:keys [loaded]} (reload {:log-fn nil})]
+                          (when (seq loaded) (watch-say (str "reloaded " (str/join " " loaded))))
+                          nil)
+                        (catch :default e
+                          (let [text (watch-error-text e)]
+                            (when (not= text last-error) (watch-say text))
+                            text))))]
+    (daemon!
+     (fn []
+       ;; A file that does not read fails every poll until it is fixed, so a
+       ;; failure is reported when it changes, not each time.
+       (loop [last-error nil]
+         (Thread/sleep interval)
+         (let [error (reload-once last-error)]
+           (when script-poll (script-poll))
+           (recur error)))))))
+
+(defn- cmd-watch [more]
+  (let [[interval more] (if (= "--interval" (first more))
+                          [(some-> (second more) parse-long) (drop 2 more)]
+                          [watch-default-interval-ms more])
+        _ (when-not (and interval (pos? interval))
+            (throw (ex-info "watch --interval needs a positive number of milliseconds" {})))
+        ;; a REPL starts without a project, as `jolt repl` does
+        resolved (if (seq more)
+                   (resolve-current)
+                   (try (resolve-current) (catch :default _ nil)))
+        ;; the script's first run, on this thread, is under way
+        running (atom true)]
+    (when resolved (apply-project! resolved))
+    (start-watch! (if resolved (watch-dirs resolved) []) interval
+                  (let [script (first more)]
+                    (when (and script (not (#{"-m" "-"} script)))
+                      (script-watcher script (rest more) running))))
+    (cond
+      (empty? more) (repl-session)
+      :else
+      (do (if (= "-m" (first more))
+            (do (when-not (second more) (throw (ex-info "watch -m needs a namespace" {})))
+                (run-ns (second more) (drop 2 more)))
+            (do (run-script! (first more) (rest more) true)
+                (reset! running false)))
+          ;; The program returned, but what it started (a server, a window)
+          ;; may still be running on other threads: keep reloading into it
+          ;; until ^C.
+          (jolt.host/park-until-interrupt)))))
 
 ;; A task that takes a command's name usually wants that command underneath: a
 ;; `build` task that shells out to `jolt build -m app.main`. That inner call would
@@ -1191,6 +1320,13 @@
    ["run"
     ["  run -m NS [args]       resolve deps.edn, load NS, call its -main"
      "  run FILE [args]        load a Clojure file"]]
+   ["watch"
+    ["  watch [--interval MS] [-m NS [args] | FILE [args]]"
+     "                         run NS's -main or FILE, or with neither a REPL,"
+     "                         and reload each project namespace whose source"
+     "                         changes, with the ones that depend on it"
+     "                         (jolt.reload), and FILE itself is run again when"
+     "                         it changes; polls every MS ms (default 500)"]]
    [nil
     ["  FILE [args]            the same, with `run` left out — so a file whose"
      "                         first line is `#!/usr/bin/env jolt` runs as an"
@@ -1238,11 +1374,26 @@
 (def ^:private builtin-commands
   "The commands jolt dispatches itself, which a task may take over only with
   :override-builtin, and which answer -h/--help with their own usage."
-  #{"run" "repl" "nrepl-server" "path" "build" "tasks" "completions"})
+  #{"run" "repl" "nrepl-server" "path" "build" "tasks" "completions" "watch"})
 
 (defn- command-usage [cmd]
   (println "usage:")
   (doseq [[k ls] command-docs :when (= k cmd), l ls] (println l)))
+
+(def ^:private usage-notes
+  "The prose that closes `jolt --help`, one string per line (\"\" for a blank)."
+  ["The first standalone -- ends option parsing; everything after it is"
+   "passed to the program as *command-line-args*."
+   ""
+   "-e and - resolve deps.edn when the project has one, so the expression"
+   "can require the project's namespaces and its dependencies. Combine them"
+   "with -Sdeps/-A to add paths or deps for a one-off evaluation."
+   ""
+   "A required namespace is compiled once and kept in a cache under"
+   "$JOLT_CACHE_DIR (default ~/.jolt/aot-cache). It recompiles when its source,"
+   "a namespace it requires, a file its compile read, or an environment"
+   "variable its compile read through System/getenv changes."
+   "JOLT_AOT_CACHE=0 turns the cache off."])
 
 (defn- usage []
   (println (str "jolt " (version)))
@@ -1288,12 +1439,7 @@
   (println "  -Sforce, -Sthreads N, -Jopt   accepted and ignored: jolt resolves on")
   (println "                         every run, fetches serially, and has no JVM")
   (println)
-  (println "The first standalone -- ends option parsing; everything after it is")
-  (println "passed to the program as *command-line-args*.")
-  (println)
-  (println "-e and - resolve deps.edn when the project has one, so the expression")
-  (println "can require the project's namespaces and its dependencies. Combine them")
-  (println "with -Sdeps/-A to add paths or deps for a one-off evaluation."))
+  (doseq [l usage-notes] (println l)))
 
 ;; Argv forms that only add resolution context — which files to read, which
 ;; aliases to select, what to merge in — rather than doing something. A report
@@ -1328,7 +1474,7 @@
     "-Scp"
     (let [[cp & rest-args] more]
       (when (nil? cp) (throw (ex-info "-Scp needs a classpath argument" {})))
-      (binding [*cli-cp* (vec (remove str/blank? (str/split cp #":")))]
+      (binding [*cli-cp* (split-classpath cp)]
         (apply -main rest-args)))
 
     ;; -Sverbose — say where the resolution reads from and fetches into, then
@@ -1344,11 +1490,34 @@
     "-Sforce"   (apply -main more)
     "-Sthreads" (apply -main (rest more))))
 
+(defn- run-other
+  "Runs CMD that no built-in command or main option names: a deps.edn alias
+  option, a file, or else a task."
+  [cmd more]
+  (cond
+    (str/starts-with? cmd "-M") (cmd-M cmd more)
+    (str/starts-with? cmd "-A") (cmd-A cmd more)
+    (str/starts-with? cmd "-X") (cmd-X cmd more)
+    (str/starts-with? cmd "-T") (cmd-T cmd more)
+    ;; An -S option jolt doesn't have. Falling through would report it as an
+    ;; unknown task, which reads like a typo in the deps.edn rather than an
+    ;; option this CLI doesn't carry.
+    (str/starts-with? cmd "-S")
+    (throw (ex-info (str "unsupported option: " cmd " (jolt has -Sdeps, -Scp, -Spath,"
+                         " -Stree, -Strace, -Sdescribe, -Srepro, -Sverbose,"
+                         " -Sforce, -Sthreads)")
+                    {:option cmd}))
+    ;; a bare FILE (or "-" for stdin) runs it, `run` optional — like bb; a
+    ;; non-file token falls through to a bb.edn/deps.edn :tasks lookup.
+    (run-file-arg? cmd) (cmd-run (cons cmd more))
+    :else (run-task cmd more false)))
+
 (defn- run-command
   "Runs CMD: a built-in command, a main option, a file, or else a task."
   [cmd more]
   (case cmd
     "run"          (cmd-run more)
+    "watch"        (cmd-watch more)
     "repl"         (repl)
     "nrepl-server" (nrepl more)
     "path"         (cmd-path)
@@ -1376,23 +1545,7 @@
         (eval-expr-string "-" more false))
     "-m"           (cmd-run (cons "-m" more))
     ("-f" "--file") (cmd-run (cons cmd more))
-    (cond
-      (str/starts-with? cmd "-M") (cmd-M cmd more)
-      (str/starts-with? cmd "-A") (cmd-A cmd more)
-      (str/starts-with? cmd "-X") (cmd-X cmd more)
-      (str/starts-with? cmd "-T") (cmd-T cmd more)
-      ;; An -S option jolt doesn't have. Falling through would report it as an
-      ;; unknown task, which reads like a typo in the deps.edn rather than an
-      ;; option this CLI doesn't carry.
-      (str/starts-with? cmd "-S")
-      (throw (ex-info (str "unsupported option: " cmd " (jolt has -Sdeps, -Scp, -Spath,"
-                           " -Stree, -Strace, -Sdescribe, -Srepro, -Sverbose,"
-                           " -Sforce, -Sthreads)")
-                      {:option cmd}))
-      ;; a bare FILE (or "-" for stdin) runs it, `run` optional — like bb; a
-      ;; non-file token falls through to a bb.edn/deps.edn :tasks lookup.
-      (run-file-arg? cmd) (cmd-run (cons cmd more))
-      :else (run-task cmd more false))))
+    (run-other cmd more)))
 
 (defn -main [& args]
   (let [[cmd & more] args]

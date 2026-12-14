@@ -106,6 +106,9 @@ fi
 if ! grep -Eq 'def-var[a-z!-]*! "jolt.analyzer"' "$out.build/runtime.ss"; then
   echo "  FAIL: the default build of an image-reading app dropped the compiler"; exit 1
 fi
+if ! grep -qF '(define (jolt-tier0-try-eval ' "$out.build/runtime.ss"; then
+  echo "  FAIL: the compiler-keeping build dropped interp.ss definitions"; exit 1
+fi
 
 # Startup profiling is one opt-in switch on the same binary. The ordinary run
 # above is exact-output proof that it stays silent by default; an enabled run
@@ -156,6 +159,44 @@ case "$badout" in
   *"not a reference clause, got: doc"*) ;;
   *) echo "  FAIL: a malformed ns failed the build with the wrong report:"; echo "$badout"; exit 1 ;;
 esac
+
+# The success-type check in a build: a call that can never succeed fails it,
+# located at the call; a likely mistake that could still be meant builds and
+# prints its warning once, on every build (the emit walk reports it, so an AOT-
+# cached load phase can't hide it).
+tcapp="$(dirname "$out")/tcapp"
+mkdir -p "$tcapp/src/tc"
+echo '{:paths ["src"]}' > "$tcapp/deps.edn"
+cat > "$tcapp/src/tc/core.clj" <<'TCERR'
+(ns tc.core)
+(defn helper [x] (if (keyword? x) (count x) 0))
+(defn -main [& _] (println (helper 1)))
+TCERR
+if tcout="$(JOLT_PWD="$tcapp" "$jolt" build -m tc.core -o "$tcapp/bin" 2>&1)"; then
+  echo "  FAIL: jolt build accepted a call that can never succeed"; exit 1
+fi
+case "$tcout" in
+  *"analyze/type-error"*"always throws"*"core.clj:2:35"*) ;;
+  *) echo "  FAIL: a provably-wrong call failed the build with the wrong report:"; echo "$tcout"; exit 1 ;;
+esac
+cat > "$tcapp/src/tc/core.clj" <<'TCWARN'
+(ns tc.core)
+(defn hinted [^String s] (+ s 1))
+(defn -main [& _] (println "built"))
+TCWARN
+for tcpass in 1 2; do
+  if ! tcout="$(JOLT_PWD="$tcapp" "$jolt" build -m tc.core -o "$tcapp/bin" 2>&1)"; then
+    echo "  FAIL: a warning-only app did not build (build $tcpass)"; echo "$tcout"; exit 1
+  fi
+  tcn="$(printf '%s\n' "$tcout" | grep -c 'core.clj:2:26: warning: `+` requires a number, but argument 1 (`s`) is hinted as a string')"
+  if [ "$tcn" != 1 ]; then
+    echo "  FAIL: build $tcpass printed the hint warning $tcn times, not once"; echo "$tcout"; exit 1
+  fi
+done
+if [ "$("$tcapp/bin")" != built ]; then
+  echo "  FAIL: the warning-only app's binary"; exit 1
+fi
+rm -rf "$tcapp"
 
 # The cross-ns app.core -> app.util/shout reference is direct-linked in the plain
 # release build, not var-routed.
@@ -360,20 +401,24 @@ hm_off="$(JOLT_MAX_HEAP=off heap_max)"
 if [ "$hm_off" != "9223372036854775807" ]; then
   echo "  FAIL: JOLT_MAX_HEAP=off gave $hm_off, want Long/MAX_VALUE"; exit 1
 fi
-# and exceeding one is an error the program can catch, not a SIGKILL. 256m, not
-# something smaller: a built binary's own baseline live heap is ~83MB here, and a
-# ceiling under that cannot be satisfied at all (checked separately below).
+# and exceeding one is an error the program can catch, not a SIGKILL.
 hm_oom="$(cd / && JOLT_MAX_HEAP=256m "$out" --heap-oom 2>&1 | sed -n 's/^heap-oom: //p')"
 if [ "$hm_oom" != ":caught-oom" ]; then
   echo "  FAIL: exceeding a 256m ceiling gave '$hm_oom', want :caught-oom"; exit 1
 fi
-# a ceiling below the runtime's own live heap is rejected AS a bad setting, named
-# as such, rather than failing somewhere inside namespace initialization
-hm_low="$(cd / && JOLT_MAX_HEAP=16m "$out" --heap 2>&1 | head -2)"
+# a ceiling too small to use is rejected AS a bad setting, named as such, rather
+# than failing somewhere inside namespace initialization. The ceiling leaves out
+# the boot image, so what a built program holds at startup is next to nothing;
+# the floor is the JVM's instead: 2m starts, 1m is "Too small maximum heap".
+hm_low="$(cd / && JOLT_MAX_HEAP=1m "$out" --heap 2>&1 | head -2)"
 case "$hm_low" in
-  *"smaller than the runtime's own live heap"*) : ;;
-  *) echo "  FAIL: a 16m ceiling should be refused with a clear message, got: $hm_low"; exit 1 ;;
+  *"JOLT_MAX_HEAP is too small"*) : ;;
+  *) echo "  FAIL: a 1m ceiling should be refused with a clear message, got: $hm_low"; exit 1 ;;
 esac
+hm_two="$(JOLT_MAX_HEAP=2m heap_max)"
+if [ "$hm_two" != "2097152" ]; then
+  echo "  FAIL: a 2m ceiling, the JVM's floor, gave $hm_two, want 2097152"; exit 1
+fi
 
 # A NAMED inner fn inside a spliced callee (jolt-pzos). Two claims:
 #  - the alpha-rename the splicer applies for hygiene (step-boom -> step-boom__ilN)
@@ -535,7 +580,8 @@ fwd_cache="$(dirname "$out")/aot-cache"
 warm_out="$(dirname "$out")/app-warm"
 # JOLT_AOT_ASYNC=0: the check below reads the artifact as soon as the run exits,
 # and a built jolt otherwise hands the compile to a worker that may still be at it.
-(cd "$app" && JOLT_PWD="$app" JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_CACHE_DIR="$fwd_cache" \
+# JOLT_AOT_TWO_STAGE=0: one run publishes (a miss otherwise publishes on its second).
+(cd "$app" && JOLT_PWD="$app" JOLT_AOT_CACHE=1 JOLT_AOT_ASYNC=0 JOLT_AOT_TWO_STAGE=0 JOLT_CACHE_DIR="$fwd_cache" \
    "$joltabs" run -m app.core --fwdref >/dev/null 2>&1)
 # ...and the run has to have actually cached something, or this case proves
 # nothing while still passing — the failure mode a warm-cache gate is most
@@ -1223,6 +1269,10 @@ fi
 if grep -Eq 'def-var[a-z!-]*! "jolt.analyzer"' "$doout.build/runtime.ss"; then
   echo "  FAIL: --tree-shake kept the compiler image in a no-eval app"; exit 1
 fi
+if grep -Eq '\(define (\()?(jolt-tier0-(try-eval|stats)|t0-)' "$doout.build/runtime.ss" || \
+   appsrc "$doout.build" | grep -Eq '\(define (\()?(jolt-tier0-(try-eval|stats)|t0-)'; then
+  echo "  FAIL: --tree-shake kept interp.ss definitions in a compiler-dropped app"; exit 1
+fi
 # A shaken app that KEEPS the compiler without bailing — it writes an image
 # (jolt.image/dump! needs the fasl writer and the backend's munge-name) or
 # evaluates Scheme text (jolt.scheme/eval-string) but never restores or evals
@@ -1278,11 +1328,16 @@ fi
 if grep -Eq 'def-var[a-z!-]*! "jolt.analyzer"' "$drout.build/runtime.ss"; then
   echo "  FAIL: the default build of a no-eval app kept the compiler image"; exit 1
 fi
+if grep -Eq '\(define (\()?(jolt-tier0-(try-eval|stats)|t0-)' "$drout.build/runtime.ss" || \
+   appsrc "$drout.build" | grep -Eq '\(define (\()?(jolt-tier0-(try-eval|stats)|t0-)'; then
+  echo "  FAIL: the default build of a no-eval app kept interp.ss definitions"; exit 1
+fi
 got_dr="$(cd / && "$drout" 2>&1)"
 dr_want='42
 olleh!
 3
-shout-value'
+shout-value
+[java.math.BigDecimal clojure.lang.PersistentHashSet java.util.Date]'
 if [ "$got_dr" != "$dr_want" ]; then
   echo "  FAIL: built data-reader output mismatch"
   echo "--- want ---"; echo "$dr_want"
@@ -1384,6 +1439,23 @@ fi
 got_um_bin="$(cd / && "$umout" 2>&1 | tail -1)"
 if [ "$got_um_bin" != "$umwant" ]; then
   echo "  FAIL: top-level (set! *unchecked-math* …) in a built binary — want \`$umwant\`, got \`$got_um_bin\`"; exit 1
+fi
+
+# Negative constants past the fixnum range are bignums, and a built binary's
+# units are vfasl images. Stock Chez's vfasl writer stored a negative bignum's
+# two's-complement bits as its magnitude, so -2^60-1 printed as
+# -17293822569102704639N (chez-patches/0012). -2^63 is in the list because it
+# is the one value that survived by coincidence. `run -m` never vfasls, so it is
+# the same app's control.
+nbapp="$root/test/chez/negative-bignum-app"
+nbwant="-1152921504606846977 -9223372036854775808 -9223372036854775807 -7046029254386353131 -18446744073709551621N -18446744073709551621/2 -6832837858993532755"
+nbout="$(dirname "$out")/negative-bignum-bin"
+if ! JOLT_PWD="$nbapp" "$jolt" build -m nbapp.main -o "$nbout" >/dev/null 2>&1; then
+  echo "  FAIL: jolt build of the negative-bignum app exited non-zero"; exit 1
+fi
+got_nb_bin="$(cd / && "$nbout" 2>&1 | tail -1)"
+if [ "$got_nb_bin" != "$nbwant" ]; then
+  echo "  FAIL: negative bignum constants in a built binary — want \`$nbwant\`, got \`$got_nb_bin\`"; exit 1
 fi
 
 # -main is user code after the load, so both the CLI's `run -m` and a built
@@ -2323,4 +2395,4 @@ if [ "$got_ls" != "$want_ls" ]; then
 fi
 rm -rf "$ls_d"
 
-echo "build smoke: passed (release + optimized + direct-link + tree-shake + compiler+core shake + data-reader + no-main + optional-native + deps-opt + cljc-cond + jolt-ext + vendored-fs + petite-only-fs + vendored-process + petite-only-process + ffi-clj-layer + petite-only-ffi + declare-only-var + install-owned-order + split-provider-order + embedded-value + sdeps-before-build + source-mode-driver + build-error-location + compile-error-position + scan-alias-set + as-alias + flat-split + runtime-cache + unit-cache + boot-modes + compiler-verdict + gzip-round-trip + signable + include + dep-resources + emitted-head-defs + lazy-shim-absent)"
+echo "build smoke: passed (release + optimized + direct-link + tree-shake + compiler+core shake + data-reader + no-main + optional-native + deps-opt + cljc-cond + jolt-ext + vendored-fs + petite-only-fs + vendored-process + petite-only-process + ffi-clj-layer + petite-only-ffi + declare-only-var + install-owned-order + split-provider-order + embedded-value + sdeps-before-build + source-mode-driver + build-error-location + type-check + compile-error-position + scan-alias-set + as-alias + flat-split + runtime-cache + unit-cache + boot-modes + compiler-verdict + gzip-round-trip + signable + include + dep-resources + emitted-head-defs + lazy-shim-absent)"

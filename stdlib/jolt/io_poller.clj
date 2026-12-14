@@ -28,13 +28,16 @@
 ;; wait-ready's deadline arity.) WSAPoll has no kernel-held set, so that backend
 ;; still wakes its round through a control pipe; see wsapoll-round.
 ;;
-;; Locking: the table (fds, pending, pipe) is mutated under ONE monitor (pm).
-;; The fiber's commit-to-park (jolt.host/fiber-park-commit!) runs under pm, and
-;; the poller's wake collects woken fibers under pm and resumes them AFTER
-;; releasing it — the R3 deliver-vs-park race, closed the same way alt-deliver!
-;; closes it (both the commit and the wake's state read are serialized by the
-;; caller's lock; pm is a new leaf in the lock chain: nothing the park path does
-;; takes the run-queue mutex, and the wake resumes outside pm).
+;; Locking. With persistent registration (the kqueue/epoll default) each fd has a
+;; record of its own (fd-recs) with its own monitor, and a park, a wake, a timeout,
+;; cancel! and forget! on the fd serialize on that monitor alone: two fds never
+;; contend. Otherwise (JOLT_IO_POLLER=oneshot, the WSAPoll backend) the table
+;; (fds, pending, pipe) is mutated under ONE monitor, pm, which also guards poller
+;; start-up. Either way the fiber's commit-to-park (jolt.host/fiber-park-commit!)
+;; runs under the lock the wake reads the waiters under, and the wake resumes the
+;; fibers it collected AFTER releasing it — the R3 deliver-vs-park race, closed the
+;; same way alt-deliver! closes it. Both locks are leaves in the lock chain:
+;; nothing the park path does takes the run-queue mutex.
 ;;
 ;; What this file CANNOT do, and does not have to. The channel ops bracket their
 ;; commit and their switch in disable-interrupts, because between the two the fiber
@@ -75,6 +78,29 @@
 ;; rather than only on a Windows runner.
 (def ^:private poll-backend?
   (or windows? (= "poll" (jolt.host/getenv "JOLT_IO_POLLER"))))
+
+;; How kqueue and epoll hold a fiber's wait. Persistent (the default): the first
+;; fiber wait on a direction of an fd registers that direction once, edge-triggered
+;; (EV_CLEAR, EPOLLET), and it stays until forget!, so later parks make no syscall
+;; and the poller re-arms nothing. JOLT_IO_POLLER=oneshot keeps the one-shot
+;; registration every park used to make.
+;;
+;; Edge-triggered is sound here because every wait follows a syscall that answered
+;; EAGAIN (or a connect in progress): the fd is drained, so the next edge is the
+;; next readiness -- for the fiber whose syscall that was. A wait must also end
+;; at once when an edge was delivered after its syscall, whoever that edge woke:
+;; two fibers reading one socket, B's recv answers EAGAIN, the FIN's edge wakes A,
+;; A reads EOF and leaves, and B, committing only now, would park forever. So each
+;; (fd, filter) counts its edges, and the poller keeps the count each fiber last
+;; saw (when an edge woke it, or when a wait of its found the count moved). That
+;; count is never newer than the fiber's latest syscall, so a wait that finds the
+;; count unchanged since may park, and one that finds it moved retries. A fiber
+;; with no count reads 0: at worst one extra retry, so the table may drop entries.
+;; Each direction is registered on its own first wait, not both up front: a write
+;; registration fires whenever the send buffer drains, which on a socket that never
+;; waits to write is a poller round per response for nothing.
+(def ^:private persistent?
+  (and (not poll-backend?) (not= "oneshot" (jolt.host/getenv "JOLT_IO_POLLER"))))
 
 (def ^:private F-GETFL 3)
 (def ^:private F-SETFL 4)
@@ -150,6 +176,9 @@
 (def ^:private EPOLL-ADD 1)
 (def ^:private EPOLL-MOD 3)
 (def ^:private EPOLLONESHOT 0x40000000)
+(def ^:private EPOLLET 0x80000000)
+(def ^:private EV-DELETE 2)
+(def ^:private EPOLL-DEL 2)
 ;; struct epoll_event's layout is ARCHITECTURE-DEPENDENT. The kernel UAPI marks it
 ;; EPOLL_PACKED only on x86_64 — there it is 12 bytes, u32 events @0 and the u64
 ;; data @4. Everywhere else (aarch64, and every other Linux port) the u64 is
@@ -241,6 +270,8 @@
 ;;   :kq       n           ; the poller's kqueue / epoll fd
 ;;   :cancelled #{fd ...}  ; closing: every wait on the fd returns at once
 ;;   :threads  {fd #{handle ...}}  ; thread waiters' wake handles (wait-thread)
+;; (Persistent mode keeps none of :fds, :cancelled or :threads here: an fd's wait
+;; state is its record's, below.)
 ;;
 ;; Both are keyed by (fd, FILTER), not by fd, because that is what a registration
 ;; actually is: kqueue keys a registration by (ident, filter), and the two
@@ -265,6 +296,38 @@
 
 ;; how many times the poller entered its blocking wait — the R8 gate-3 handle
 (def waits (atom 0))
+
+;; How many edges reached the poller with nobody waiting and became a ready token
+;; (persistent registration only). epoll's edge-triggered mode reports an edge even
+;; when the fd's owner has since read the data without waiting; kqueue checks the
+;; filter again before it reports one, so there it stays near zero.
+(def idle-edges (atom 0))
+
+;; -- per-fd records (persistent registration) ----------------------------------
+;; Persistent mode keeps an fd's whole wait state on a record of its own, so a
+;; park and a wake contend only when they are on the same fd (#2209). The record
+;; is {:lock monitor :st (volatile! {...})}, its state read and written only under
+;; :lock:
+;;   :read / :write  a slot: {:waiters [fiber ...] :edges n :seen {fiber n}}
+;;   :cancelled?     closing: every wait on the fd returns at once
+;;   :threads        thread waiters' wake handles (wait-thread)
+;;   :registered     the filters the kernel holds for the fd
+;; fd-recs maps fd -> record and is read without a lock; a record is added on the
+;; fd's first wait (or cancel!) and removed by forget!, which its owner calls only
+;; once nothing is using the fd. A straggler that still holds a dropped record
+;; finds it cancelled and empty, so it neither parks on it nor is resumed by it.
+(def ^:private fd-recs (atom {}))
+
+(defn- new-rec []
+  {:lock (Object.)
+   :st (volatile! {:read nil :write nil :cancelled? false :threads #{} :registered #{}})})
+
+(defn- rec-of [fd] (get @fd-recs fd))
+
+(defn- rec-for! [fd]
+  (or (rec-of fd)
+      (do (swap! fd-recs (fn [m] (if (contains? m fd) m (assoc m fd (new-rec)))))
+          (rec-of fd))))
 
 (defn- pipe-read! [] (first (:pipe @state)))
 ;; The "pipe" is a loopback socket pair, as WSAPoll accepts only sockets, read and
@@ -309,6 +372,34 @@
   (into #{} (keep (fn [[filt e]] (when (seq (:waiters e)) filt)))
         (get-in @state [:fds fd])))
 
+;; Persistent: an (fd, filt) entry after an edge -- one more edge, every waiter
+;; woken and recorded as having seen it. :seen is dropped when it grows past
+;; seen-cap (fibers that waited once and left); a fiber with no entry reads 0
+;; and at worst retries once.
+(def ^:private seen-cap 64)
+(defn- count-edge [e ws]
+  (let [n (inc (get e :edges 0))
+        seen (:seen e)
+        seen (if (or (nil? seen) (> (count seen) seen-cap)) {} seen)]
+    (assoc e :edges n :waiters []
+           :seen (if (== 1 (count ws)) (assoc seen (nth ws 0) n) (reduce (fn [m f] (assoc m f n)) seen ws)))))
+
+;; Persistent: each event takes only its own fd's lock. An fd forgotten since the
+;; kernel queued the edge has no record, and nothing to count the edge on.
+(defn- process-events-persistent! [evs]
+  (reduce (fn [woken [fd filt]]
+            (if-let [rec (rec-of fd)]
+              (locking (:lock rec)
+                (let [st @(:st rec)
+                      ws (get-in st [filt :waiters])]
+                  (if (or (seq ws) (contains? (:registered st) filt))
+                    (do (when (empty? ws) (swap! idle-edges inc))
+                        (vswap! (:st rec) update filt count-edge ws)
+                        (into woken ws))
+                    woken)))
+              woken))
+          [] evs))
+
 (defn- process-events! [evs]
   ;; under pm: for each (fd, filter) that fired, collect + clear THAT filter's
   ;; waiters; the control pipe just gets drained. Returns the woken fibers.
@@ -334,8 +425,7 @@
                       (if (= fd (pipe-read!))
                         (do (drain-pipe!) (recur (rest evs) woken))
                         (let [ws (get-in @state [:fds fd filt :waiters])]
-                          (when (seq ws)
-                            (swap! state assoc-in [:fds fd filt :waiters] []))
+                          (when (seq ws) (swap! state assoc-in [:fds fd filt :waiters] []))
                           (recur (rest evs) (into woken ws)))))))]
       (when-not (or macos? poll-backend?)
         (doseq [fd (distinct (map first evs))]
@@ -423,7 +513,9 @@
                 (c-kevent kq ffi/null 0 evbuf 256 ffi/null)
                 (c-epoll-wait kq evbuf 256 -1))]
         (when (pos? n)
-          (doseq [f (process-events! (event-list evbuf n))]
+          (doseq [f (if persistent?
+                      (process-events-persistent! (event-list evbuf n))
+                      (process-events! (event-list evbuf n)))]
             (jolt.host/fiber-resume f))))
       (recur))))
 
@@ -453,7 +545,22 @@
 ;; left — that is the owner's use count (jolt.socket, process.ss). Closing it
 ;; first frees the number for the next socket or pipe, and a woken operation
 ;; would then retry on someone else's descriptor.
+(declare cancel-table!)
+(defn- cancel-persistent! [fd]
+  (let [rec (rec-for! fd)
+        woken (locking (:lock rec)
+                (let [st @(:st rec)]
+                  (vswap! (:st rec) assoc :cancelled? true :read nil :write nil)
+                  (doseq [h (:threads st)] (thread-wake! h))
+                  (into (vec (:waiters (:read st))) (:waiters (:write st)))))]
+    (doseq [f woken] (jolt.host/fiber-resume f))))
+
 (defn cancel! [fd]
+  (if persistent?
+    (cancel-persistent! fd)
+    (cancel-table! fd)))
+
+(defn- cancel-table! [fd]
   (let [woken (locking pm
                 (let [e (get-in @state [:fds fd])]
                   (swap! state (fn [s] (-> s
@@ -470,7 +577,28 @@
 ;; fresh — a previous owner's cancelled mark would
 ;; otherwise answer the new owner's first wait. Anything still waiting is woken
 ;; as cancel! would, which only matters to an owner that skipped cancel!.
+(declare unregister-persistent! forget-table!)
+(defn- forget-persistent! [fd]
+  (when-let [rec (rec-of fd)]
+    (let [woken (locking (:lock rec)
+                  (let [st @(:st rec)]
+                    (doseq [h (:threads st)] (thread-wake! h))
+                    (unregister-persistent! rec fd)
+                    ;; the record is orphaned from here: anything still holding it
+                    ;; (a poller event read before the dissoc, a timer, a wait that
+                    ;; fetched it just before) finds no waiter to resume and returns
+                    ;; at once instead of registering under a record nobody reaches
+                    (vswap! (:st rec) assoc :read nil :write nil :threads #{} :cancelled? true)
+                    (swap! fd-recs (fn [m] (if (identical? (get m fd) rec) (dissoc m fd) m)))
+                    (into (vec (:waiters (:read st))) (:waiters (:write st)))))]
+      (doseq [f woken] (jolt.host/fiber-resume f)))))
+
 (defn forget! [fd]
+  (if persistent?
+    (forget-persistent! fd)
+    (forget-table! fd)))
+
+(defn- forget-table! [fd]
   (let [woken (locking pm
                 (let [e (get-in @state [:fds fd])]
                   (doseq [h (get-in @state [:threads fd])] (thread-wake! h))
@@ -495,17 +623,37 @@
 ;;   waiters>0        -> in the kernel set (or a round's), event never fired
 ;;   waiters=0        -> event fired and waiters were collected; if a fiber is
 ;;                       still parked, the resume was lost after that
+;; Persistent mode answers from the per-fd records, each read under its own lock
+;; (a park publishes its waiter and registers it in one critical section), and
+;; adds :registered, the filters the kernel holds per fd.
 (defn debug-state []
-  (let [s @state]
-    {:pending (:pending s)
-     :waits @waits
-     ;; per fd, per filter — a loss is now attributable to a DIRECTION as well as
-     ;; a stage, which is the whole point of printing this from a stress gate
-     :fds (into {} (map (fn [[fd per-filt]]
-                          [fd (into {} (map (fn [[filt e]]
-                                              [filt {:waiters (count (:waiters e))}])
-                                            per-filt))])
-                        (:fds s)))}))
+  (let [s @state
+        sts (when persistent?
+              (into {} (map (fn [[fd rec]] [fd (locking (:lock rec) @(:st rec))]))
+                    @fd-recs))
+        per-fd (if persistent?
+                 (into {} (map (fn [[fd st]] [fd (select-keys st [:read :write])])) sts)
+                 (:fds s))]
+    (cond->
+      {:pending (:pending s)
+       :waits @waits
+       ;; the fds every wait returns from at once; one left for a number nobody
+       ;; owns would answer the next owner's waits
+       :cancelled (if persistent?
+                    (into #{} (keep (fn [[fd st]] (when (:cancelled? st) fd))) sts)
+                    (:cancelled s))
+       ;; per fd, per filter — a loss is now attributable to a DIRECTION as well as
+       ;; a stage, which is the whole point of printing this from a stress gate
+       :fds (into {} (map (fn [[fd per-filt]]
+                            [fd (into {} (keep (fn [[filt e]]
+                                                 (when e [filt {:waiters (count (:waiters e))}]))
+                                               per-filt))])
+                          per-fd))}
+      persistent? (assoc :registered
+                         (into {} (keep (fn [[fd st]]
+                                          (let [r (:registered st)]
+                                            (when (seq r) [fd r]))))
+                               sts)))))
 
 (defn- ensure-started-wsapoll! []
   (open-wake-pair!)
@@ -513,6 +661,12 @@
   (doto (Thread. wsapoll-loop "jolt-io-poller")
     (.setDaemon true)
     (.start)))
+
+(declare ensure-started!)
+;; Started once per process; after that a wait reads one atom and takes no lock.
+(defn- ensure-started-fast! []
+  (when-not (:started? @state)
+    (locking pm (ensure-started!))))
 
 (defn- ensure-started! []
   ;; under pm. One poller thread per process, started on the first fiber wait.
@@ -558,6 +712,55 @@
 ;; Hand the kernel a one-shot registration for (fd, filt), whose waiter is already in
 ;; :fds. Under pm, so an event it fires at once cannot reach process-events! before
 ;; the fiber has committed. False when the kernel refused it: no event will ever come.
+;; Persistent: register (fd, filt) once, edge-triggered. epoll holds one events
+;; word per fd, so a second direction is a MOD naming both; an ADD that finds the
+;; fd already there (EEXIST, an owner that skipped forget!) falls back to MOD.
+(defn- register-persistent! [rec fd filt]
+  (let [held (:registered @(:st rec))
+        ok? (if macos?
+              (let [ch (ffi/alloc KEVENT-SIZE)]
+                (try
+                  (kevent-put! ch 0 fd (if (= filt :read) EVFILT-READ EVFILT-WRITE)
+                               (bit-or EV-ADD EV-CLEAR))
+                  (loop []
+                    (let [[r e] (c-kevent-change (:kq @state) ch 1 ffi/null 0 ffi/null)]
+                      (cond (not (neg? r)) true
+                            (eintr? e) (recur)
+                            :else false)))
+                  (finally (ffi/free ch))))
+              (let [ev (ffi/alloc EPOLL-EVENT-SIZE)
+                    kq (:kq @state)]
+                (try
+                  (ffi/write ev :uint (reduce (fn [m f] (bit-or m (if (= f :read) EPOLLIN EPOLLOUT)))
+                                              EPOLLET (conj held filt)) 0)
+                  (ffi/write ev :uint fd EPOLL-DATA-OFFSET)
+                  (ffi/write ev :uint 0 (+ EPOLL-DATA-OFFSET 4))
+                  (not (neg? (if (empty? held)
+                               (let [r (c-epoll-ctl kq EPOLL-ADD fd ev)]
+                                 (if (neg? r) (c-epoll-ctl kq EPOLL-MOD fd ev) r))
+                               (c-epoll-ctl kq EPOLL-MOD fd ev))))
+                  (finally (ffi/free ev)))))]
+    (when ok? (vswap! (:st rec) assoc :registered (conj held filt)))
+    ok?))
+
+;; Persistent: drop fd's registrations (under the record's lock, before its owner
+;; closes it). An epoll registration belongs to the open file description, so
+;; close alone would not end it while a dup or a child still holds the description.
+(defn- unregister-persistent! [rec fd]
+  (let [held (:registered @(:st rec))]
+    (when (seq held)
+      (if macos?
+        ;; one call per filter: with no event list, kevent stops at the first
+        ;; change it refuses, and a refused delete must not keep the other
+        (let [ch (ffi/alloc KEVENT-SIZE)]
+          (try
+            (doseq [filt held]
+              (kevent-put! ch 0 fd (if (= filt :read) EVFILT-READ EVFILT-WRITE) EV-DELETE)
+              (c-kevent-change (:kq @state) ch 1 ffi/null 0 ffi/null))
+            (finally (ffi/free ch))))
+        (c-epoll-ctl (:kq @state) EPOLL-DEL fd ffi/null)))
+    (vswap! (:st rec) assoc :registered #{})))
+
 (defn- register! [fd filt]
   (if macos?
     (let [ch (ffi/alloc KEVENT-SIZE)]
@@ -580,10 +783,13 @@
 (defn- commit-wait! [fd filt]
   (ensure-started!)
   (when-not (contains? (:cancelled @state) fd)
-    (let [ws (or (get-in @state [:fds fd filt :waiters]) [])]
-      (swap! state assoc-in [:fds fd filt :waiters] (conj ws (jolt.host/current-fiber)))
-      (if poll-backend?
+    (let [e (get-in @state [:fds fd filt])
+          ws (or (:waiters e) [])
+          f (jolt.host/current-fiber)]
+      (cond
+        poll-backend?
         (do
+          (swap! state assoc-in [:fds fd filt :waiters] (conj ws f))
           ;; The guard is per (fd, FILTER). Keyed by fd alone it skipped the wake
           ;; whenever the OTHER direction of the same fd was already queued.
           (when-not (contains? (get (:pending @state) fd #{}) filt)
@@ -591,13 +797,48 @@
             (pipe-write!))
           (jolt.host/fiber-park-commit!)
           true)
-        (if (register! fd filt)
-          (do (jolt.host/fiber-park-commit!) true)
-          (do (swap! state assoc-in [:fds fd filt :waiters] ws) false))))))
+
+        :else
+        (do
+          (swap! state assoc-in [:fds fd filt :waiters] (conj ws f))
+          (if (register! fd filt)
+            (do (jolt.host/fiber-park-commit!) true)
+            (do (swap! state assoc-in [:fds fd filt :waiters] ws) false)))))))
+
+;; The same under REC's lock, persistent. An edge delivered since this fiber last
+;; looked may have come after its syscall: it has seen it now, and retries the
+;; syscall. A park after the first on a direction makes no syscall.
+(defn- commit-wait-persistent! [rec fd filt]
+  (let [st @(:st rec)]
+    (when-not (:cancelled? st)
+      (let [e (get st filt)
+            ws (or (:waiters e) [])
+            f (jolt.host/current-fiber)]
+        (if (not= (get e :edges 0) (get (:seen e) f 0))
+          (do (vswap! (:st rec) assoc-in [filt :seen] (assoc (or (:seen e) {}) f (get e :edges 0)))
+              false)
+          (do
+            (vswap! (:st rec) assoc-in [filt :waiters] (conj ws f))
+            (if (or (contains? (:registered st) filt)
+                    (register-persistent! rec fd filt))
+              (do (jolt.host/fiber-park-commit!) true)
+              (do (vswap! (:st rec) assoc-in [filt :waiters] ws) false))))))))
+
+;; Under REC's lock: take fiber F off (fd, filt)'s waiters, as unpark-waiter! does.
+(defn- unpark-waiter-persistent! [rec filt f]
+  (let [ws (get-in @(:st rec) [filt :waiters])]
+    (when (some #(identical? % f) ws)
+      (vswap! (:st rec) assoc-in [filt :waiters] (filterv #(not (identical? % f)) ws))
+      true)))
 
 (defn wait-fiber [fd filt]
-  (when (locking pm (commit-wait! fd filt))
-    (jolt.host/fiber-to-scheduler!)))
+  (if persistent?
+    (let [rec (rec-for! fd)]
+      (ensure-started-fast!)
+      (when (locking (:lock rec) (commit-wait-persistent! rec fd filt))
+        (jolt.host/fiber-to-scheduler!)))
+    (when (locking pm (commit-wait! fd filt))
+      (jolt.host/fiber-to-scheduler!))))
 
 ;; Under pm: take fiber F off (fd, filt)'s waiters. True when it was there — then
 ;; nothing else will resume it, and whoever took it must.
@@ -618,26 +859,41 @@
 ;; not hold the fiber until a long SO_TIMEOUT runs out.
 ;; A timeout leaves its one-shot registration behind: it fires once, finds no
 ;; waiter, and is spent.
-(defn- wait-fiber-until [fd filt deadline]
+;; LK is the lock the fd's waiters live under: its record's in persistent mode,
+;; else pm. COMMIT and UNPARK are the matching commit-wait and unpark-waiter.
+(defn- wait-fiber-until* [lk commit unpark deadline]
   (let [f (jolt.host/current-fiber)
         w (atom {:expired? false :timed-out? false :done? false})
         timer (jolt.host/timer-at!
                 deadline
                 (fn []
-                  (when (locking pm
+                  (when (locking lk
                           (when-not (:done? @w)
                             (swap! w assoc :expired? true)
-                            (when (unpark-waiter! fd filt f)
+                            (when (unpark f)
                               (swap! w assoc :timed-out? true)
                               true)))
                     (jolt.host/fiber-resume f))))
-        park? (locking pm (if (:expired? @w) :expired (commit-wait! fd filt)))]
+        park? (locking lk (if (:expired? @w) :expired (commit)))]
     (if (= park? :expired)
       :timeout
       (do (try (when park? (jolt.host/fiber-to-scheduler!))
-               (finally (locking pm (swap! w assoc :done? true))
+               (finally (locking lk (swap! w assoc :done? true))
                         (jolt.host/timer-cancel! timer)))
           (when (:timed-out? @w) :timeout)))))
+
+(defn- wait-fiber-until [fd filt deadline]
+  (if persistent?
+    (let [rec (rec-for! fd)]
+      (ensure-started-fast!)
+      (wait-fiber-until* (:lock rec)
+                         #(commit-wait-persistent! rec fd filt)
+                         #(unpark-waiter-persistent! rec filt %)
+                         deadline))
+    (wait-fiber-until* pm
+                       #(commit-wait! fd filt)
+                       #(unpark-waiter! fd filt %)
+                       deadline)))
 
 ;; A thread waiter registers its wake handle — its private kqueue, which carries
 ;; an EVFILT_USER event, or an eventfd in its private epoll set — so cancel! can
@@ -646,17 +902,26 @@
 ;; cancelled check is made under the same lock as the publish, so a cancel! that
 ;; ran first is never missed.
 (defn- thread-enter! [fd h]
-  (locking pm
-    (when-not (contains? (:cancelled @state) fd)
-      (swap! state update-in [:threads fd] (fnil conj #{}) h)
-      true)))
+  (if persistent?
+    (let [rec (rec-for! fd)]
+      (locking (:lock rec)
+        (when-not (:cancelled? @(:st rec))
+          (vswap! (:st rec) update :threads conj h)
+          true)))
+    (locking pm
+      (when-not (contains? (:cancelled @state) fd)
+        (swap! state update-in [:threads fd] (fnil conj #{}) h)
+        true))))
 
 (defn- thread-leave! [fd h]
-  (locking pm
-    (let [hs (disj (get-in @state [:threads fd]) h)]
-      (if (seq hs)
-        (swap! state assoc-in [:threads fd] hs)
-        (swap! state update :threads dissoc fd)))))
+  (if persistent?
+    (when-let [rec (rec-of fd)]
+      (locking (:lock rec) (vswap! (:st rec) update :threads disj h)))
+    (locking pm
+      (let [hs (disj (get-in @state [:threads fd]) h)]
+        (if (seq hs)
+          (swap! state assoc-in [:threads fd] hs)
+          (swap! state update :threads dissoc fd))))))
 
 ;; The blocking wait itself, bounded by DEADLINE (clock-ms) when there is one.
 ;; Answers :timeout once the deadline has passed, nil when the wait returned for

@@ -14,25 +14,11 @@
 ;; (backend/recompile-defns!) once the analyzer is alive — same lifecycle as
 ;; the defmacro expanders.
 
-;; zero?/pos?/every? live HERE (not 20-coll): empty? below calls zero?, and
-;; the self-hosted analyzer — compiled right after the kernel tier — uses all
-;; three. Raw def+fn* per the file constraint. zero? checks number? itself
-;; (= doesn't throw); pos? inherits throwing from >.
-(def zero?
-  (fn* zero? [x]
-    (if (number? x)
-      (= x 0)
-      (throw (ClassCastException. (str "zero? requires a number, got: " x))))))
-
-;; pos? checks number? explicitly: this tier is recompiled by the staged pass,
-;; where a bare (> x 0) emits the native op that happily orders strings
-;; (the documented native-ops relaxation) — the guard keeps Clojure's throw.
-(def pos?
-  (fn* pos? [x]
-    (if (number? x)
-      (> x 0)
-      (throw (ClassCastException. (str "pos? requires a number, got: " x))))))
-
+;; zero?, pos? and neg? are the host's procedures (float.ss binds the vars before
+;; any tier loads, on Chez and Gambit alike), so empty? below and the analyzer can
+;; call them here. A Clojure def over them compared with =, so (zero? 0.0) was
+;; false through the var, and every value use paid for the extra layer.
+;; every? lives HERE (not 20-coll) because the self-hosted analyzer uses it.
 ;; Canonical every?: short-circuits on the first falsey result, so infinite
 ;; seqs with an early counterexample terminate. Expressed over reduce+reduced so a
 ;; chunked source (range, vector) drives reduce's tight index loop instead of a
@@ -276,20 +262,24 @@
 ;; JVM, so a map (or any non-indexed seqable) destructures
 ;; positionally through its seq — nth on it would not.
 ;; gs holds the seq still to walk; & binds it whole.
+;; rest? is set once & is bound: after it only :as may follow, as on
+;; the JVM ([a & b c] throws rather than binding c to the rest's head).
 (def ^:private destructure-seq-walk
-  (fn* destructure-seq-walk [pat g gs i a]
+  (fn* destructure-seq-walk [pat g gs i rest? a]
     (if (< i (count pat))
       (let* [elem (nth pat i)]
         (cond
           (destructure-amp? elem)
-            (destructure-seq-walk pat g gs (+ i 2) (destructure-binding (nth pat (inc i)) gs a))
+            (destructure-seq-walk pat g gs (+ i 2) true (destructure-binding (nth pat (inc i)) gs a))
           (= elem :as)
-            (destructure-seq-walk pat g gs (+ i 2) (destructure-binding (nth pat (inc i)) g a))
+            (destructure-seq-walk pat g gs (+ i 2) rest? (destructure-binding (nth pat (inc i)) g a))
+          rest?
+            (throw (new Exception "Unsupported binding form, only :as can follow & parameter"))
           :else
             (let* [gf (symbol (str (gensym)))
                    a2 (conj (conj a gf) `(first ~gs))
                    a3 (conj (conj a2 gs) `(next ~gs))]
-              (destructure-seq-walk pat g gs (inc i) (destructure-binding elem gf a3)))))
+              (destructure-seq-walk pat g gs (inc i) rest? (destructure-binding elem gf a3)))))
       a)))
 
 (def ^:private destructure-vector
@@ -298,7 +288,7 @@
            has-amp (reduce (fn* [st x] (if st st (destructure-amp? x))) false pat)
            gs (symbol (str (gensym)))]
       (if has-amp
-        (destructure-seq-walk pat g gs 0 (conj (conj (conj (conj acc g) init) gs) `(seq ~g)))
+        (destructure-seq-walk pat g gs 0 false (conj (conj (conj (conj acc g) init) gs) `(seq ~g)))
         (destructure-indexed pat g 0 0 (conj (conj acc g) init))))))
 
 ;; kwargs: a map pattern may bind against the seq rest of a fn

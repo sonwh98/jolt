@@ -756,6 +756,95 @@
 (define rb-off (jolt-run-interruptible (jolt-make-interrupt) (lambda () (rb-spin 1000) 'off)))
 (ok "14. off a fiber the borrow is unchanged" (eq? 'off rb-off))
 
+;; 15. A pending take!'s on-caller? callback runs on the fiber whose put
+;; completed it, never on a sibling fiber of the same carrier. The callbacks a
+;; channel op owes are taken off the carrier's vreg while the channel's mutex
+;; is still held (async.ss ac-locked), and no preemption lands while a counted
+;; lock is held. Read off the vreg after the unlock instead, a quantum firing
+;; between the two let the next fiber on the carrier run them. Many fibers on
+;; one carrier at the floor quantum, spinning between ops so fires land
+;; everywhere, each recording who ran its callbacks.
+(printf "\n== 15. owed callbacks stay with the fiber that completed the op ==\n")
+(jolt-fiber-preempt-ticks-set! jolt-fiber-preempt-ticks-min)
+(define ow-wrong (box 0))
+(define ow-ran (box 0))
+(define ow-mu (make-mutex))
+(define (ow-spin n) (let loop ((i 0) (acc 0)) (if (fx<? i n) (loop (fx+ i 1) (fx+ acc i)) acc)))
+(define ow-p0 (jolt-fiber-preempts))
+(define OW-FIBERS 40)
+(define OW-ROUNDS 300)
+(define ow-fibs
+  (let loop ((k 0) (acc '()))
+    (if (fx=? k OW-FIBERS)
+        acc
+        (loop (fx+ k 1)
+              (cons (sa-fiber-spawn
+                     (lambda ()
+                       (let ((me (jolt-current-fiber)))
+                         (do ((r 0 (fx+ r 1))) ((fx=? r OW-ROUNDS))
+                           (let ((c (jolt-async-chan)))
+                             (jolt-async-take! c (lambda (v)
+                                                   (with-mutex ow-mu
+                                                     (set-box! ow-ran (fx+ 1 (unbox ow-ran)))
+                                                     (unless (eq? me (jolt-current-fiber))
+                                                       (set-box! ow-wrong (fx+ 1 (unbox ow-wrong)))))))
+                             (ow-spin 200)
+                             (jolt-async-put! c r)
+                             (ow-spin 200))))))
+                    acc)))))
+(sa-fiber-run-all)
+(ok "15. every owed callback ran" (eqv? (unbox ow-ran) (* OW-FIBERS OW-ROUNDS)))
+(ok "15. and each ran on the fiber whose put completed it" (eqv? 0 (unbox ow-wrong)))
+(ok "15. preemption fired during the run" (> (jolt-fiber-preempts) ow-p0))
+
+;; 16. Buffered CSPRNG draws (random-uuid / jolt-random-bytes) stay distinct
+;; across fibers sharing one carrier at the floor preempt quantum. Without
+;; interrupts disabled around the carrier-buffer check/copy/zero/advance, a
+;; timer preemption mid-draw lets sibling fibers copy the same or partially
+;; zeroed slice before pos advances.
+(printf "\n== 16. CSPRNG buffer is preemption-safe across fibers on one carrier ==\n")
+(jolt-fiber-pool-reset!)
+(jolt-fiber-carrier-count-set! 1)
+(jolt-fiber-preempt-ticks-set! jolt-fiber-preempt-ticks-min)
+(define rng-p0 (jolt-fiber-preempts))
+(define RNG-FIBERS 16)
+(define RNG-ROUNDS 300)
+(define rng-total (* RNG-FIBERS RNG-ROUNDS))
+(define rng-uuids (make-vector rng-total #f))
+(define rng-draws (make-vector rng-total #f))
+(let loop ((k 0))
+  (when (fx<? k RNG-FIBERS)
+    (let ((base (fx* k RNG-ROUNDS)))
+      (sa-fiber-spawn
+        (lambda ()
+          (do ((r 0 (fx+ r 1))) ((fx=? r RNG-ROUNDS))
+            (vector-set! rng-uuids (fx+ base r) (jolt-random-uuid))
+            (vector-set! rng-draws (fx+ base r) (jolt-random-bytes 32))))))
+    (loop (fx+ k 1))))
+(sa-fiber-run-all)
+(let ((uht (make-hashtable equal-hash equal?))
+      (dht (make-hashtable equal-hash equal?))
+      (bad-v4 0)
+      (all-zero 0))
+  (do ((i 0 (fx+ i 1))) ((fx=? i rng-total))
+    (let ((u (vector-ref rng-uuids i))
+          (b (vector-ref rng-draws i)))
+      (hashtable-set! uht (juuid-s u) #t)
+      (unless (and (juuid? u)
+                   (fx=? 4 (bitwise-and (bitwise-arithmetic-shift-right (juuid-msb u) 12) #xF))
+                   (fx=? 2 (bitwise-and (bitwise-arithmetic-shift-right (juuid-lsb u) 62) 3)))
+        (set! bad-v4 (fx+ bad-v4 1)))
+      (hashtable-set! dht b #t)
+      (let zloop ((j 0) (nz 0))
+        (if (fx=? j 32)
+            (when (fx=? nz 0) (set! all-zero (fx+ all-zero 1)))
+            (zloop (fx+ j 1) (if (fx=? 0 (bytevector-u8-ref b j)) nz (fx+ nz 1)))))))
+  (ok "16. preemption fired during CSPRNG stress" (> (jolt-fiber-preempts) rng-p0))
+  (ok "16. all fiber random-uuid results are distinct" (eqv? (hashtable-size uht) rng-total))
+  (ok "16. all fiber random-uuid results are valid v4/RFC4122" (eqv? bad-v4 0))
+  (ok "16. all fiber jolt-random-bytes results are distinct" (eqv? (hashtable-size dht) rng-total))
+  (ok "16. no fiber jolt-random-bytes draw came back zeroed" (eqv? all-zero 0)))
+
 (jolt-fiber-preempt-ticks-set! #f)
 (jolt-fiber-pool-reset!)
 

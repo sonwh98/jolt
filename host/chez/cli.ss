@@ -1,6 +1,6 @@
 ;; cli.ss — the jolt runtime.
 ;;
-;; Loads the checked-in seed (host/chez/seed/{prelude,image}.ss — the bootstrap
+;; Loads the minted seed (host/chez/seed/{prelude,image}.ss — the bootstrap
 ;; compiler) and the spine, then either evaluates a -e expression or dispatches a
 ;; CLI command (run/-M/repl/path/task) through jolt.main. The loader
 ;; (loader.ss) turns `require` into real file loading off the source roots, so a
@@ -38,6 +38,7 @@
 (set-chez-ns! "user")
 (load "host/chez/host-contract.ss")
 (load "host/chez/seed/image.ss")
+(load "host/chez/interp.ss")
 (load "host/chez/compile-eval.ss")
 (load "host/chez/cli-core.ss")
 (load "host/chez/png.ss")          ; jolt.png — a baked namespace before the snapshot

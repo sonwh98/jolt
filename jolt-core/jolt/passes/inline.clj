@@ -28,7 +28,7 @@
 (defn- rec-shapes [] (get @(:config (unit)) :record-shapes))
 
 (defn fresh [base]
-  (str base "__il" (swap! (:fresh-counter (unit)) inc)))
+  (str base "__il" (or (jolt.host/name-frame-next! 7) (swap! (:fresh-counter (unit)) inc))))
 
 ;; ---------------------------------------------------------------------------
 ;; Inlining. The back end stashes {:params [..] :body ir} on the var
@@ -98,15 +98,20 @@
 
 (def ^:private inline-budget 120)
 
-(defn- body-size
-  "Node count of an inline-eligible body. A disallowed op contributes a number
-  larger than any budget, so the caller's (<= size budget) test fails and we
-  never try to inline (or alpha-rename) such a body. Only reached for safe ops,
-  so the shared child fold covers it exactly (leaves fold to 1)."
-  [node]
-  (if (not (safe-op? (get node :op)))
+(defn- body-size*
+  "Node count of a body whose every op passes ok?. A disallowed op contributes a
+  number larger than any budget, so the caller's (<= size budget) test fails and
+  we never try to inline (or alpha-rename) such a body. Only reached for allowed
+  ops, so the shared child fold covers it exactly (leaves fold to 1)."
+  [node ok?]
+  (if (not (ok? (get node :op)))
     100000
-    (reduce-ir-children (fn [acc c] (+ acc (body-size c))) 1 node)))
+    (reduce-ir-children (fn [acc c] (+ acc (body-size* c ok?))) 1 node)))
+
+(defn- body-size
+  "Node count of an inline-eligible body (body-size*, over safe-ops)."
+  [node]
+  (body-size* node safe-op?))
 
 ;; Growth budget per top-level form. The per-site check above bounds one splice;
 ;; nothing bounded how many a form takes, so a mid-size callee at many sites grew
@@ -193,7 +198,10 @@
     (if r
       (let [r (if (and (= :local (get r :op)) (get node :hint) (not (get r :hint)))
                 (assoc r :hint (get node :hint))
-                r)]
+                r)
+            ;; a renamed read of a ^double/^long let/loop local is still
+            ;; one (jolt.passes.numeric dcast-use?)
+            r (if (and (get node :dcast) (= :local (get r :op))) (assoc r :dcast (get node :dcast)) r)]
         ;; a second splice keeps what the first one marked
         (if (and (get node :boxed-param) (or (= :local (get r :op)) (= :const (get r :op))))
           (assoc r :boxed-param true)
@@ -210,7 +218,9 @@
   (let [res (thread-bindings node env fresh
                              (fn [e nm f _] (assoc e nm {:op :local :name f}))
                              (fn [e init] [(subst init e cns) nil]))]
-    (assoc node :bindings (nth res 1) :body (subst (get node :body) (nth res 0) cns))))
+    ;; a spliced :loop's names are renamed: its source no longer names them
+    (-> (assoc node :bindings (nth res 1) :body (subst (get node :body) (nth res 0) cns))
+        (dissoc :src-form :reenv))))
 
 (defn- renamed [e nm] (get (get e nm) :name))
 
@@ -297,7 +307,9 @@
         arities (mapv (fn [a] (subst-arity a env cns)) (get node :arities))
         node (assoc node :arities arities)
         node (if self (assoc node :name (renamed env self)) node)]
-    (respliced-registration node outer cns)))
+    ;; a copy's binders are renamed, so its :reenv no longer describes the env
+    ;; its source analyzes in: Tier-0 leaves a spliced fn interpreted
+    (dissoc (respliced-registration node outer cns) :reenv)))
 
 (defn- subst
   "Substitute locals in node per env (a map name -> replacement IR node), and
@@ -540,7 +552,9 @@
             k (let [f (fresh p) l {:op :local :name f}]
                 (recur (inc i) (assoc env p (if (contains? seeded p) (boxed l) l))
                        (conj binds [f (coerce-node k a)])))
-            (trivial-arg? a) (recur (inc i) (assoc env p (boxed (rec-hint a p))) binds)
+            ;; the param is a plain local in the callee: a ^double
+            ;; local passed in is not cast at the callee's arithmetic
+            (trivial-arg? a) (recur (inc i) (assoc env p (boxed (rec-hint (dissoc a :dcast) p))) binds)
             :else (let [f (fresh p)]
                     (recur (inc i)
                            (assoc env p (boxed (rec-hint {:op :local :name f} p)))
@@ -629,9 +643,17 @@
         fl {:op :local :name fv}
         binds (into (into [[fv (assoc f :fn-read true)]] (filter first) raw) (nth parts 1))
         bound (reduce (fn [m b] (assoc m (nth b 0) true)) {} binds)
+        ;; the fallback calls through the local, not the var, so it carries
+        ;; the var's declared ^double/^long return (:num-ret) itself: without
+        ;; it the call typed :any, the :if joined the spliced body's :double
+        ;; with :any, and (/ (f 1) 0) took the throwing generic division where
+        ;; the unspliced call answered ##Inf (jolt-77). The numeric pass
+        ;; guards it exactly as it guards the var call (:num-ret-guard).
         call (assoc node
                     :no-inline true
-                    :fn fl
+                    :fn (cond-> fl
+                          (get f :num-ret) (assoc :num-ret (get f :num-ret))
+                          (get f :jvm-long-ret) (assoc :jvm-long-ret true))
                     :args (if raw
                             (get node :args)
                             (mapv (fn [p a]
@@ -642,6 +664,13 @@
                                   (get stash :params) (get node :args))))
         test {:op :inline-guard :fn fl :ns (get f :ns) :name (get f :name) :token (get stash :token)}]
     {:op :let :bindings binds :body {:op :if :test test :then body :else call}}))
+
+;; A var whose every arglist is tagged ^long (:jvm-long-ret) is a primitive long
+;; call on the JVM whatever its body looks like, and that picks quot/rem's "/ by
+;; zero" message (numeric.clj jvm-long-expr?). The splice that replaces the call
+;; keeps the claim, or the message changed with whether the callee was inlined.
+(defn- long-splice [f spliced]
+  (if (get f :jvm-long-ret) (assoc spliced :jvm-long-splice true) spliced))
 
 (defn- try-inline
   "node is an :invoke whose children are already inlined. If its :fn is a var
@@ -659,8 +688,10 @@
                 (inline-ir ctx (get f :ns) (get f :name)))]
     (cond
       (not (and stash (spliceable? stash f (get node :args) ctx))) node
-      (guarded-inline? ctx) (if (get stash :token) (guarded-splice node ctx f stash) node)
-      :else (splice-call node ctx f stash))))
+      (guarded-inline? ctx) (if (get stash :token)
+                              (long-splice f (guarded-splice node ctx f stash))
+                              node)
+      :else (long-splice f (splice-call node ctx f stash)))))
 
 (defn inline-node
   "Bottom-up: inline children first, then attempt to inline this node."
@@ -714,16 +745,17 @@
   (if-let [first-nested (first-nested-let-index binds)]
     (let [last-read (last-local-reads binds body first-nested)
           n (count binds)]
-      (loop [i 0 out []]
+      ;; binds itself when nothing hoists, so an unchanged let stays the same node
+      (loop [i 0 out [] hoisted? false]
         (if (< i n)
           (let [b (nth binds i)
                 init (nth b 1)]
             (if (and (hoistable-let? init)
                      (not-any? (fn [[nm _]] (> (get last-read nm -1) i)) (:bindings init)))
               (do (mark!)
-                  (recur (inc i) (conj (into out (:bindings init)) [(nth b 0) (:body init)])))
-              (recur (inc i) (conj out b))))
-          out)))
+                  (recur (inc i) (conj (into out (:bindings init)) [(nth b 0) (:body init)]) true))
+              (recur (inc i) (conj out b) hoisted?)))
+          (if hoisted? out binds))))
     binds))
 
 (defn flatten-lets [node]
@@ -1324,3 +1356,141 @@
       ;; (b) drop a non-escaping foldable-struct let binding, after children
       (= op :let) (elim-let-structs (map-ir-children scalar-replace node))
       :else (map-ir-children scalar-replace node))))
+
+;; ---------------------------------------------------------------------------
+;; Runtime specialization of hot protocol call sites (#1861). `jolt run`
+;; numbers each protocol call site in a top-level fn literal (number-psites);
+;; the back end makes such a site count its record-receiver calls and sample the
+;; impl they reach (backend_scheme psite-ticked, specialize.ss). Once a site is
+;; hot and has seen one impl, the specializer recompiles the literal from its
+;; registered source, and specialize-sites puts a copy of that impl's body at the
+;; site behind a :proto-guard -- the var still holds the protocol fn, the
+;; receiver is of the type the site saw, its dispatch vector still holds that
+;; impl -- with the call the site made as the fallback. Every test is the one
+;; the site's own dispatch makes, so a redefinition of the type, the method or
+;; the var takes the call. The impl's own sites, copied in, are numbered under
+;; the site's path ("2/0"), so a later recompile can inline through them too.
+;; ---------------------------------------------------------------------------
+
+(defn- psite-key
+  "[proto method] for a call a protocol site dispatches through its receiver's
+  dispatch vector, else nil. Not under :extend-via-metadata, whose site always
+  calls the protocol fn."
+  [node ctx]
+  (when (and (= :invoke (get node :op)) (= :var (get (get node :fn) :op)) (seq (get node :args)))
+    (let [f (get node :fn)
+          pk (protocol-call-key ctx (get f :ns) (get f :name) (count (get node :args)))]
+      (when (and (some? pk) (not (nth pk 2 nil))) pk))))
+
+(defn number-psites
+  "Number the protocol call sites of each top-level fn literal in node, in walk
+  order, as :psite \"0\", \"1\", .... A def's own fn init is skipped: nothing
+  can replace the procedure its define names. The numbering is a function of
+  the IR alone, so the specializer's recompile of the same source numbers the
+  same sites the same way."
+  [node ctx]
+  (letfn [(inner [n c]
+            (let [n (map-ir-children (fn [x] (inner x c)) n)]
+              (if (psite-key n ctx)
+                (let [i @c] (swap! c inc) (assoc n :psite (str i)))
+                n)))
+          (top [n]
+            (cond
+              (= :fn (get n :op)) (inner n (atom 0))
+              (and (= :def (get n :op)) (= :fn (get (get n :init) :op))) n
+              :else (map-ir-children top n)))]
+    (top node)))
+
+(defn- prefix-psites [node prefix]
+  (let [n (map-ir-children (fn [c] (prefix-psites c prefix)) node)]
+    (if (get n :psite) (assoc n :psite (str prefix "/" (get n :psite))) n)))
+
+;; How big an impl body a hot site takes. A hot site has earned more than the
+;; guarded splice's budget, and the copy replaces a whole dispatch.
+(def ^:private spec-budget 400)
+
+;; What the specializer copies, beyond safe-ops: an impl body the open-world
+;; inliner already put a guarded splice in. Its :inline-guard test reads only the
+;; local its own let binds, which subst renames with that let, and the back end
+;; hoists the guard's token read into whatever form it ends up in. Without it a
+;; body was copyable only when its callee had no inline stash: loaded from the
+;; AOT cache it had none, compiled in this process it had one, so a first run
+;; inlined a level less than every later run (jolt-3q52l).
+(defn- spec-copy-op? [op] (or (safe-op? op) (= op :inline-guard)))
+(def ^:private spec-depth 4)
+
+(declare spec-walk)
+
+(defn- spec-splice
+  "The site node under a guard, with HIT's impl body in the taken arm. HIT is
+  {:fn <the impl's analyzed fn literal> :ns :desc :k}. node when no arity of
+  the impl takes the call's arguments or its body cannot be copied."
+  [node hit depth lookup]
+  (let [args (get node :args)
+        pk (psite-key node nil)
+        a (first (filter (fn [a] (and (nil? (get a :rest)) (= (count args) (count (get a :params)))))
+                         (get (get hit :fn) :arities)))
+        body (get a :body)]
+    (if (not (and pk a (<= (body-size* body spec-copy-op?) spec-budget) (recur-bound? body false)))
+      node
+      (let [locals (mapv (fn [_] (fresh "sa")) args)
+            fv (fresh "pf")
+            f (get node :fn)
+            ;; a ^double/^long or array-hinted param coerces on entry to the
+            ;; impl (lambda.clj nhint-init), and the copied body was compiled
+            ;; assuming it did: bind it under that coercion, as bind-args does.
+            ;; Never the receiver, which the guard proves as it is.
+            nh (param-hint-map (concat (get a :nhints) (get a :ahints)))
+            coerced (into [] (keep-indexed
+                              (fn [i p] (when (and (pos? i) (get nh p))
+                                          [p (fresh p) (coerce-node (get nh p) {:op :local :name (nth locals i)})]))
+                              (get a :params)))
+            env (reduce (fn [e pl] (assoc e (nth pl 0) {:op :local :name (nth pl 1)}))
+                        {} (map vector (get a :params) locals))
+            env (reduce (fn [e c] (assoc e (nth c 0) {:op :local :name (nth c 1)})) env coerced)
+            ;; the copy names the method it came from, called at the site's
+            ;; line, as a guarded splice names its fn (stamp-inline)
+            fqn (get hit :fqn)
+            at (let [p (get node :pos)] (when (map? p) (get p :line)))
+            body (if (and fqn at) (stamp-inline body fqn at (get node :inline-chain)) body)
+            rbody (spec-walk (prefix-psites (subst body env (get hit :ns)) (get node :psite))
+                             (inc depth) lookup)
+            ;; ...and a ^double/^long return hint coerces what it returns, as a
+            ;; return coercion (splice-parts)
+            ret (get a :ret-nhint)
+            rbody (if (or (= ret :double) (= ret :long))
+                    (assoc (coerce-node ret rbody) :return? true)
+                    rbody)
+            rbody (if (seq coerced)
+                    {:op :let :bindings (mapv (fn [c] [(nth c 1) (nth c 2)]) coerced) :body rbody}
+                    rbody)
+            test {:op :proto-guard :fn {:op :local :name fv} :recv {:op :local :name (first locals)}
+                  :ns (get f :ns) :name (get f :name) :proto (nth pk 0) :method (nth pk 1)
+                  :desc (get hit :desc) :k (get hit :k)
+                  ;; the sampled type's layout, for the receiver's field
+                  ;; reads and writes in the copied body
+                  :fields (get hit :fields) :dbl (get hit :dbl)}
+            fallback (assoc node
+                            :fn {:op :local :name fv}
+                            :proto-via {:ns (get f :ns) :name (get f :name)}
+                            :args (mapv (fn [l] {:op :local :name l}) locals))]
+        ;; the var's fn is read first, then the arguments, as the call reads them
+        {:op :let
+         :bindings (into [[fv (assoc f :fn-read true)]] (map vector locals args))
+         :body {:op :if :test test :then rbody :else fallback}}))))
+
+(defn- spec-walk [node depth lookup]
+  (let [n (map-ir-children (fn [c] (spec-walk c depth lookup)) node)
+        p (get n :psite)]
+    (if (and p (< depth spec-depth) (= :invoke (get n :op)) (= :var (get (get n :fn) :op)))
+      (let [hit (lookup p (count (get n :args)))]
+        (if hit (spec-splice n hit depth lookup) n))
+      n)))
+
+(defn specialize-sites
+  "node (a top-level fn literal, numbered) with each site LOOKUP answers for
+  inlined behind its guard. (lookup path nargs) is nil or the impl to inline
+  (see spec-splice). OWNER is the registry name the recompiled literal's sites
+  keep reporting to (backend lambda.clj psite-owner-for)."
+  [node owner lookup]
+  (assoc (spec-walk node 0 lookup) :psite-owner owner))

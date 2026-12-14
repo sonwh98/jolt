@@ -9,6 +9,9 @@
 ;;   chez --script test/chez/fnform-test.ss
 (import (chezscheme))
 (load "host/chez/gate-boot.ss")
+;; These rows pin what the compiled back end emits (the code a cache hit or a
+;; tier-up runs), so their evals run on it rather than on Tier-0.
+(t0-compiled-only #t)
 
 (define total 0) (define fails 0)
 (define (ok name pred) (set! total (+ total 1)) (unless pred (set! fails (+ fails 1)) (printf "FAIL: ~a\n" name)))
@@ -247,7 +250,9 @@
 ;; directly, since that is how an unusual ns name reaches the emitter.
 (define (reg-form-text name)
   (let ((e (image-fn-form-lookup name))) (and e (jolt-pr-str (vector-ref e 0)))))
-(define (closure-of ns nm) (var-deref ns nm))
+;; the procedure a var's fn runs: a def deferred to its first call (rt.ss) is a
+;; stand-in until then, and this compiles it, as any look inside one does
+(define (closure-of ns nm) (jolt-procedure-body (var-deref ns nm)))
 (jolt-eval "(def c (let [f (fn [x] (* x 10))] f))" "a$")
 (jolt-eval "(def $c (let [f (fn [x] (* x 20))] f))" "a")
 (ok "a `$` in a namespace name cannot forge the ns/def separator"
@@ -307,10 +312,13 @@
 (ok "...and is not registered as a literal" (not (image-fn-form-lookup "app/direct")))
 ;; A backtrace shows the named literal as <ns>/<def>/<name>, the way
 ;; clojure.stacktrace demunges user$f$mapi__12; the counter is a compiler
-;; artifact. An anonymous literal's label is shown as is.
+;; artifact. An anonymous literal's label reads as Clojure demunges the class the
+;; JVM compiles it into (ns$def$fn__n -> ns/def/fn--n).
 (ok "display: named literal" (string=? (srcreg-display-name "jfn$app/a$0/mapi") "app/a/mapi"))
 (ok "display: named literal outside a def" (string=? (srcreg-display-name "jfn$app/$0/f") "app/f"))
-(ok "display: anon literal is shown as is" (string=? (srcreg-display-name "jfn$app/a$0") "jfn$app/a$0"))
+(ok "display: anon literal" (string=? (srcreg-display-name "jfn$app/a$0") "app/a/fn--0"))
+(ok "display: anon literal outside a def" (string=? (srcreg-display-name "jfn$app/$12") "app/fn--12"))
+(ok "display: anon literal's parts are demunged" (string=? (srcreg-display-name "jfn$a$$b/c$P$3") "a$b/c'/fn--3"))
 (ok "display: a user name is left alone" (string=? (srcreg-display-name "jfn") "jfn"))
 ;; the inline splicer alpha-renames a named literal inside a spliced callee
 ;; (step-boom -> step-boom__il22); that artifact is stripped from the label too

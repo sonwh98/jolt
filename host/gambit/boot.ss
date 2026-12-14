@@ -95,6 +95,7 @@
 (##include "host-statics.ss")
 ;; java.lang.Math and clojure.math: one portable file, shared with Chez
 (##include "../chez/java/math.ss")
+(##include "../chez/java/math-int.ss")
 (##include "../chez/java/class-model.ss")
 (##include "../chez/java/string-builder.ss")
 (##include "../chez/java/dot-forms.ss")
@@ -103,8 +104,14 @@
 ;; java.nio's buffers and ByteOrder, over bytevectors (no byte arrays here: a
 ;; ByteBuffer has no .array, and the typed buffers exist only as views).
 (##include "../chez/java/byte-buffer.ss")
+;; java.math.MathContext, which with-precision binds even with no BigDecimal
+;; here, and RoundingMode's constants: an enum on Chez (bigdec.ss through
+;; java/enums.ss, which this boot does not carry), plain statics here.
+(##include "../chez/java/math-context.ss")
+(register-class-statics! "java.math.RoundingMode" jbd-rounding-mode-constants)
 (##include "../chez/float.ss")  ;; java.lang.Float as a value (jfloat)
 (##include "../chez/surrogates.ss")  ;; a UTF-16 surrogate unit as a Character (jsurr)
+(##include "../chez/json.ss")  ;; native JSON parser/generator (jolt.host/json-*)
 
 ;; ---- G3: the cross-minted compiler on gsi (jolt-mj95.4) ----------------------
 ;;

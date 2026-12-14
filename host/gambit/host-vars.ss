@@ -186,9 +186,13 @@
         (cond ((null? as) (prev obj))
               (((caar as) obj) ((cdar as) obj))
               (else (loop (cdr as))))))))
+;; The list ends in "Object", as every other value's tags do, so a protocol
+;; extended to Object reaches a value whose tags-fn doesn't name it.
 (define (jt-jolt-strs->list v)
   (let loop ((s (jolt-seq v)) (acc '()))
-    (if (jolt-nil? s) (reverse acc) (loop (jolt-seq (jolt-rest s)) (cons (jolt-first s) acc)))))
+    (if (jolt-nil? s)
+        (reverse (if (member "Object" acc) acc (cons "Object" acc)))
+        (loop (jolt-seq (jolt-rest s)) (cons (jolt-first s) acc)))))
 (def-var! "clojure.core" "__register-class!"
   (lambda (pred class-fn tags-fn)
     (let ((p (lambda (x) (jolt-truthy? (seam-invoke1 pred x)))))
@@ -207,13 +211,18 @@
 ;; which must never cache what library code says (records-interop.ss, which also
 ;; holds user-instance-checks so it is bound before the seed prelude loads).
 (register-instance-check-user-arm!
+  ;; the type arg can be any value (an unbound class var's marker reaches here
+  ;; from pprint's write hook when the type failed to load): only a class NAME
+  ;; is the library seam's business
   (lambda (type-sym val)
-    (let ((tname (symbol-t-name type-sym)))
-      (let loop ((fs user-instance-checks))
-        (if (null? fs)
-            'pass
-            (let ((r (seam-invoke2 (car fs) tname val)))
-              (if (jolt-nil? r) (loop (cdr fs)) (if (jolt-truthy? r) #t #f))))))))
+    (if (not (symbol-t? type-sym))
+        'pass
+        (let ((tname (symbol-t-name type-sym)))
+          (let loop ((fs user-instance-checks))
+            (if (null? fs)
+                'pass
+                (let ((r (seam-invoke2 (car fs) tname val)))
+                  (if (jolt-nil? r) (loop (cdr fs)) (if (jolt-truthy? r) #t #f)))))))))
 (def-var! "clojure.core" "__register-instance-check!"
   (lambda (f)
     (set! user-instance-checks (append user-instance-checks (list f)))
@@ -343,6 +352,12 @@
 ;; frames here, and a break handler is never called (the body just runs).
 (def-var! "jolt.host" "debug-frames" (lambda (t) (jolt-vector)))
 (def-var! "jolt.host" "debug-call-with-break" (lambda (handler thunk) (jolt-invoke thunk)))
+;; bean's getters (Chez: java/host-static.ss). No host object jolt models with
+;; getters exists in this boot, so a value's only property is its class.
+(def-var! "jolt.host" "bean-getters"
+  (lambda (x)
+    (jolt-hash-map (keyword #f "class")
+                   (lambda () (jolt-invoke (var-deref "clojure.core" "class") x)))))
 (def-var! "jolt.host" "profile-clear!" (lambda () (sa-profile-clear!) jolt-nil))
 (def-var! "jolt.host" "profile-sites" (lambda () (jolt-vector)))
 (def-var! "jolt.host" "profile-retired" (lambda () (jolt-vector)))
@@ -357,6 +372,9 @@
 (def-var! "jolt.host" "sample-read" (lambda () (jolt-vector 0 (jolt-vector))))
 ;; Per-object identity for the back end's constant pool (rt.ss on Chez).
 (def-var! "jolt.host" "identity-hash" (lambda (x) (jolt-identity-hasheq x)))
+;; the next number from a name-frame slot (converters.ss), nil outside a frame
+(def-var! "jolt.host" "name-frame-next!" (lambda (slot) (or (jolt-name-frame-next! slot) jolt-nil)))
+(def-var! "jolt.host" "emit-line-base" (lambda () (or (jolt-emit-line-base) jolt-nil)))
 
 ;; ---- the streams and reader tables the printer and reader consult ----------
 ;; *out* / *err* hold the same default port-writer jhosts Chez binds
@@ -387,6 +405,16 @@
           jolt-nil))))
 
 ;; ---- absent capabilities ---------------------------------------------------
+;; The back end emits these straight into a hinted array access ((aget ^ints a i)
+;; and friends), so they are Scheme globals rather than vars. java/natives-array.ss
+;; defines them on Chez; unbound here, a hinted aget raised a bare "Unbound
+;; variable" with no jolt context.
+(define jolt-vaget (gambit-unsupported-fn "aget" "arrays are not wired up on this target (java/natives-array.ss)"))
+(define jolt-vaset (gambit-unsupported-fn "aset" "arrays are not wired up on this target (java/natives-array.ss)"))
+(define jolt-vaclone (gambit-unsupported-fn "aclone" "arrays are not wired up on this target (java/natives-array.ss)"))
+(define jolt-flaget (gambit-unsupported-fn "aget" "arrays are not wired up on this target (java/natives-array.ss)"))
+(define jolt-flaset (gambit-unsupported-fn "aset" "arrays are not wired up on this target (java/natives-array.ss)"))
+(define jolt-flaset-float (gambit-unsupported-fn "aset-float" "arrays are not wired up on this target (java/natives-array.ss)"))
 ;; The interop entry points (host-new, host-static-call / -ref, static-member)
 ;; and the shims behind them are host-statics.ss.
 (degrade-core-vars! '("make-proxy") "there are no JVM class shims on this target")
@@ -410,13 +438,62 @@
                       "shutdown-agents")
                     "futures and agents are not wired up on this target")
 
-(degrade-core-vars! '("make-delay") "delays are not wired up on this target")
+;; ---- delay ------------------------------------------------------------------
+;; java/concurrency.ss (excluded) holds Chez's delay, under a monitor for the
+;; threads this boot does not run. Single-threaded, a delay is a thunk forced
+;; once: the value is cached, and so is a throw, which every deref re-raises
+;; (the JVM keeps the exception and does not run the body again).
+(define-record-type gambit-delay (fields thunk (mutable state) (mutable value)))
+(set! jolt-delay? gambit-delay?)
+(define (gambit-delay-force d)
+  (case (gambit-delay-state d)
+    ((ready) (gambit-delay-value d))
+    ((failed) (raise (gambit-delay-value d)))
+    (else
+     (guard (e (#t (gambit-delay-value-set! d e)
+                   (gambit-delay-state-set! d 'failed)
+                   (raise e)))
+       (let ((v (jolt-invoke (gambit-delay-thunk d))))
+         (gambit-delay-value-set! d v)
+         (gambit-delay-state-set! d 'ready)
+         v)))))
+(def-var! "clojure.core" "make-delay" (lambda (thunk) (make-gambit-delay thunk 'pending jolt-nil)))
+(def-var! "clojure.core" "delay?" gambit-delay?)
+(let ((pre jolt-deref))
+  (set! jolt-deref
+    (lambda (x . opts)
+      (if (gambit-delay? x)
+          (if (null? opts)
+              (gambit-delay-force x)
+              (jolt-checkcast-fail x "clojure.lang.IBlockingDeref"))
+          (apply pre x opts)))))
+;; the var holds the procedure, not the name: rebind it to the extended chain
+(def-var! "clojure.core" "deref" jolt-deref)
+(let ((pre (var-deref "clojure.core" "realized?")))
+  (def-var! "clojure.core" "realized?"
+    (lambda (x) (if (gambit-delay? x) (not (eq? (gambit-delay-state x) 'pending)) (jolt-invoke pre x)))))
+(register-class-arm! gambit-delay? (lambda (x) "clojure.lang.Delay"))
+(register-deref-print! gambit-delay?
+  (lambda (d)
+    (case (gambit-delay-state d)
+      ((pending) (cons "pending" jolt-nil))
+      ((failed) (cons "failed" (jolt-unwrap-throw (gambit-delay-value d))))
+      (else (cons "ready" (gambit-delay-value d))))))
 
 (degrade-core-vars! '("clojure.lang.PersistentQueue")
                     "persistent queues are not wired up on this target")
 
-(degrade-core-vars! '("require" "use")
-                    "this target loads no source at runtime")
+;; ---- require / use ----------------------------------------------------------
+;; ns.ss's require registers aliases and refers and hands loading to a seam that
+;; only loader.ss fills. Nothing loads source here, but every namespace the image
+;; holds is already loaded: requiring one is its aliases and refers, and asking
+;; for any other says it cannot be loaded on this target.
+(set-ns-load-target!
+  (lambda (target force-named?)
+    (unless (chez-ns-exists? target)
+      (jolt-throw
+        (jolt-host-throwable "java.io.FileNotFoundException"
+          (string-append "Could not locate " target ": this target loads no source at runtime"))))))
 
 (degrade-core-vars! '("bigdec" "rationalize")
                     "there is no BigDecimal on this target")

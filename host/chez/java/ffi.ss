@@ -771,13 +771,7 @@
 ;; jolt/backend_scheme/ffi.clj), since C's copy of the address doesn't count as
 ;; a reference.
 (define (jolt-ffi-string-arg x)
-  (cond ((string? x)
-         (let* ((bv (string->utf8 x))
-                (n (bytevector-length bv))
-                (out (make-immobile-bytevector (fx+ n 1))))
-           (bytevector-copy! bv 0 out 0 n)
-           (bytevector-u8-set! out n 0)
-           out))
+  (cond ((string? x) (sa-immobile-cstring x))
         ((jolt-nil? x) #f)
         (else (jolt-ffi-string->c x))))
 
@@ -943,6 +937,97 @@
                   (ffi-typed-range-ok? off n (ja-len arr)))
        (ffi-byte-range-error who arr off n)))))
 
+;; A scoped interior pointer into a byte-array's bytevector backing. The range
+;; is validated before the object is pinned or the receiver runs. The pointer
+;; belongs only to this dynamic extent: native code must not retain it, and a
+;; caller using it for nonblocking I/O must release the scope before parking for
+;; readiness. lock-object keeps the backing stable across allocations and a GC;
+;; nested scopes are safe because Chez counts locks. A counted runtime lock also
+;; keeps a fiber on its carrier and makes an attempted park fail before the
+;; scheduler commits it; otherwise timer preemption could leave this wind before
+;; the receiver even begins. The retirement guard is essential: re-entering a
+;; captured continuation would otherwise resume with the address computed before
+;; the backing was unlocked and possibly moved.
+(define (ffi-with-locked-byte-range who arr off n receive arg)
+  (let ((off (ffi-byte-index off)) (n (ffi-byte-index n)))
+    (ffi-check-byte-range who arr off n)
+    (let ((bv (jolt-array-vec arr)) (retired? #f))
+      ;; jolt-locks-enter! is the masked edge: preemption cannot land between
+      ;; pinning the backing and installing the cleanup wind. If pinning itself
+      ;; fails, balance the count before propagating the failure.
+      (jolt-locks-enter!)
+      (guard (e (#t (jolt-locks-exit!) (raise e)))
+        (sa-lock-object bv))
+      (dynamic-wind
+        (lambda ()
+          (when retired?
+            (throw-jvm 'IllegalStateException
+                       "jolt.ffi: scoped byte-array pointer continuation cannot be re-entered")))
+        (lambda ()
+          (receive (+ (object->reference-address bv) off) n arg))
+        (lambda ()
+          (set! retired? #t)
+          ;; Dropping the runtime count is the final cleanup even if an internal
+          ;; unlock failure is raised.
+          (dynamic-wind
+            void
+            (lambda () (sa-unlock-object bv))
+            (lambda () (jolt-locks-exit!))))))))
+
+(define (ffi-invoke-byte-array-pointer p n f) (jolt-invoke2 f p n))
+(define (ffi-with-byte-array-pointer-range arr off n f)
+  (ffi-with-locked-byte-range "with-byte-array-pointer" arr off n
+                              ffi-invoke-byte-array-pointer f))
+(define ffi-with-byte-array-pointer
+  (case-lambda
+    ((arr f)
+     ;; Let the range helper report the ordinary expected-byte-array error. The
+     ;; zero here is observed only for an invalid value; a valid array supplies
+     ;; its complete length.
+     (ffi-with-byte-array-pointer-range
+       arr 0 (if (and (jolt-array? arr) (eq? (jolt-array-kind arr) 'byte))
+                 (ja-len arr) 0)
+       f))
+    ((arr off n f)
+     (ffi-with-byte-array-pointer-range arr off n f))))
+
+;; Two Linux64 iovecs followed by an msghdr. Use the pointer-loan machinery
+;; for all three bytevectors so scheduler masking and cleanup are identical
+;; to any other managed-pointer call.
+(define ffi-sendmsg2-c
+  (and (eq? (sa-os-family) 'linux)
+       (= 8 (sa-foreign-sizeof 'void*))
+       (jolt-foreign-proc-safe "sendmsg" '(int void* int) 'ssize_t)))
+
+(define (ffi-sendmsg2-nonblocking fd arr0 off0 len0 arr1 off1 len1 flags)
+  (unless ffi-sendmsg2-c
+    (throw-jvm 'UnsupportedOperationException "sendmsg2 requires 64-bit Linux"))
+  (let* ((descriptor (make-bytevector 88 0))
+         (descriptor-array (make-jolt-array descriptor 'byte))
+         (fd (jnum->exact fd))
+         (flags (jnum->exact flags)))
+    (ffi-with-locked-byte-range "sendmsg2" arr0 off0 len0
+      (lambda (p0 n0 _)
+        (ffi-with-locked-byte-range "sendmsg2" arr1 off1 len1
+          (lambda (p1 n1 _)
+            (ffi-with-locked-byte-range "sendmsg2" descriptor-array 0 88
+              (lambda (message _n _)
+                (bytevector-u64-native-set! descriptor 0 p0)
+                (bytevector-u64-native-set! descriptor 8 n0)
+                (bytevector-u64-native-set! descriptor 16 p1)
+                (bytevector-u64-native-set! descriptor 24 n1)
+                (bytevector-u64-native-set! descriptor 48 message)
+                (bytevector-u64-native-set! descriptor 56 2)
+                (let-values (((sent errno)
+                              (io-call+errno
+                                (ffi-sendmsg2-c fd (+ message 32) flags))))
+                  (jolt-vector sent errno)))
+              #f))
+          #f))
+      #f)))
+
+(def-var! "jolt.ffi" "__sendmsg2-nonblocking" ffi-sendmsg2-nonblocking)
+
 (define (ffi-read-into! ptr arr off n)
   (let* ((n (ffi-byte-index n)) (off (ffi-byte-index off)) (p (jnum->exact ptr)))
     (ffi-check-byte-range "read-into!" arr off n)
@@ -964,13 +1049,15 @@
 (def-var! "jolt.ffi" "read-array" ffi-read-array)
 (def-var! "jolt.ffi" "read-into!" ffi-read-into!)
 (def-var! "jolt.ffi" "write-array" ffi-write-array)
+(def-var! "jolt.ffi" "with-byte-array-pointer" ffi-with-byte-array-pointer)
 ;; …and under the reserved names, for the same reason as __read/__write below:
-;; stdlib/jolt/ffi.clj defines read-array, write-array and read-into! over these
-;; to add the typed forms, so it needs a name for the primitive its own
-;; definition has not taken.
+;; stdlib/jolt/ffi.clj defines read-array, write-array, read-into! and
+;; with-byte-array-pointer over these to add typed forms or public metadata, so
+;; it needs a name for the primitive its own definition has not taken.
 (def-var! "jolt.ffi" "__read-array" ffi-read-array)
 (def-var! "jolt.ffi" "__write-array" ffi-write-array)
 (def-var! "jolt.ffi" "__read-into!" ffi-read-into!)
+(def-var! "jolt.ffi" "__with-byte-array-pointer" ffi-with-byte-array-pointer)
 
 ;; --- typed array moves ------------------------------------------------------
 ;; The wider widths of read-array / write-array / read-into!: block copies
@@ -1391,19 +1478,21 @@
   (if (eq? (sa-os-family) 'windows) '(__get_last_error) '(__errno)))
 
 (define (ffi-varargs-compile vc shape-types)
-  (let ((name (ffi-vc-name vc)))
-    (eval (append (list 'foreign-procedure)
-                  (if (ffi-vc-capture? vc) (ffi-varargs-error-convention) '())
-                  (ffi-varargs-convention (ffi-vc-fixed-count vc))
-                  (list
-                   ;; A declared :jolt/native is dlopen'd RTLD_LOCAL, so its
-                   ;; symbols are NOT in the process-global table a name
-                   ;; resolves through -- build against the address its own
-                   ;; handle answers when there is one, exactly as every
-                   ;; non-variadic binding does, and fall back to the name.
-                   (or (jolt-ffi-dlsym-native name) name)
-                   (append (ffi-vc-fixed-types vc) shape-types)
-                   (ffi-vc-ret vc))))))
+  (let* ((name (ffi-vc-name vc))
+         (p (eval (append (list 'foreign-procedure)
+                          (if (ffi-vc-capture? vc) (ffi-varargs-error-convention) '())
+                          (ffi-varargs-convention (ffi-vc-fixed-count vc))
+                          (list
+                           ;; A declared :jolt/native is dlopen'd RTLD_LOCAL, so its
+                           ;; symbols are NOT in the process-global table a name
+                           ;; resolves through -- build against the address its own
+                           ;; handle answers when there is one, exactly as every
+                           ;; non-variadic binding does, and fall back to the name.
+                           (or (jolt-ffi-dlsym-native name) name)
+                           (append (ffi-vc-fixed-types vc) shape-types)
+                           (ffi-vc-ret vc))))))
+    ;; a capture binding returns errno through the thread's U register on pb
+    (if (ffi-vc-capture? vc) (sa-native-error-procedure-wrap p) p)))
 
 ;; Reads are unlocked: entries is one variable holding an immutable alist, so a
 ;; reader sees either the old list or the new one. The COMPILE is serialized and

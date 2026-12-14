@@ -62,8 +62,32 @@
           ((memq (caar gs) kept-groups) (loop (cdr gs) acc))
           (else (loop (cdr gs) (cons (car gs) acc))))))
 
+;; A group is (name label FILES [(inert ...)]) or (name label SEED-SPEC). A seed
+;; spec names part of the minted seed instead of files: (seed-ns "ns" ...) for
+;; whole namespaces, (seed-call "ns" "name") for the top-level calls of one var
+;; (core's docstrings are one call per var), (seed-dead "ns/name" ...) for vars
+;; this profile never calls, which takes with them every seed def that only
+;; they reach. Those leave the seed itself, so they
+;; cost nothing to exclude and need no stubs: a var they would have defined is
+;; simply not there.
+(define (seed-group? g)
+  (and (pair? (caddr g)) (memq (car (caddr g)) '(seed-ns seed-call seed-dead))))
+(define (group-files g) (if (seed-group? g) '() (caddr g)))
+
 (define excluded-files
-  (apply append (map caddr excluded-groups)))
+  (apply append (map group-files excluded-groups)))
+
+;; (inert name ...) after a group's files: constructors the seed calls while it
+;; LOADS (a #"..." literal in a fn body is built when its def runs). A raising
+;; stub there would fail the whole def and leave its var unbound, so these
+;; return a stand-in instead: a procedure that raises the excluded message when
+;; anything uses it. The reader's own entry (jolt-re-pattern) still raises, so a
+;; literal a user types reports the group at once.
+(define (group-inert-names g)
+  (let loop ((rest (cdddr g)))
+    (cond ((null? rest) '())
+          ((and (pair? (car rest)) (eq? (caar rest) 'inert)) (cdar rest))
+          (else (loop (cdr rest))))))
 
 ;; ---- the names an excluded group takes with it ------------------------------
 ;; Scan for (def-var! "clojure.core" "name" — the one way a host file publishes
@@ -105,11 +129,11 @@
   (let loop ((gs group-specs) (acc '()))
     (cond ((null? gs) acc)
           ((memq (caar gs) kept-groups)
-           (loop (cdr gs) (append (apply append (map file-core-names (caddar gs))) acc)))
+           (loop (cdr gs) (append (apply append (map file-core-names (group-files (car gs)))) acc)))
           (else (loop (cdr gs) acc)))))
 
 (define (missing-names-of group)
-  (let ((names (apply append (map file-core-names (caddr group)))))
+  (let ((names (apply append (map file-core-names (group-files group)))))
     ;; dedupe, and drop anything still provided elsewhere
     (let loop ((ns names) (seen '()) (acc '()))
       (cond ((null? ns) (reverse acc))
@@ -194,13 +218,46 @@
                    (end (token-end text start)))
               (loop end
                     (if (> end start)
-                        (cons (string-append (substring text start end) "?") acc)
+                        (append (record-accessors text hit (substring text start end))
+                                (cons (string-append (substring text start end) "?") acc))
                         acc))))))))
+
+;; The accessors a define-record-type form generates (NAME-FIELD, and
+;; NAME-FIELD-set! for a mutable one), read off the form itself. A kept file that
+;; reads a field of an excluded record type needs a stub as much as one calling
+;; the predicate does (printing.ss reads regex-t-source).
+(define (record-accessors text at name)
+  (let ((form (guard (e (#t #f)) (read (open-input-string (substring text at (string-length text)))))))
+    (if (not (and (pair? form) (list? form)))
+        '()
+        (let ((fields (let find ((cl (cddr form)))
+                        (cond ((null? cl) '())
+                              ((and (pair? (car cl)) (eq? (caar cl) 'fields)) (cdar cl))
+                              (else (find (cdr cl)))))))
+          (apply append
+            (map (lambda (f)
+                   (let* ((mut? (and (pair? f) (eq? (car f) 'mutable)))
+                          (fname (cond ((symbol? f) f) ((and (pair? f) (pair? (cdr f))) (cadr f)) (else #f))))
+                     (if (not fname)
+                         '()
+                         (let ((acc (string-append name "-" (symbol->string fname))))
+                           (if mut? (list acc (string-append acc "-set!")) (list acc))))))
+                 fields))))))
+
+;; Top-level defines only: a define at the start of a line. A helper defined
+;; inside a procedure (irregex's err, regex.ss's scan) is no global, and stubbing
+;; one bound a top-level `char` and `group` that nothing should see.
+(define (line-start? text i)
+  (or (= i 0) (char=? (string-ref text (- i 1)) #\newline)))
 
 (define (file-defines path)
   (let ((text (file-text path)))
     (let loop ((i 0) (acc (list)))
-      (let ((hit (find-substring "(define " text i)))
+      (let ((hit (let next ((j i))
+                   (let ((h (find-substring "(define " text j)))
+                     (cond ((not h) #f)
+                           ((line-start? text h) h)
+                           (else (next (+ h 1))))))))
         (if (not hit)
             (reverse acc)
             (let* ((after (+ hit (string-length "(define ")))
@@ -228,8 +285,24 @@
   (let ((len (string-length n)))
     (and (> len 0) (char=? (string-ref n (- len 1)) #\?))))
 
+;; NAME as a whole token, not inside a longer one: "rf" matched inside every
+;; "transform" and "err" inside every "error".
+(define (token-char? c)
+  (not (memv c (list #\space #\newline #\tab #\( #\) #\' #\` #\, #\" #\;))))
+(define (find-word name text)
+  (let ((nl (string-length name)) (tl (string-length text)))
+    (let loop ((i 0))
+      (let ((h (find-substring name text i)))
+        (cond ((not h) #f)
+              ((and (or (= h 0) (not (token-char? (string-ref text (- h 1)))))
+                    (or (= (+ h nl) tl) (not (token-char? (string-ref text (+ h nl))))))
+               h)
+              (else (loop (+ h 1))))))))
+
+;; Inert names come first and always: the seed calls them, and the seed is no
+;; part of kept-text.
 (define (scheme-degradations-of group)
-  (let loop ((fs (caddr group)) (acc (list)))
+  (let loop ((fs (group-files group)) (acc (reverse (group-inert-names group))))
     (if (null? fs)
         (reverse acc)
         (loop (cdr fs)
@@ -241,7 +314,7 @@
                 (cond ((null? ns) acc)
                       ((member (car ns) kept-defines) (inner (cdr ns) acc))
                       ((member (car ns) acc) (inner (cdr ns) acc))
-                      ((find-substring (car ns) kept-text 0)
+                      ((find-word (car ns) kept-text)
                        (inner (cdr ns) (cons (car ns) acc)))
                       (else (inner (cdr ns) acc))))))))
 
@@ -260,16 +333,343 @@
           excluded-groups)
 (put-string out (if (null? excluded-groups) " none\n\n" "\n\n"))
 
+;; ---- declarations ----------------------------------------------------------
+;; The bundle is ONE compilation unit, so a declare here covers all of it. With
+;; standard-bindings and extended-bindings gsc may open-code car, vector-ref,
+;; fx+ and the rest instead of calling each through its global: every such call
+;; was its own continuation block in the js output. Measured on the full
+;; profile: 95 MB -> 73 MB raw, 10.1 MB -> 8.0 MB gzipped.
+;;
+;; A name the runtime REDEFINES must not be open-coded, or calls would bypass the
+;; redefinition (irregex brings its own filter, fold and vector-copy; prelude-
+;; shims its own gensym and keyword?). So every name any booted file defines or
+;; set!s is opted out, nested defines included: opting out a name gsc does not
+;; know costs nothing, and missing one is a silent wrong answer. Not `block`:
+;; it lets gsc inline across the unit and took the bundle to 200 MB.
+(define (prefix-at? text i p)
+  (let ((pl (string-length p)) (tl (string-length text)))
+    (and (<= (+ i pl) tl)
+         (let loop ((k 0))
+           (or (= k pl)
+               (and (char=? (string-ref text (+ i k)) (string-ref p k))
+                    (loop (+ k 1))))))))
+
+(define (symbol-token? t)
+  (and (> (string-length t) 0)
+       (not (char-numeric? (string-ref t 0)))
+       (let loop ((k 0))
+         (or (= k (string-length t))
+             (and (let ((c (string-ref t k)))
+                    (or (char-alphabetic? c) (char-numeric? c)
+                        (memv c (string->list "!$%&*+-./:<=>?@^_~"))))
+                  (loop (+ k 1)))))))
+
+(define binding-forms '("(define " "(define-syntax " "(define-macro " "(set! "))
+
+(define (text-bound-names text)
+  (let ((tl (string-length text)))
+    (let loop ((i 0) (acc '()))
+      (cond
+        ((>= i tl) acc)
+        ((not (char=? (string-ref text i) #\()) (loop (+ i 1) acc))
+        ((prefix-at? text i "(define-record-type ")
+         (let* ((after (+ i (string-length "(define-record-type ")))
+                (start (if (and (< after tl) (char=? (string-ref text after) #\()) (+ after 1) after))
+                (end (token-end text start))
+                (name (substring text start end)))
+           (loop end (append (list name (string-append name "?") (string-append "make-" name))
+                             (record-accessors text i name)
+                             acc))))
+        ((let find ((fs binding-forms))
+           (cond ((null? fs) #f) ((prefix-at? text i (car fs)) (car fs)) (else (find (cdr fs)))))
+         => (lambda (f)
+              (let* ((after (+ i (string-length f)))
+                     (start (if (and (< after tl) (char=? (string-ref text after) #\()) (+ after 1) after))
+                     (end (token-end text start)))
+                (loop end (cons (substring text start end) acc)))))
+        (else (loop (+ i 1) acc))))))
+
+(define declared-names
+  (let ((seen (make-hashtable string-hash string=?)))
+    (for-each
+      (lambda (path)
+        (for-each (lambda (n) (when (symbol-token? n) (hashtable-set! seen n #t)))
+                  (text-bound-names (file-text path))))
+      ;; excluded files too: their stubs are defined in this boot under the same names
+      (cons "boot.ss" boot-include-paths))
+    (list-sort string<? (vector->list (hashtable-keys seen)))))
+
+(define (put-name-list names)
+  (let loop ((ns names) (col 4))
+    (unless (null? ns)
+      (let ((w (+ 1 (string-length (car ns)))))
+        (if (> (+ col w) 100)
+            (begin (put-string out "\n    ") (loop ns 4))
+            (begin (put-string out " ") (put-string out (car ns)) (loop (cdr ns) (+ col w))))))))
+
+(put-string out (string-append ";; " (number->string (length declared-names))
+                               " names opted out of open-coding: see gen-boot.ss\n"))
+(put-string out "(declare (standard-bindings) (extended-bindings)\n  (not standard-bindings")
+(put-name-list declared-names)
+(put-string out ")\n  (not extended-bindings")
+(put-name-list declared-names)
+(put-string out "))\n\n")
+
+;; A group's Scheme-level stubs go where its files would have been included, so
+;; a kept file loaded after that point, and the seed, see them bound. At the end
+;; of the boot they were still unbound while the seed loaded, and every def that
+;; built a #"..." literal failed quietly (clojure.pprint/PrettyWriter among them,
+;; which then broke println).
+(define (inert-list-name g)
+  (string-append "profile-inert-" (symbol->string (car g))))
+
+(define (write-scheme-stubs g)
+  (let ((snames (scheme-degradations-of g)))
+    (unless (null? snames)
+      (put-string out (string-append "\n;; " (symbol->string (car g))
+                                     " — direct callers in booted files\n"))
+      ;; the stand-ins the inert constructors hand out, so the group's own
+      ;; predicates know them: code that asks (jolt-regex? x) then goes on to an
+      ;; operation, whose stub names the group, instead of treating the stand-in
+      ;; as some other value and failing on it
+      (unless (null? (group-inert-names g))
+        (put-string out (string-append "(define " (inert-list-name g) " '())\n")))
+      (for-each
+        (lambda (n)
+          (cond
+            ((and (predicate-name? n) (pair? (group-inert-names g)))
+             (put-string out (string-append "(define (" n " x . args) (and (memq x "
+                                            (inert-list-name g) ") #t))\n")))
+            ((predicate-name? n)
+             (put-string out (string-append "(define (" n " . args) #f)\n")))
+            ((member n (group-inert-names g))
+             (put-string out
+               (string-append "(define (" n " . args)\n"
+                              "  (let ((v (lambda more\n"
+                              "             (jolt-throw (jolt-host-throwable\n"
+                              "               \"java.lang.UnsupportedOperationException\"\n"
+                              "               \"" n " is not in this build: the " (cadr g)
+                              " feature group was excluded\")))))\n"
+                              "    (set! " (inert-list-name g) " (cons v " (inert-list-name g) "))\n"
+                              "    v))\n")))
+            (else
+              (put-string out
+                (string-append "(define (" n " . args)\n"
+                               "  (jolt-throw (jolt-host-throwable\n"
+                               "    \"java.lang.UnsupportedOperationException\"\n"
+                               "    \"" n " is not in this build: the " (cadr g)
+                               " feature group was excluded\")))\n")))))
+        snames))))
+
+(define (group-of-file path)
+  (let loop ((gs excluded-groups))
+    (cond ((null? gs) #f)
+          ((member path (group-files (car gs))) (car gs))
+          (else (loop (cdr gs))))))
+
+;; ---- the seed, less the excluded seed groups -------------------------------
+;; The mint writes each top-level form inside a (guard (e (#t #f)) ...), so the
+;; separator splits it into forms exactly. A form belongs to the namespace of the
+;; first var it defines; a form that defines none (a defmethod, an extend) to the
+;; namespace before it, since the mint emits a namespace's forms together.
+(define seed-sep "(guard (e (#t #f))\n")
+
+(define (index-of text needle from)
+  (let ((tl (string-length text)))
+    (let loop ((i from))
+      (cond ((>= i tl) #f)
+            ((prefix-at? text i needle) i)
+            (else (loop (+ i 1)))))))
+
+(define (split-seed text)
+  ;; (head . forms), each form without its separator
+  (let ((first (index-of text seed-sep 0)))
+    (if (not first)
+        (cons text '())
+        (let loop ((i (+ first (string-length seed-sep))) (acc '()))
+          (let ((j (index-of text seed-sep i)))
+            (if j
+                (loop (+ j (string-length seed-sep)) (cons (substring text i j) acc))
+                (cons (substring text 0 first)
+                      (reverse (cons (substring text i (string-length text)) acc)))))))))
+
+(define (string-after text at)
+  ;; the text of the string literal whose opening quote is just before AT
+  (let ((tl (string-length text)))
+    (let loop ((j at))
+      (cond ((>= j tl) (substring text (min at tl) tl))
+            ((char=? (string-ref text j) #\") (substring text at j))
+            (else (loop (+ j 1)))))))
+
+(define (form-def-ns form)
+  (let ((a (index-of form "(def-var! \"" 0))
+        (b (index-of form "(def-var-with-meta! \"" 0)))
+    (cond ((and a (or (not b) (< a b))) (string-after form (+ a (string-length "(def-var! \""))))
+          (b (string-after form (+ b (string-length "(def-var-with-meta! \""))))
+          (else #f))))
+
+;; "ns/name" of the first var a form reads, for a form that defines none
+(define (form-first-call form)
+  (let ((a (index-of form "(var-deref \"" 0)))
+    (and a
+         (let* ((ns-at (+ a (string-length "(var-deref \"")))
+                (ns (string-after form ns-at))
+                (nm-at (+ ns-at (string-length ns) 3)))
+           (string-append ns "/" (string-after form nm-at))))))
+
+(define excluded-seed-specs
+  (map caddr (filter seed-group? excluded-groups)))
+(define dropped-namespaces
+  (apply append (map cdr (filter (lambda (sp) (eq? (car sp) 'seed-ns)) excluded-seed-specs))))
+(define dropped-calls
+  (map (lambda (sp) (string-append (cadr sp) "/" (caddr sp)))
+       (filter (lambda (sp) (eq? (car sp) 'seed-call)) excluded-seed-specs)))
+
+(define seed-forms-dropped 0)
+;; -> (head . kept forms), the seed-ns and seed-call groups applied
+(define (filter-seed-forms path)
+  (let ((parts (split-seed (file-text path))))
+    (let loop ((forms (cdr parts)) (ns #f) (acc '()))
+      (if (null? forms)
+          (cons (car parts) (reverse acc))
+          (let* ((form (car forms))
+                 (def-ns (form-def-ns form))
+                 (ns (or def-ns ns)))
+            (if (or (and ns (member ns dropped-namespaces))
+                    (and (not def-ns) (member (form-first-call form) dropped-calls)))
+                (begin (set! seed-forms-dropped (+ seed-forms-dropped 1))
+                       (loop (cdr forms) ns acc))
+                (loop (cdr forms) ns (cons form acc))))))))
+
+;; ---- seed-dead: vars a profile never calls, and what only they reach -------
+;; A def is kept when any var it defines is reachable: from a var a prelude form
+;; or a booted host file names, or from a seed form that defines nothing (a
+;; defmethod, an extend), following the vars each kept def reads. The dead vars
+;; are taken out of every form's reads first, so whatever only they lead to is
+;; dropped. Each dead var is then bound to a raise naming the group.
+(define dead-vars
+  (apply append (map cdr (filter (lambda (sp) (eq? (car sp) 'seed-dead)) excluded-seed-specs))))
+(define (dead-var-group v)
+  (let loop ((gs (filter seed-group? excluded-groups)))
+    (cond ((null? gs) #f)
+          ((and (eq? (car (caddr (car gs))) 'seed-dead) (member v (cdr (caddr (car gs))))) (car gs))
+          (else (loop (cdr gs))))))
+
+;; every "ns/name" in TEXT that follows one of PREFIXES as two string literals
+(define (quoted-pairs text prefixes)
+  (let ((tl (string-length text)))
+    (let loop ((i 0) (acc '()))
+      (cond
+        ((>= i tl) acc)
+        ((let find ((ps prefixes))
+           (cond ((null? ps) #f) ((prefix-at? text i (car ps)) (car ps)) (else (find (cdr ps)))))
+         => (lambda (pfx)
+              (let* ((ns-at (+ i (string-length pfx)))
+                     (ns (string-after text ns-at))
+                     (sep (+ ns-at (string-length ns) 1)))
+                ;; the name must follow as " "name"
+                (if (and (< (+ sep 1) tl) (char=? (string-ref text sep) #\space)
+                         (char=? (string-ref text (+ sep 1)) #\"))
+                    (let ((nm (string-after text (+ sep 2))))
+                      (loop (+ sep 2 (string-length nm)) (cons (string-append ns "/" nm) acc)))
+                    (loop (+ i 1) acc)))))
+        (else (loop (+ i 1) acc))))))
+
+(define def-prefixes '("(def-var! \"" "(def-var-with-meta! \""))
+(define ref-prefixes '("(jolt-var \"" "(var-deref \"" "(jolt-symbol \""))
+
+(define (shake-forms prelude-forms image-forms host-text)
+  ;; -> image forms to keep
+  (let ((defs-by-var (make-hashtable string-hash string=?))
+        (live (make-hashtable string-hash string=?))
+        (info (map (lambda (f)
+                     (let ((d (quoted-pairs f def-prefixes)))
+                       (list d
+                             (filter (lambda (r) (not (or (member r d) (member r dead-vars))))
+                                     (quoted-pairs f ref-prefixes))
+                             f)))
+                   image-forms)))
+    (for-each (lambda (e) (for-each (lambda (v) (hashtable-update! defs-by-var v (lambda (l) (cons e l)) '()))
+                                    (car e)))
+              info)
+    (let ((stack '()))
+      (define (mark! v)
+        (when (and (not (hashtable-ref live v #f)) (not (member v dead-vars)))
+          (hashtable-set! live v #t)
+          (set! stack (cons v stack))))
+      (for-each (lambda (f) (for-each mark! (quoted-pairs f ref-prefixes))) prelude-forms)
+      (for-each mark! (quoted-pairs host-text '("\"")))
+      (for-each (lambda (e) (when (null? (car e)) (for-each mark! (cadr e)))) info)
+      (let drain ()
+        (unless (null? stack)
+          (let ((v (car stack)))
+            (set! stack (cdr stack))
+            (for-each (lambda (e) (for-each mark! (cadr e)))
+                      (hashtable-ref defs-by-var v '()))
+            (drain)))))
+    (let loop ((es info) (acc '()))
+      (cond ((null? es) (reverse acc))
+            ((and (pair? (car (car es)))
+                  (not (exists (lambda (v) (hashtable-ref live v #f)) (car (car es)))))
+             (set! seed-forms-dropped (+ seed-forms-dropped 1))
+             (loop (cdr es) acc))
+            (else (loop (cdr es) (cons (caddr (car es)) acc)))))))
+
+;; seed/prelude.ss -> seed/prelude-<profile>.ss for each seed file the groups
+;; change; ((path . new) ...)
+(define seed-renames
+  (if (null? excluded-seed-specs)
+      '()
+      (let* ((paths (filter (lambda (path) (and (seed-file? path) (not (member path excluded-files))))
+                            boot-include-paths))
+             (filtered (map filter-seed-forms paths))
+             (prelude (let ((e (assoc "seed/prelude.ss" (map cons paths filtered)))) (if e (cddr e) '())))
+             (shaken (map (lambda (path f)
+                            (if (and (pair? dead-vars) (string=? path "seed/image.ss"))
+                                (cons (car f) (shake-forms prelude (cdr f)
+                                                          ;; boot.ss and the entry file name vars too
+                                                          (string-append kept-text (file-text "boot.ss")
+                                                                         (file-text "repl-main.ss"))))
+                                f))
+                          paths filtered)))
+        (let loop ((ps paths) (fs shaken) (acc '()))
+          (cond
+            ((null? ps) (reverse acc))
+            ((= (length (cdr (car fs))) (length (cdr (split-seed (file-text (car ps))))))
+             (loop (cdr ps) (cdr fs) acc))
+            (else
+             (let* ((path (car ps))
+                    (new (string-append (substring path 0 (- (string-length path) 3))
+                                        "-" (symbol->string profile-name) ".ss"))
+                    (p (open-output-file (string-append "host/gambit/" new) 'replace)))
+               (put-string p (car (car fs)))
+               (for-each (lambda (f) (put-string p seed-sep) (put-string p f)) (cdr (car fs)))
+               (close-port p)
+               (loop (cdr ps) (cdr fs)
+                     (cons (list path new (- (length (cdr (split-seed (file-text path))))
+                                            (length (cdr (car fs)))))
+                           acc)))))))))
+
 (define dropped 0)
+(define stubbed '())
 (for-each
   (lambda (l)
     (if (and (include-line? l) (member (included-path l) excluded-files))
-        (begin (set! dropped (+ dropped 1))
-               (put-string out (string-append ";; excluded by profile: " l "\n")))
-        (begin (put-string out l) (put-string out "\n"))))
+        (let ((g (group-of-file (included-path l))))
+          (set! dropped (+ dropped 1))
+          (put-string out (string-append ";; excluded by profile: " l "\n"))
+          (unless (memq (car g) stubbed)
+            (set! stubbed (cons (car g) stubbed))
+            (write-scheme-stubs g)))
+        (let ((r (and (include-line? l) (assoc (included-path l) seed-renames))))
+          (put-string out (if r
+                              (string-append "(##include \"" (cadr r) "\")  ;; seed groups dropped "
+                                             (number->string (caddr r)) " form(s)")
+                              l))
+          (put-string out "\n"))))
   boot-lines)
 
-;; Degradation goes last so it wins over anything an earlier file bound.
+;; Core-var degradation goes last so it wins over anything an earlier file bound.
 (unless (null? excluded-groups)
   (put-string out "\n;; ---- excluded features report themselves --------------------------------\n")
   (put-string out ";; Derived from the def-var! forms in the excluded files, so this list cannot\n")
@@ -289,24 +689,6 @@
   (put-string out "                         group \" feature group was excluded\"))))))\n")
   (for-each
     (lambda (g)
-      (let ((snames (scheme-degradations-of g)))
-        (unless (null? snames)
-          (put-string out (string-append "\n;; " (symbol->string (car g))
-                                         " — direct callers in booted files\n"))
-          (for-each
-            (lambda (n)
-              (if (predicate-name? n)
-                  (put-string out (string-append "(define (" n " . args) #f)\n"))
-                  (put-string out
-                    (string-append "(define (" n " . args)\n"
-                                   "  (jolt-throw (jolt-host-throwable\n"
-                                   "    \"java.lang.UnsupportedOperationException\"\n"
-                                   "    \"" n " is not in this build: the " (cadr g)
-                                   " feature group was excluded\")))\n"))))
-            snames))))
-    excluded-groups)
-  (for-each
-    (lambda (g)
       (let ((names (missing-names-of g)))
         (put-string out (string-append "\n;; " (symbol->string (car g)) " ("
                                        (number->string (length names)) " names)\n"))
@@ -317,6 +699,19 @@
                 (put-string out (string-append "(profile-excluded! \"" n "\" \"" (cadr g) "\")\n"))))
           names)))
     excluded-groups))
+
+;; a dead var still answers, naming its group, if anything does call it
+(for-each
+  (lambda (v)
+    (let* ((slash (let loop ((i (- (string-length v) 1)))
+                    (if (char=? (string-ref v i) #\/) i (loop (- i 1)))))
+           (ns (substring v 0 slash)) (nm (substring v (+ slash 1) (string-length v)))
+           (g (dead-var-group v)))
+      (put-string out
+        (string-append "(def-var! \"" ns "\" \"" nm "\"\n"
+                       "  (lambda args (jolt-throw (jolt-host-throwable \"java.lang.UnsupportedOperationException\"\n"
+                       "    \"" v " is not in this build: the " (cadr g) " feature group was excluded\"))))\n"))))
+  dead-vars)
 
 (close-port out)
 

@@ -581,10 +581,16 @@
         (else (render-piece x))))
 ;; write(int) writes one UTF-16 unit: a char's one-char string, or for a
 ;; surrogate the unit value, which the sink pairs with its partner (#1455).
-;; The JDK keeps only the low 16 bits of the int.
+;; The JDK keeps only the low 16 bits of the int. A supplementary code point
+;; (U+10000..U+10FFFF) is written whole instead: a jolt char is a code point,
+;; so (.write w (int c)) over a string's chars hands one over, and keeping its
+;; low 16 bits would write a different character with no error. Anything else
+;; outside the BMP keeps the JDK's low 16 bits.
 (define (unit-piece n)
-  (let ((u (if (and (fixnum? n) (fx>=? n 0) (fx<=? n #xFFFF)) n (bitwise-and n #xFFFF))))
-    (if (and (fx>=? u #xD800) (fx<=? u #xDFFF)) (jolt-surrogate u) (string (integer->char u)))))
+  (if (and (fixnum? n) (fx>=? n #x10000) (fx<=? n #x10FFFF))
+      (string (integer->char n))
+      (let ((u (if (and (fixnum? n) (fx>=? n 0) (fx<=? n #xFFFF)) n (bitwise-and n #xFFFF))))
+        (if (and (fx>=? u #xD800) (fx<=? u #xDFFF)) (jolt-surrogate u) (string (integer->char u))))))
 
 ;; --- surrogate units written one at a time to a sink with no builder -----------
 ;; A StringWriter pairs units in its StringBuffer (string-builder.ss). A sink
@@ -643,6 +649,8 @@
 ;; descriptor under it takes the bytes themselves — see pw-write-bytes! below.
 (define (writer-piece-range x rest)
   (cond
+    ;; Writer.write(String) / write(char[]) of nil reads its length: an NPE
+    ((jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil))
     ((byte-array-arg? x) (utf8-bytes->string (byte-array-range x rest)))
     ;; a char[] region is (off, len) over the array's own units
     ((and (pair? rest) (pair? (cdr rest)) (char-array-arg? x))
@@ -903,9 +911,34 @@
                       (pw-trouble! self))
                   jolt-nil)))
     (thunk)))
+;; PrintWriter(out[, autoFlush[, charset]]). An OutputStream target is wrapped
+;; the way the JDK wraps it, new BufferedWriter(new OutputStreamWriter(out[, cs])),
+;; so the stream receives bytes. A PrintStream keeps the text path it always had,
+;; which is what (PrintWriter. System/out) relies on. autoFlush, slot 3, flushes
+;; after println, printf and format, as the JDK's does.
+(define pw-output-stream (jolt-symbol #f "java.io.OutputStream"))
+(define (pw-wrap-output-stream t cs-args)
+  (if (and (jhost? t)
+           (not (string=? (jhost-tag t) "print-stream"))
+           (jolt-truthy? (instance-check pw-output-stream t)))
+      (host-new "java.io.BufferedWriter" (apply host-new "java.io.OutputStreamWriter" t cs-args))
+      t))
+;; PrintWriter(fileName[, csn | charset]) and PrintWriter(File[, ...]) open the
+;; file as a FileOutputStream (truncating it, FileNotFoundException when it
+;; cannot), with no autoFlush: their second argument is the charset.
 (define (make-print-writer args)
-  (let ((t (if (pair? args) (car args) jolt-nil)))
-    (make-jhost "print-writer" (vector t #f (pw-writer-target? t)))))
+  (let* ((t0 (if (pair? args) (car args) jolt-nil))
+         (rest (if (pair? args) (cdr args) '()))
+         (file? (or (string? t0) (jolt-file? t0)))
+         (auto? (and (not file?) (pair? rest) (jolt-truthy? (car rest))))
+         (t (if file?
+                (pw-wrap-output-stream (host-new "java.io.FileOutputStream" t0) rest)
+                (pw-wrap-output-stream t0 (if (pair? rest) (cdr rest) '())))))
+    (make-jhost "print-writer" (vector t #f (pw-writer-target? t) auto?))))
+(define (pw-auto-flush! self)
+  (let ((st (jhost-state self)))
+    (when (and (fx> (vector-length st) 3) (vector-ref st 3))
+      (pw-guarded self (lambda () (pw-pass! self "flush"))))))
 (register-class-ctor! "PrintWriter" (lambda args (make-print-writer args)))
 (register-class-ctor! "java.io.PrintWriter" (lambda args (make-print-writer args)))
 (register-host-methods! "print-writer"
@@ -926,6 +959,7 @@
                             (lambda ()
                               (unless (null? xs) (pw-print! self (car xs)))
                               (pw-newline! self)))
+                          (pw-auto-flush! self)
                           jolt-nil))
         (cons "append" (lambda (self x . rest)
                          (pw-guarded self
@@ -938,10 +972,12 @@
         (cons "printf" (lambda (self a . rest)
                          (jvm-format-pieces a rest
                            (lambda (piece) (pw-guarded self (lambda () (pw-text! self piece)))))
+                         (pw-auto-flush! self)
                          self))
         (cons "format" (lambda (self a . rest)
                          (jvm-format-pieces a rest
                            (lambda (piece) (pw-guarded self (lambda () (pw-text! self piece)))))
+                         (pw-auto-flush! self)
                          self))
         (cons "flush" (lambda (self) (pw-guarded self (lambda () (pw-pass! self "flush")))))
         (cons "close" (lambda (self) (pw-guarded self (lambda () (pw-pass! self "close")))))
@@ -992,6 +1028,16 @@
 ;; (malli's fast-registry: (doto (HashMap. 1024 0.25) (.putAll m)) then .get).
 (define (hm-hash k) (let ((h (jolt-hash k)))
                       (bitwise-and (if (and (integer? h) (exact? h)) (abs h) 0) #x3FFFFFFF)))
+;; The family's key equality. Chez calls a table's equivalence with the STORED
+;; key first; the JDK's HashMap, LinkedHashMap, HashSet, WeakHashMap,
+;; ConcurrentHashMap and Map.of/Set.of all test `k == key || key.equals(k)`,
+;; calling equals on the lookup key (the probe). The two orders agree for any
+;; symmetric equals; they differ for one that is not, such as a transient strong
+;; probe that knows how to match a weakly held key that only matches its own kind
+;; (replikativ/spindel#489). java.util.Hashtable asks the stored key
+;; (e.key.equals(key)) and keeps its own table (jutil-concurrent.ss).
+(define (hm-key=? stored probe)
+  (or (eq? stored probe) (jolt=2 probe stored)))
 (define (hm-tbl self) (vector-ref (jhost-state self) 0))
 ;; insertion order for iteration (seq/keySet/values/entrySet render
 ;; deterministically; the JVM's hash order is arbitrary, insertion order is the
@@ -1083,10 +1129,11 @@
   (if (eq? (hashtable-equivalence-function (hm-tbl self)) eq?) (eq? a b) (jolt=2 a b)))
 ;; an empty table of this map's kind (weak, identity, or equality-keyed)
 (define (hm-like-table self)
-  (let* ((t (hm-tbl self)) (id? (eq? (hashtable-equivalence-function t) eq?)))
-    (cond ((hashtable-weak? t) (if id? (make-weak-eq-hashtable) (make-weak-hashtable hm-hash jolt=2)))
-          (id? (make-eq-hashtable))
-          (else (make-hashtable hm-hash jolt=2)))))
+  (let* ((t (hm-tbl self)) (same-key? (hashtable-equivalence-function t)))
+    (cond ((hashtable-weak? t) (if (eq? same-key? eq?) (make-weak-eq-hashtable)
+                                                      (make-weak-hashtable hm-hash same-key?)))
+          ((eq? same-key? eq?) (make-eq-hashtable))
+          (else (make-hashtable hm-hash same-key?)))))
 ;; A removal detaches what was handed out for the key (an entrySet node keeps
 ;; the value it last saw, as the JDK's removed Node does); jutil-coll-views.ss
 ;; installs the hook once a map has handed one out.
@@ -1184,7 +1231,7 @@
                 (seq->list (jolt-seq src)))))
 (register-class-ctor! "HashMap"
   (lambda args
-    (let* ((ht (make-hashtable hm-hash jolt=2))
+    (let* ((ht (make-hashtable hm-hash hm-key=?))
            (self (make-jhost "hashmap" (hm-state ht '()))))
       (when (and (pair? args) (not (number? (car args))))
         (hm-copy-into-ordered! self (car args)))
@@ -1346,7 +1393,7 @@
 (define (make-properties-jhost . defaults)
   (props-own-monitor!
     (make-jhost "properties"
-                (props-state (make-hashtable hm-hash jolt=2) (quote ())
+                (props-state (make-hashtable hm-hash hm-key=?) (quote ())
                              (if (pair? defaults) (car defaults) #f) #f))))
 (define (props-slot self i)
   (let ((st (jhost-state self)))
@@ -1459,7 +1506,7 @@
 ;; going through to the override store.
 (define (make-system-properties m override-tbl)
   (let ((self (props-own-monitor!
-                (make-jhost "properties" (props-state (make-hashtable hm-hash jolt=2) (quote ()) #f override-tbl)))))
+                (make-jhost "properties" (props-state (make-hashtable hm-hash hm-key=?) (quote ()) #f override-tbl)))))
     (for-each (lambda (e)
                 (hm-note-key! self (jolt-nth e 0))
                 (hashtable-set! (hm-tbl self) (jolt-nth e 0) (jolt-nth e 1)))
@@ -1491,7 +1538,7 @@
 ;; the key go through. Which OTHER keys share the bin is the JDK's table layout,
 ;; so only the claimed key itself is refused here (known-divergences).
 (define (make-chm-jhost . args)
-  (let ((self (make-jhost "chm" (chm-state (make-hashtable hm-hash jolt=2)))))
+  (let ((self (make-jhost "chm" (chm-state (make-hashtable hm-hash hm-key=?)))))
     (when (and (pair? args) (not (number? (car args))))
       (chm-put-all! self (car args)))
     self))
@@ -1510,7 +1557,7 @@
   (let ((st (jhost-state self)))
     (let loop ()
       (unless (null? (vector-ref st 3))
-        (let ((on-k (filter (lambda (c) (jolt=2 (chm-claim-key c) k)) (vector-ref st 3))))
+        (let ((on-k (filter (lambda (c) (hm-key=? (chm-claim-key c) k)) (vector-ref st 3))))
           (cond ((null? on-k))
                 ((not (eqv? (chm-claim-owner (car on-k)) (chm-owner)))
                  (vector-set! st 5 (fx+ (vector-ref st 5) 1))
@@ -1658,7 +1705,7 @@
 ;; hashtables hold their keys weakly under jolt's own hash and equality), so an
 ;; entry whose key nothing else holds goes at the next collection, as on the JDK.
 (define (make-weak-hashmap-jhost . args)
-  (let ((self (make-jhost "jx-weak-hashmap" (hm-state (make-weak-hashtable hm-hash jolt=2) (list 'v)))))
+  (let ((self (make-jhost "jx-weak-hashmap" (hm-state (make-weak-hashtable hm-hash hm-key=?) (list 'v)))))
     (when (and (pair? args) (not (number? (car args)))) (hm-copy-into-ordered! self (car args)))
     self))
 (register-class-ctor! "WeakHashMap" make-weak-hashmap-jhost)
@@ -1872,7 +1919,7 @@
 (define (hs->list self) (hm-keys-ordered self))
 (define (hs-ctor tag)
   (lambda args
-    (let* ((ht (make-hashtable hm-hash jolt=2))
+    (let* ((ht (make-hashtable hm-hash hm-key=?))
            (self (make-jhost tag (hm-state ht '()))))
       (when (and (pair? args) (not (number? (car args))))
         (for-each (lambda (e)
@@ -1891,7 +1938,7 @@
                  (string-append "Negative number of " what ": " (jolt-str-render-one n))))
     (make)))
 (register-class-statics! "java.util.HashMap"
-  (list (cons "newHashMap" (hm-sized-new "mappings" (lambda () (make-jhost "hashmap" (hm-state (make-hashtable hm-hash jolt=2) '())))))))
+  (list (cons "newHashMap" (hm-sized-new "mappings" (lambda () (make-jhost "hashmap" (hm-state (make-hashtable hm-hash hm-key=?) '())))))))
 (register-class-statics! "java.util.HashSet"
   (list (cons "newHashSet" (hm-sized-new "elements" (lambda () ((hs-ctor "hashset")))))))
 ;; the linked subclasses inherit them
@@ -2076,6 +2123,12 @@
     (let ((l (vector-ref st 1)))
       (if (null? l) jolt-nil (begin (vector-set! st 1 (cdr l)) (car l))))))
 (define (a-ref-queue? x) (and (jhost? x) (string=? (jhost-tag x) "ref-queue")))
+;; Reference.reachabilityFence(obj): obj stays strongly reachable until the call,
+;; so a weak or soft reference to it (or a Cleaner watching it) cannot fire
+;; before the code ahead of the fence is done with it. Chez's keep-live is the
+;; same contract: the compiler may not drop obj before this point.
+(register-class-statics! "java.lang.ref.Reference"
+  (list (cons "reachabilityFence" (lambda (obj) (keep-live obj) jolt-nil))))
 ;; Each reference class has its own tag (class-hierarchy.ss maps the tag to the
 ;; class), sharing one method table: the two differ only in the class they
 ;; report, and a WeakReference used to report as a SoftReference.
@@ -2141,6 +2194,7 @@
 ;; this is the same defaulting, shared by the readers that did not.
 (define (reader-read-buf-args rest)
   (let ((cbuf (car rest)))
+    (when (jolt-nil? cbuf) (throw-null-array "cbuf"))
     (if (>= (length rest) 3)
         (values cbuf (jnum->exact (cadr rest)) (jnum->exact (caddr rest)))
         (values cbuf 0 (ja-len cbuf)))))
@@ -2204,6 +2258,7 @@
                                 (begin (sr-pos! self (+ p 1)) (->num (char->integer (string-ref s p))))))
                            ;; .read(cbuf, off, len) -> fill cbuf, return count or -1 at EOF
                            (else
+                            (when (jolt-nil? (car rest)) (throw-null-array "cbuf"))
                             (let ((slen (string-length s)))
                               (if (>= p slen) -1
                                   (let-values (((cbuf off len) (reader-read-buf-args rest)))
@@ -2469,6 +2524,85 @@
         (cons "hasMoreElements" st-more?)
         (cons "nextElement" st-next!)))
 
+;; ---- StringJoiner -----------------------------------------------------------
+;; state: #(delimiter prefix suffix empty-value parts-reversed count body-length)
+;; editscript's :clj string patch (sreplace-character) builds its result through
+;; one, a part per edit, so add is O(1) (a cons, plus a running body length that
+;; makes length O(1) as on the JDK) and toString fills ONE preallocated string
+;; back to front from the reversed parts -- no intermediate strings and no
+;; apply over a list as long as the edit script.
+;; empty-value is #f until setEmptyValue; until then an empty joiner renders
+;; prefix+suffix, as the JDK does.
+(define (sj-arg x) (if (string? x) x (if (eq? x jolt-nil) "null" (jolt-str-render-one x))))
+;; a constructor or setEmptyValue argument: Objects.requireNonNull's NPE for nil
+(define (sj-required x what)
+  (if (eq? x jolt-nil)
+      (throw-jvm 'NullPointerException (string-append "The " what " must not be null"))
+      (sj-arg x)))
+(define-syntax sj-st (syntax-rules () ((_ self i) (vector-ref (jhost-state self) i))))
+(define (sj-count self) (sj-st self 5))
+;; delimiters + parts, without prefix/suffix
+(define (sj-body-length self)
+  (let ((n (sj-count self)))
+    (if (fx=? n 0)
+        0
+        (fx+ (sj-st self 6) (fx* (fx- n 1) (string-length (sj-st self 0)))))))
+(define (sj-empty-value? self) (and (fx=? (sj-count self) 0) (sj-st self 3)))
+(define (sj-length self)
+  (or (and (sj-empty-value? self) (string-length (sj-st self 3)))
+      (fx+ (string-length (sj-st self 1)) (sj-body-length self)
+           (string-length (sj-st self 2)))))
+;; Copy the body into OUT ending at index END, back to front.
+(define (sj-fill-body! self out end)
+  (let ((delim (sj-st self 0)) (dl (string-length (sj-st self 0))))
+    (let loop ((ps (sj-st self 4)) (end end))
+      (unless (null? ps)
+        (let* ((p (car ps)) (pl (string-length p)) (at (fx- end pl)))
+          (sa-string-copy-range! out at p 0 pl)
+          (unless (null? (cdr ps))
+            (sa-string-copy-range! out (fx- at dl) delim 0 dl)
+            (loop (cdr ps) (fx- at dl))))))))
+(define (sj-body self)
+  (let* ((n (sj-body-length self)) (out (make-string n)))
+    (sj-fill-body! self out n)
+    out))
+(define (sj-render self)
+  (if (sj-empty-value? self)
+      (sj-st self 3)
+      (let* ((pre (sj-st self 1)) (suf (sj-st self 2))
+             (total (sj-length self)) (out (make-string total))
+             (sl (string-length suf)))
+        (sa-string-copy-range! out 0 pre 0 (string-length pre))
+        (sj-fill-body! self out (fx- total sl))
+        (sa-string-copy-range! out (fx- total sl) suf 0 sl)
+        out)))
+(define (sj-add! self x)
+  (let ((st (jhost-state self)) (s (sj-arg (jolt-checkcast "java.lang.CharSequence" x))))
+    (vector-set! st 4 (cons s (vector-ref st 4)))
+    (vector-set! st 5 (fx+ (vector-ref st 5) 1))
+    (vector-set! st 6 (fx+ (vector-ref st 6) (string-length s)))
+    self))
+(define (sj-make delim prefix suffix)
+  (make-jhost "string-joiner"
+    (vector (sj-required delim "delimiter") (sj-required prefix "prefix")
+            (sj-required suffix "suffix") #f '() 0 0)))
+(register-class-ctor! "StringJoiner"
+  (case-lambda
+    ((delim) (sj-make delim "" ""))
+    ((delim prefix suffix) (sj-make delim prefix suffix))))
+(register-host-methods! "string-joiner"
+  (list (cons "add" sj-add!)
+        (cons "toString" sj-render)
+        (cons "length" (lambda (self) (->num (sj-length self))))
+        (cons "setEmptyValue"
+              (lambda (self v) (vector-set! (jhost-state self) 3 (sj-required v "empty value")) self))
+        ;; merge adds OTHER's joined parts, without its prefix/suffix, as one
+        ;; element -- and nothing at all when other has no parts
+        (cons "merge"
+              (lambda (self other)
+                (when (eq? other jolt-nil) (throw-jvm 'NullPointerException jolt-nil))
+                (if (fx>? (sj-count other) 0) (sj-add! self (sj-body other)) self)))))
+
 ;; ---- String / BigInteger / MapEntry constructors ----------------------------
 ;; (String. bytes [charset]) decodes bytes (a bytevector OR a jolt byte-array)
 ;; with the named charset (UTF-8 default; ISO-8859-1/latin1/ascii = one byte per
@@ -2484,152 +2618,326 @@
                (charset-arg-name c))
               (else "UTF-8")))
       "UTF-8"))
+;; Direct UTF-8 decode of bv[off .. off+len) matching Java's UTF-8 decoder:
+;; whole bytevectors and slices > 16 bytes go straight to utf8-bytes->string
+;; (4-byte-aligned %utf8-java-plain? + Chez's C utf8->string), avoiding both
+;; the byte-at-a-time loop cost at optimize-level 2 and discarding/re-decoding
+;; an ASCII prefix on non-ASCII buffers. Short proper slices (<= 16 bytes)
+;; decode directly into out without allocating a temporary slice bytevector,
+;; finishing any non-ASCII/BOM/malformed bytes in-place via %utf8-java-step.
+(define (decode-utf8-bv-slice bv off len)
+  (cond
+    ((fx=? len 0) (make-string 0))
+    ((and (fx=? off 0) (fx=? len (bytevector-length bv)))
+     (utf8-bytes->string bv))
+    ((fx>? len 16)
+     (let ((slice (make-bytevector len)))
+       (bytevector-copy! bv off slice 0 len)
+       (utf8-bytes->string slice)))
+    (else
+     (let ((out (make-string len))
+           (end (sa-ufx+ off len)))
+       (let loop ((i 0) (j off))
+         (if (sa-ufx<? j end)
+             (let ((b (bytevector-u8-ref bv j)))
+               (if (sa-ufx<? b 128)
+                   (begin
+                     (sa-ustring-set! out i (integer->char b))
+                     (loop (sa-ufx+ i 1) (sa-ufx+ j 1)))
+                   (let jloop ((j j) (o i))
+                     (if (sa-ufx>=? j end)
+                         (if (sa-ufx=? o len) out (substring out 0 o))
+                         (let-values (((c next) (%utf8-java-step bv j end #f)))
+                           (sa-ustring-set! out o (integer->char c))
+                           (jloop next (sa-ufx+ o 1)))))))
+             out))))))
+(define (decode-latin1-bv-slice bv off len)
+  (let ((out (make-string len)))
+    (let loop ((i 0) (j off))
+      (if (sa-ufx<? i len)
+          (begin
+            (sa-ustring-set! out i (integer->char (bytevector-u8-ref bv j)))
+            (loop (sa-ufx+ i 1) (sa-ufx+ j 1)))
+          out))))
+;; a byte past 127 is not ASCII, and the JVM's decoder replaces it with
+;; U+FFFD rather than reading it as Latin-1
+(define (decode-us-ascii-bv-slice bv off len)
+  (let ((out (make-string len)))
+    (let loop ((i 0) (j off))
+      (if (sa-ufx<? i len)
+          (let ((b (bytevector-u8-ref bv j)))
+            (sa-ustring-set! out i (if (sa-ufx<? b 128) (integer->char b) #\xFFFD))
+            (loop (sa-ufx+ i 1) (sa-ufx+ j 1)))
+          out))))
+;; Decode bv[off .. off+len) under cs-arg (string, Charset jhost, or #f for
+;; default UTF-8). Canonical names skip charset-lookup / ascii-string-down
+;; allocation; everything else falls through to charset-canonical-down and
+;; java-decode-all (preserving all aliases and UnsupportedEncodingException).
+(define (decode-bv-slice bv off len cs-arg)
+  (if (not cs-arg)
+      (decode-utf8-bv-slice bv off len)
+      (let ((name (cond ((string? cs-arg) cs-arg)
+                        ((and (jhost? cs-arg) (string=? (jhost-tag cs-arg) "charset"))
+                         (charset-name cs-arg))
+                        (else "UTF-8"))))
+        (cond
+          ((or (string=? name "UTF-8") (string=? name "utf-8"))
+           (decode-utf8-bv-slice bv off len))
+          ((or (string=? name "ISO-8859-1") (string=? name "iso-8859-1"))
+           (decode-latin1-bv-slice bv off len))
+          ((or (string=? name "US-ASCII") (string=? name "us-ascii"))
+           (decode-us-ascii-bv-slice bv off len))
+          (else
+           (let ((cs (charset-canonical-down name)))
+             (cond
+               ((string=? cs "utf-8") (decode-utf8-bv-slice bv off len))
+               ((string=? cs "iso-8859-1") (decode-latin1-bv-slice bv off len))
+               ((string=? cs "us-ascii") (decode-us-ascii-bv-slice bv off len))
+               ;; UTF-16, UTF-32 and everything iconv knows: the same incremental
+               ;; decoders an InputStreamReader streams through (natives-str.ss),
+               ;; run over the slice at once.
+               (else
+                (let ((slice (if (and (fx=? off 0) (fx=? len (bytevector-length bv)))
+                                 bv
+                                 (let ((out (make-bytevector len)))
+                                   (bytevector-copy! bv off out 0 len)
+                                   out))))
+                  (java-decode-all slice cs name))))))))))
+;; utf8-bytes->string, not utf8->string: Java's decoder replaces malformed
+;; input per RUN and Chez's per SEQUENCE, so the two differ on overlongs
+;; and on a leading BOM (natives-str.ss has the table). Every byte->text
+;; seam below this -- (String. bytes), slurp of a byte array or a byte
+;; stream, .readAllBytes, the CharsetDecoder, a zip entry name -- inherits
+;; this decoder (jolt-dta.13).
 (define (decode-bytevector bv rest)
-  (let* ((name (string-charset-name rest))
-         (cs (charset-canonical-down name)))
-    (cond
-      ;; utf8-bytes->string, not utf8->string: Java's decoder replaces malformed
-      ;; input per RUN and Chez's per SEQUENCE, so the two differ on overlongs
-      ;; and on a leading BOM (natives-str.ss has the table). Every byte->text
-      ;; seam below this -- (String. bytes), slurp of a byte array or a byte
-      ;; stream, .readAllBytes, the CharsetDecoder, a zip entry name -- inherits
-      ;; whichever one is named here, which is how (slurp (io/input-stream f))
-      ;; came to disagree with (slurp f) on the same bytes (jolt-dta.13).
-      ((string=? cs "utf-8") (utf8-bytes->string bv))
-      ((string=? cs "iso-8859-1")
-       (list->string (map integer->char (bytevector->u8-list bv))))
-      ;; a byte past 127 is not ASCII, and the JVM's decoder replaces it with
-      ;; U+FFFD rather than reading it as Latin-1
-      ((string=? cs "us-ascii")
-       (list->string (map (lambda (b) (if (fx<? b 128) (integer->char b) #\xFFFD))
-                          (bytevector->u8-list bv))))
-      ;; UTF-16, UTF-32 and everything iconv knows: the same incremental
-      ;; decoders an InputStreamReader streams through (natives-str.ss), run
-      ;; over the whole buffer at once. A charset the host does not have is the
-      ;; JVM's UnsupportedEncodingException rather than a silent
-      ;; reinterpretation of the bytes as UTF-8.
-      (else (java-decode-all bv cs name)))))
-;; (String. bytes offset length [charset]) — decode a SLICE. Returns (bv . rest')
-;; where rest' is the charset args; a plain (String. bytes [charset]) is unsliced.
-;; N is the source's length, COPY! copies a span of it into a fresh bytevector,
-;; WHOLE gives the unsliced bytes. Only the slice is copied: a jolt byte array
-;; used to become a bytevector in full before the slice was cut, so taking 30
-;; bytes out of a 1.5 MB array cost the 1.5 MB. The range is String's own check
-;; (checkBoundsOffCount), with its exception and message.
-(define (bytes-slice-for-string n copy! whole rest)
-  (if (and (pair? rest) (number? (car rest)) (pair? (cdr rest)) (number? (cadr rest)))
-      (let ((off (jnum->exact (car rest))) (len (jnum->exact (cadr rest))))
-        (unless (and (>= off 0) (>= len 0) (<= off (- n len)))
+  (decode-bv-slice bv 0 (bytevector-length bv) (if (pair? rest) (car rest) #f)))
+;; String's checkBoundsOffCount for byte[]/bytevector slices, with the JDK
+;; exception class and message.
+(define (string-slice-range n off len)
+  (if (and (fixnum? off) (fixnum? len))
+      (if (and (fx>=? off 0) (fx>=? len 0) (fx<=? off (fx- n len)))
+          (values off len)
           (throw-jvm 'StringIndexOutOfBoundsException
                      (string-append "Range [" (number->string off) ", " (number->string off)
                                     " + " (number->string len) ") out of bounds for length "
                                     (number->string n))))
+      (let ((eo (jnum->exact off)) (el (jnum->exact len)))
+        (unless (and (>= eo 0) (>= el 0) (<= eo (- n el)))
+          (throw-jvm 'StringIndexOutOfBoundsException
+                     (string-append "Range [" (number->string eo) ", " (number->string eo)
+                                    " + " (number->string el) ") out of bounds for length "
+                                    (number->string n))))
+        (values eo el))))
+;; Resolve a bytevector or byte jolt-array slice to (values bv off len) with
+;; zero copy for bytevector-backed byte arrays (only legacy boxed-vector byte
+;; arrays copy their slice into a temporary bytevector).
+(define (bytes-source-slice x off len)
+  (if (bytevector? x)
+      (let-values (((o l) (string-slice-range (bytevector-length x) off len)))
+        (values x o l))
+      (let ((v (jolt-array-vec x)))
+        (if (bytevector? v)
+            (let-values (((o l) (string-slice-range (bytevector-length v) off len)))
+              (values v o l))
+            (let-values (((o l) (string-slice-range (ja-len x) off len)))
+              (let ((tmp (make-bytevector l)))
+                (ja-bytes->bv! x o tmp 0 l)
+                (values tmp 0 l)))))))
+(define (bytes-source-whole x)
+  (if (bytevector? x)
+      x
+      (let ((v (jolt-array-vec x)))
+        (if (bytevector? v) v (na-bytearray->bv x)))))
+;; (String. bytes offset length [charset]) — fallback helper for variadic arities.
+(define (bytes-slice-for-string n copy! whole rest)
+  (if (and (pair? rest) (number? (car rest)) (pair? (cdr rest)) (number? (cadr rest)))
+      (let-values (((off len) (string-slice-range n (car rest) (cadr rest))))
         (let ((out (make-bytevector len)))
           (copy! off out len)
           (cons out (cddr rest))))
       (cons (whole) rest)))
 ;; The deprecated String(byte[] ascii, int hibyte [, int offset, int count]):
-;; each char is hibyte's low 8 bits over the byte's, no charset involved. A lone
-;; number after the bytes, or three of them, is this form; two are a slice.
+;; each char is hibyte's low 8 bits over the byte's, no charset involved.
+;; Because hi has its low 8 bits clear, either every byte lands in the UTF-16
+;; surrogate block (#xD800..#xDFFF -> all U+FFFD) or no byte ever can, so the
+;; inner loop needs no per-byte surrogate test.
+(define (string-from-hibyte-bv bv off len hibyte)
+  (if (fx=? len 0)
+      (make-string 0)
+      (let ((hi (fxsll (fxand (if (fixnum? hibyte) hibyte (jolt-unchecked-int hibyte)) #xff) 8)))
+        (cond
+          ((fx=? hi 0)
+           (let ((out (make-string len)))
+             (let loop ((i 0) (j off))
+               (if (sa-ufx<? i len)
+                   (begin
+                     (sa-ustring-set! out i (integer->char (bytevector-u8-ref bv j)))
+                     (loop (sa-ufx+ i 1) (sa-ufx+ j 1)))
+                   out))))
+          ((and (fx>=? hi #xD800) (fx<=? hi #xDF00))
+           (make-string len #\xFFFD))
+          (else
+           (let ((out (make-string len)))
+             (let loop ((i 0) (j off))
+               (if (sa-ufx<? i len)
+                   (begin
+                     (sa-ustring-set! out i (integer->char (sa-ufxior hi (bytevector-u8-ref bv j))))
+                     (loop (sa-ufx+ i 1) (sa-ufx+ j 1)))
+                   out))))))))
 (define (string-hibyte-form? rest)
   (and (pair? rest) (number? (car rest))
        (or (null? (cdr rest))
            (and (pair? (cdr rest)) (number? (cadr rest))
                 (pair? (cddr rest)) (number? (caddr rest)) (null? (cdddr rest))))))
 (define (string-from-hibyte n copy! whole rest)
-  (let* ((hi (fxsll (fxand (jolt-unchecked-int (car rest)) #xff) 8))
-         (p (bytes-slice-for-string n copy! whole (cdr rest)))
-         (bv (car p))
-         (out (make-string (bytevector-length bv))))
-    (let loop ((i 0))
-      (if (fx=? i (bytevector-length bv))
-          out
-          (let ((c (fxior hi (bytevector-u8-ref bv i))))
-            ;; a surrogate is no Chez char: the lone UTF-16 unit reads as U+FFFD
-            (string-set! out i (if (and (fx>=? c #xD800) (fx<=? c #xDFFF)) #\xFFFD (integer->char c)))
-            (loop (fx+ i 1)))))))
-(define (jolt-new-string x . rest)
-    (cond ;; every String constructor that takes an argument throws on a null one.
-          ;; The JDK's message names the overload, which we can't tell here.
-          ((jolt-nil? x) (throw-jvm 'NullPointerException "Cannot construct a String from null"))
-          ((and (string-hibyte-form? rest)
-                (or (bytevector? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))))
-           (if (bytevector? x)
-               (string-from-hibyte (bytevector-length x)
-                                   (lambda (off out len) (bytevector-copy! x off out 0 len))
-                                   (lambda () x) rest)
-               (string-from-hibyte (ja-len x)
-                                   (lambda (off out len) (ja-bytes->bv! x off out 0 len))
-                                   (lambda () (na-bytearray->bv x)) rest)))
-          ((bytevector? x)
-           (let ((p (bytes-slice-for-string (bytevector-length x)
-                                            (lambda (off out len) (bytevector-copy! x off out 0 len))
-                                            (lambda () x) rest)))
-             (decode-bytevector (car p) (cdr p))))
-          ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))
-           (let ((p (bytes-slice-for-string (ja-len x)
-                                            (lambda (off out len) (ja-bytes->bv! x off out 0 len))
-                                            (lambda () (na-bytearray->bv x)) rest)))
-             (decode-bytevector (car p) (cdr p))))
-          ;; (String. char[] [offset count]) — the whole array or a slice. Buffered
-          ;; readers (data.json) build a string from a fill buffer this way.
-          ;; The whole array went through (list->string (ja->list x)) — a cons per
-          ;; character, then a second walk to build the string — and the slice
-          ;; went through ja-ref, which re-reads the checked record accessor and
-          ;; re-tests the backing type on every index. Both showed up as ~21x
-          ;; babashka on the chunked-read path that feeds this (an 8.7 MB
-          ;; char[] cost 457 ms against bb's 22 ms), where a decode loop builds
-          ;; a string from its fill buffer once per chunk.
-          ;;
-          ;; A char array's backing IS a Chez string (natives-array.ss), so this
-          ;; whole constructor is one substring — the characters are already
-          ;; laid out the way the result needs them, and nothing is walked. The
-          ;; vector arm below it is the same copy against the older boxed
-          ;; backing (a promoted array, or one restored from an image written
-          ;; before the string backing). An out-of-range slice has already thrown, so
-          ;; the ja-ref loop at the end only sees in-range slices.
-          ((and (jolt-array? x) (eq? (jolt-array-kind x) 'char))
-           (let* ((v (jolt-array-vec x))
-                  (n (ja-len x))
-                  (off (if (pair? rest) (jnum->exact (car rest)) 0))
-                  (cnt (if (pair? rest) (jnum->exact (cadr rest)) n))
-                  (ok? (and (fixnum? off) (fixnum? cnt)
-                            (fx>=? off 0) (fx>=? cnt 0) (fx<=? (fx+ off cnt) n))))
-             ;; String's checkBoundsOffCount: same exception and message as the
-             ;; byte[] slice above, before any character is read.
-             (unless ok?
-               (throw-jvm 'StringIndexOutOfBoundsException
-                          (string-append "Range [" (number->string off) ", " (number->string off)
-                                         " + " (number->string cnt) ") out of bounds for length "
-                                         (number->string n))))
-             (cond
-               ;; NOT substring: Chez's substring is ~2.2x slower than an
-               ;; explicit copy of the same bytes (measured on 8.1M characters,
-               ;; x20: whole 1301ms vs 589ms for string-copy, half 831ms vs
-               ;; 374ms for make-string + string-copy!). Since the backing is
-               ;; already a string, the whole-array case — which is what
-               ;; (String. ca) means — is exactly string-copy.
-               ((and ok? (string? v))
-                (if (and (fx=? off 0) (fx=? cnt (string-length v)))
-                    (string-copy v)
-                    (let ((out (make-string cnt)))
-                      (sa-string-copy-range! out 0 v off (fx+ off cnt))
-                      out)))
-               ;; the boxed backing, which may hold surrogate units: the
-               ;; region joiner pairs them (natives-array.ss, #1455)
-               ((and ok? (vector? v)) (char-array-region x off cnt))
-               (else
-                (let ((out (make-string cnt)))
-                  (let loop ((i 0))
-                    (if (fx=? i cnt) out
-                        (begin (string-set! out i (ja-ref x (fx+ off i)))
-                               (loop (fx+ i 1))))))))))
-          ;; new String(s) is a new object, never s itself (identical? tells them
-          ;; apart, and a WeakHashMap keyed by it must not be kept by a literal)
-          ((string? x) (string-copy x))
-          (else (jolt-str-render-one x))))
+  (let* ((p (bytes-slice-for-string n copy! whole (cdr rest)))
+         (bv (car p)))
+    (string-from-hibyte-bv bv 0 (bytevector-length bv) (car rest))))
+;; String(int[] codePoints, int offset, int count). The range check is the JDK's
+;; checkBoundsOffCount, then every element must be a code point (0..0x10FFFF) or
+;; it is IllegalArgumentException naming the value. A surrogate is a valid code
+;; point there; as in the other joiners, a high unit followed by a low one pairs
+;; into the code point and a lone unit is U+FFFD.
+(define (string-from-code-points a off cnt)
+  (let ((n (ja-len a)))
+    (unless (and (fixnum? off) (fixnum? cnt) (fx>=? off 0) (fx>=? cnt 0) (fx<=? (fx+ off cnt) n))
+      (throw-jvm 'StringIndexOutOfBoundsException
+                 (string-append "Range [" (number->string off) ", " (number->string off)
+                                " + " (number->string cnt) ") out of bounds for length "
+                                (number->string n))))
+    (let ((end (fx+ off cnt)))
+      (do ((i off (fx+ i 1))) ((fx=? i end))
+        (let ((c (ja-ref a i)))
+          (unless (and (>= c 0) (<= c #x10FFFF))
+            (throw-jvm 'IllegalArgumentException (number->string c)))))
+      (let loop ((i off) (acc '()))
+        (if (fx>=? i end)
+            (list->string (reverse acc))
+            (let ((c (ja-ref a i))
+                  (d (if (fx<? (fx+ i 1) end) (ja-ref a (fx+ i 1)) -1)))
+              (cond
+                ((and (<= #xD800 c #xDBFF) (<= #xDC00 d #xDFFF))
+                 (loop (fx+ i 2) (cons (integer->char (+ #x10000 (* (- c #xD800) #x400) (- d #xDC00))) acc)))
+                ((<= #xD800 c #xDFFF) (loop (fx+ i 1) (cons #\xFFFD acc)))
+                (else (loop (fx+ i 1) (cons (integer->char c) acc))))))))))
+(define (string-from-char-array x off cnt)
+  (let* ((v (jolt-array-vec x))
+         (n (ja-len x))
+         (ok? (and (fixnum? off) (fixnum? cnt)
+                   (fx>=? off 0) (fx>=? cnt 0) (fx<=? (fx+ off cnt) n))))
+    ;; String's checkBoundsOffCount: same exception and message as the
+    ;; byte[] slice above, before any character is read.
+    (unless ok?
+      (throw-jvm 'StringIndexOutOfBoundsException
+                 (string-append "Range [" (number->string off) ", " (number->string off)
+                                " + " (number->string cnt) ") out of bounds for length "
+                                (number->string n))))
+    (cond
+      ;; NOT substring: Chez's substring is ~2.2x slower than an
+      ;; explicit copy of the same bytes (measured on 8.1M characters,
+      ;; x20: whole 1301ms vs 589ms for string-copy, half 831ms vs
+      ;; 374ms for make-string + string-copy!). Since the backing is
+      ;; already a string, the whole-array case — which is what
+      ;; (String. ca) means — is exactly string-copy.
+      ((and ok? (string? v))
+       (if (and (fx=? off 0) (fx=? cnt (string-length v)))
+           (string-copy v)
+           (let ((out (make-string cnt)))
+             (sa-string-copy-range! out 0 v off (fx+ off cnt))
+             out)))
+      ;; the boxed backing, which may hold surrogate units: the
+      ;; region joiner pairs them (natives-array.ss, #1455)
+      ((and ok? (vector? v)) (char-array-region x off cnt))
+      (else
+       (let ((out (make-string cnt)))
+         (let loop ((i 0))
+           (if (fx=? i cnt) out
+               (begin (string-set! out i (ja-ref x (fx+ off i)))
+                      (loop (fx+ i 1))))))))))
+(define (jolt-new-string-rest x rest)
+  (cond ((jolt-nil? x) (throw-jvm 'NullPointerException "Cannot construct a String from null"))
+        ((and (string-hibyte-form? rest)
+              (or (bytevector? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))))
+         (if (bytevector? x)
+             (string-from-hibyte (bytevector-length x)
+                                 (lambda (off out len) (bytevector-copy! x off out 0 len))
+                                 (lambda () x) rest)
+             (string-from-hibyte (ja-len x)
+                                 (lambda (off out len) (ja-bytes->bv! x off out 0 len))
+                                 (lambda () (na-bytearray->bv x)) rest)))
+        ((bytevector? x)
+         (let ((p (bytes-slice-for-string (bytevector-length x)
+                                          (lambda (off out len) (bytevector-copy! x off out 0 len))
+                                          (lambda () x) rest)))
+           (decode-bytevector (car p) (cdr p))))
+        ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))
+         (let ((p (bytes-slice-for-string (ja-len x)
+                                          (lambda (off out len) (ja-bytes->bv! x off out 0 len))
+                                          (lambda () (na-bytearray->bv x)) rest)))
+           (decode-bytevector (car p) (cdr p))))
+        ((and (jolt-array? x) (eq? (jolt-array-kind x) 'char))
+         (string-from-char-array x
+                                 (if (pair? rest) (jnum->exact (car rest)) 0)
+                                 (if (pair? rest) (jnum->exact (cadr rest)) (ja-len x))))
+        ((and (jolt-array? x) (eq? (jolt-array-kind x) 'int))
+         (if (and (pair? rest) (pair? (cdr rest)) (null? (cddr rest)))
+             (string-from-code-points x (jnum->exact (car rest)) (jnum->exact (cadr rest)))
+             (throw-jvm 'IllegalArgumentException "No matching ctor found for class java.lang.String")))
+        ((string? x) (string-copy x))
+        (else (jolt-str-render-one x))))
+;; Fixed-arity case-lambda avoids rest-list allocation and `apply` on every
+;; (String. ...) call, and decodes byte[]/bytevector slices directly from the
+;; backing bytevector with no intermediate bytevector copy.
+(define jolt-new-string
+  (case-lambda
+    (() (make-string 0))
+    ((x)
+     (cond ((jolt-nil? x) (throw-jvm 'NullPointerException "Cannot construct a String from null"))
+           ((string? x) (string-copy x))
+           ((bytevector? x) (decode-utf8-bv-slice x 0 (bytevector-length x)))
+           ((jolt-array? x)
+            (let ((k (jolt-array-kind x)))
+              (cond ((eq? k 'byte)
+                     (let ((bv (bytes-source-whole x)))
+                       (decode-utf8-bv-slice bv 0 (bytevector-length bv))))
+                    ((eq? k 'char) (string-from-char-array x 0 (ja-len x)))
+                    ((eq? k 'int)
+                     (throw-jvm 'IllegalArgumentException "No matching ctor found for class java.lang.String"))
+                    (else (jolt-str-render-one x)))))
+           (else (jolt-str-render-one x))))
+    ((x a)
+     (cond ((jolt-nil? x) (throw-jvm 'NullPointerException "Cannot construct a String from null"))
+           ((or (bytevector? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)))
+            (let ((bv (bytes-source-whole x)))
+              (if (number? a)
+                  (string-from-hibyte-bv bv 0 (bytevector-length bv) a)
+                  (decode-bv-slice bv 0 (bytevector-length bv) a))))
+           (else (jolt-new-string-rest x (list a)))))
+    ((x a b)
+     (cond ((jolt-nil? x) (throw-jvm 'NullPointerException "Cannot construct a String from null"))
+           ((and (number? a) (number? b)
+                 (or (bytevector? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))))
+            (let-values (((bv off len) (bytes-source-slice x a b)))
+              (decode-utf8-bv-slice bv off len)))
+           ((and (jolt-array? x) (eq? (jolt-array-kind x) 'char))
+            (string-from-char-array x (jnum->exact a) (jnum->exact b)))
+           ((and (jolt-array? x) (eq? (jolt-array-kind x) 'int))
+            (string-from-code-points x (jnum->exact a) (jnum->exact b)))
+           (else (jolt-new-string-rest x (list a b)))))
+    ((x a b c)
+     (cond ((jolt-nil? x) (throw-jvm 'NullPointerException "Cannot construct a String from null"))
+           ((or (bytevector? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)))
+            (cond ((and (number? a) (number? b) (number? c))
+                   (let-values (((bv off len) (bytes-source-slice x b c)))
+                     (string-from-hibyte-bv bv off len a)))
+                  ((and (number? a) (number? b))
+                   (let-values (((bv off len) (bytes-source-slice x a b)))
+                     (decode-bv-slice bv off len c)))
+                  (else (jolt-new-string-rest x (list a b c)))))
+           (else (jolt-new-string-rest x (list a b c)))))
+    ((x . rest) (jolt-new-string-rest x rest))))
 ;; new String() is the empty string
-(register-class-ctor! "String" (case-lambda (() (make-string 0)) ((x . rest) (apply jolt-new-string x rest))))
+(register-class-ctor! "String" jolt-new-string)
 ;; (BigInteger. s) | (BigInteger. s radix) — parse a string in the given radix
 ;; (default 10). tools.reader's integer parser builds (BigInteger. digits radix).
 ;; (BigInteger. signum magnitude-bytes) is the other JVM constructor: an unsigned
@@ -2667,34 +2975,9 @@
 ;; clojure.lang.MapEntry/create — the static factory clojure.walk and kin use
 ;; when rebuilding map entries.
 (register-class-statics! "MapEntry" (list (cons "create" (lambda (k v) (make-map-entry k v)))))
-;; JVM exception ctors -> a typed host throwable carrying the canonical :jolt/class
-;; (so class / instance? / getMessage / ex-message reflect the real type) and the
-;; message. Supports (E. msg), (E. msg cause), (E. cause), and (E.), and the
-;; protected (E. msg cause enableSuppression writableStackTrace) a proxy calls:
-;; enableSuppression false makes addSuppressed record nothing.
-;; Derived from the ONE exception hierarchy in class-hierarchy.ss: every
+;; JVM exception ctors: make-exc-ctor (records-interop.ss, shared with Gambit),
+;; derived from the ONE exception hierarchy in class-hierarchy.ss: every
 ;; jch-isa? -> Throwable gets a ctor with no second list to maintain.
-(define (make-exc-ctor canonical)
-  (lambda args
-    (let* ((a0 (if (pair? args) (car args) jolt-nil))
-           (rest (if (pair? args) (cdr args) '()))
-           (cause (if (pair? rest) (car rest) jolt-nil)))
-      (cond
-        ;; (E. msg cause enableSuppression writableStackTrace)
-        ((and (pair? rest) (pair? (cdr rest)))
-         (let ((t (jolt-host-throwable canonical (if (or (string? a0) (jolt-nil? a0)) a0 (jolt-str-render-one a0)) cause)))
-           (when (and (pair? (cddr rest)) (null? (cdddr rest)) (not (jolt-truthy? (cadr rest))))
-             (throwable-disable-suppression! t))
-           t))
-        ((string? a0) (jolt-host-throwable canonical a0 cause))
-        ((jolt-nil? a0) (jolt-host-throwable canonical jolt-nil))
-        ;; (E. cause): a lone throwable arg is the cause, and the message is the
-        ;; cause's toString, as Throwable(Throwable) sets it on the JVM —
-        ;; (ExecutionException. (IllegalStateException. "bad")) has the message
-        ;; "java.lang.IllegalStateException: bad", not nil.
-        ((and (null? rest) (ex-info-map? a0))
-         (jolt-host-throwable canonical (jolt-str-render-one a0) a0))
-        (else (jolt-host-throwable canonical (jolt-str-render-one a0) cause))))))
 (let-values (((keys vals) (hashtable-entries jvm-class-parents)))
   (vector-for-each
     (lambda (canonical supers)
@@ -2779,7 +3062,7 @@
 ;; keeps a copy of them, as the JDK does. A ctor given only a cause takes the
 ;; cause's toString as its message. The detail vector is what
 ;; throwable-detail-accessors (records-interop.ss) reads: SQLState, vendor
-;; code, counts.
+;; code, counts; then the next exception setNextException chains on.
 (define (make-sql-exc-ctor canonical)
   (let ((batch? (jch-isa? canonical "java.sql.BatchUpdateException")))
     (lambda args
@@ -2808,7 +3091,8 @@
           (jolt-ex-info-record-error-offset-set! t
             (vector state code (if counts
                                    (make-jolt-array (ja-copy counts) (jolt-array-kind counts))
-                                   jolt-nil)))
+                                   jolt-nil)
+                    jolt-nil))
           t)))))
 ;; getUpdateCounts hands out a copy of the stored counts each call, and
 ;; getLargeUpdateCounts the same counts widened to a long[].
@@ -2817,6 +3101,15 @@
     (cond ((not (jolt-array? v)) v)
           ((string=? name "getLargeUpdateCounts") (make-jolt-array (ja-copy v) 'long))
           (else (make-jolt-array (ja-copy v) (jolt-array-kind v))))))
+;; The getters bean reads off a throwable. throwable-method is a dispatch over
+;; the receiver, so they are declared by class (host-static.ss
+;; register-bean-getters!): Throwable's own, ExceptionInfo's data, and each
+;; exception class's detail accessors from the table that already lists them.
+(register-bean-getters! "java.lang.Throwable"
+  '("getMessage" "getLocalizedMessage" "getCause" "getStackTrace" "getSuppressed"))
+(register-bean-getters! "clojure.lang.ExceptionInfo" '("getData"))
+(for-each (lambda (row) (register-bean-getters! (car row) (map car (cdr row))))
+          throwable-detail-accessors)
 (let-values (((keys vals) (hashtable-entries jvm-class-parents)))
   (vector-for-each
     (lambda (canonical supers)
@@ -2946,6 +3239,7 @@
 (define (b64-self-mime? self) (b64-state-ref self 2 #f))
 (define (->bytevector x)
   (cond ((bytevector? x) x)
+        ((jolt-nil? x) (throw-null-array "src"))
         ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)) (na-bytearray->bv x))
         ((string? x) (string->utf8 x))
         (else (string->utf8 (jolt-str-render-one x)))))
@@ -3469,13 +3763,19 @@
 ;; | false | nil); nil means "not my class, fall through". First non-nil wins.
 ;; user-instance-checks lives in records-interop.ss.
 (register-instance-check-user-arm!
+  ;; the type arg can be any value (an unbound class var's marker reaches here
+  ;; from pprint's write hook when the type failed to load): only a class NAME
+  ;; is the library seam's business, and only a value a library can model
+  ;; (records-interop.ss library-instance-exempt?)
   (lambda (type-sym val)
-    (let ((tname (symbol-t-name type-sym)))
-      (let loop ((fs user-instance-checks))
-        (if (null? fs)
-            'pass
-            (let ((r (seam-invoke2 (car fs) tname val)))
-              (if (jolt-nil? r) (loop (cdr fs)) (if (jolt-truthy? r) #t #f))))))))
+    (if (or (not (symbol-t? type-sym)) (library-instance-exempt? val))
+        'pass
+        (let ((tname (symbol-t-name type-sym)))
+          (let loop ((fs user-instance-checks))
+            (if (null? fs)
+                'pass
+                (let ((r (seam-invoke2 (car fs) tname val)))
+                  (if (jolt-nil? r) (loop (cdr fs)) (if (jolt-truthy? r) #t #f)))))))))
 ;; the bump retires every instance? answer cached while no library arm existed
 ;; (records-interop.ss jolt-instance-site) — the arm may claim any of them now
 (def-var! "clojure.core" "__register-instance-check!"
@@ -3550,9 +3850,13 @@
         (cond ((null? as) (prev obj))
               (((caar as) obj) ((cdar as) obj))
               (else (loop (cdr as))))))))
+;; The list ends in "Object", as every other value's tags do, so a protocol
+;; extended to Object reaches a value whose tags-fn doesn't name it.
 (define (jt-jolt-strs->list v)
   (let loop ((s (jolt-seq v)) (acc '()))
-    (if (jolt-nil? s) (reverse acc) (loop (jolt-seq (jolt-rest s)) (cons (jolt-first s) acc)))))
+    (if (jolt-nil? s)
+        (reverse (if (member "Object" acc) acc (cons "Object" acc)))
+        (loop (jolt-seq (jolt-rest s)) (cons (jolt-first s) acc)))))
 (def-var! "clojure.core" "__register-class!"
   (lambda (pred class-fn tags-fn)
     (let ((p (lambda (x) (jolt-truthy? (seam-invoke1 pred x)))))
@@ -3777,17 +4081,15 @@
   (apply host-new (if (jclass? cls) (jclass-name cls) (jolt-str-render-one cls)) args))
 ;; clojure.lang.Var / Symbol / Keyword statics — all four used to raise "No
 ;; dependency provides", and typedclojure gensyms every fresh type variable
-;; through Symbol/intern. Var.find is find-var plus the JVM's missing-namespace
-;; error (find-var answers nil for any missing cell); Var.intern is spelled out
+;; through Symbol/intern. Var.find is find-var, missing-namespace error
+;; included; Var.intern is spelled out
 ;; below, where it parts ways with clojure.core/intern. Symbol.intern / create are `symbol` (the first slash
 ;; splits the namespace); Keyword.intern is `keyword`; Keyword.find answers only
 ;; a keyword the intern table already holds, nil otherwise, as on the JVM.
 (register-class-statics! "clojure.lang.Var"
-  (list (cons "find" (lambda (sym)
-          (let ((sns (symbol-t-ns sym)))
-            (if (and (string? sns) (not (ns-lookup sns)))
-                (throw-jvm (quote IllegalArgumentException) (string-append "No such namespace: " sns))
-                (jolt-find-var sym)))))
+  (list (cons "getThreadBindingFrame" (lambda () (dyn-binding-stack)))
+        (cons "resetThreadBindingFrame" jolt-reset-thread-binding-frame!)
+        (cons "find" (lambda (sym) (jolt-find-var sym)))
         ;; Var.intern is NOT clojure.core/intern: the two-argument overload takes a
         ;; symbol and findOrCreates the namespace, where clojure.core/intern raises
         ;; on a missing one; and only the Namespace overload takes a root, so a
@@ -3804,12 +4106,10 @@
 (define (keyword-find . args)
   (let-values (((ns name)
                 (if (= (length args) 2)
-                    (values (let ((n (car args))) (if (jolt-nil? n) #f n)) (jolt-need-string (cadr args)))
+                    (values (let ((n (car args))) (if (jolt-nil? n) #f (jolt-need-string n))) (jolt-need-string (cadr args)))
                     (let ((s (jolt-symbol-new (car args))))   ; a symbol, or a string split at its first slash
                       (values (symbol-t-ns s) (symbol-t-name s))))))
-    (or (if ns
-            (hashtable-ref keyword-table (keyword-intern-key ns name) #f)
-            (hashtable-ref keyword-table-bare name #f))
+    (or (keyword-lookup ns name)
         jolt-nil)))
 (register-class-statics! "clojure.lang.Keyword"
   (list (cons "intern" (lambda args (apply jolt-keyword args)))
@@ -3861,7 +4161,11 @@
 ;;
 ;; asList is varargs: an Object[] is the list's array, and loose elements get a
 ;; fresh one, the looseness String/format already has.
+;; A lone nil is the null array the JVM's asList(T...) is handed, so it raises
+;; NullPointerException (it used to be a one-element list of nil).
 (define (arrays-as-list . args)
+  (when (and (pair? args) (null? (cdr args)) (jolt-nil? (car args)))
+    (throw-jvm 'NullPointerException "Cannot read the array length because \"array\" is null"))
   (let ((arr (if (and (= 1 (length args)) (jolt-array? (car args))
                       (na-ref-kind? (jolt-array-kind (car args))))
                  (car args)
@@ -3920,6 +4224,29 @@
 ;; typed reference array checks it against its component class once — the JVM
 ;; stores it slot by slot, so a refused value leaves every slot as it was, and an
 ;; empty range stores nothing and refuses nothing.
+;; The Reflector's paramArgTypeMatch for a primitive array's element parameter
+;; (fill's value, binarySearch's key), which no overload fits otherwise: a double
+;; takes a Double or a Float, a float only a Float, a long or an int a Long, a
+;; char a Character, a boolean a Boolean. A byte or a short takes only its own
+;; box on the JVM, which jolt cannot tell from a Long (one exact-integer type),
+;; so any integer passes there. A reference array takes any value; fill's store
+;; check refuses what its component class does.
+(define (arrays-elem-arg-ok? kind v)
+  (case kind
+    ((double) (or (flonum? v) (jfloat? v)))
+    ((float) (jfloat? v))
+    ((long int short byte)
+     (or (fixnum? v)
+         (and (number? v) (exact? v) (integer? v)
+              (<= -9223372036854775808 v 9223372036854775807))))
+    ((char) (char? v))
+    ((boolean) (boolean? v))
+    (else #t)))
+(define (arrays-elem-arg-check! a v member n)
+  (when (and (jolt-array? a) (not (arrays-elem-arg-ok? (jolt-array-kind a) v)))
+    (throw-jvm 'IllegalArgumentException
+               (string-append "No matching method " member " found taking "
+                              (number->string n) " args"))))
 (define (arrays-fill! a f t v)
   (let* ((kind (jolt-array-kind a)) (v (na-elem-of kind v)))
     (when (and (string? kind) (< f t)) (na-ref-store-check! a f kind v))
@@ -3932,8 +4259,192 @@
   (case-lambda
     ((a) (arrays-sort! a 0 #f jolt-compare))
     ((a cmp) (arrays-sort! a 0 #f cmp))
-    ((a from to) (arrays-sort! a from to jolt-compare))
-    ((a from to cmp) (arrays-sort! a from to cmp))))
+    ;; the range checked first, as Arrays.rangeCheck does
+    ((a from to) (arrays-range-check! a (jnum->exact from) (jnum->exact to) "a")
+                 (arrays-sort! a from to jolt-compare))
+    ((a from to cmp) (arrays-range-check! a (jnum->exact from) (jnum->exact to) "a")
+                     (arrays-sort! a from to cmp))))
+
+;; --- Arrays.compare / compareUnsigned / mismatch ----------------------------
+;; Each answers what the element type's own compare does at the first index the
+;; two ranges differ, then the length difference: Byte/Short/Character.compare
+;; are x - y, Integer/Long/Double.compare are -1, 0 or 1. A reference array's
+;; elements compare with compareTo, a null element before any other.
+;; Arrays.rangeCheck, as fill above throws it, after the NPE a null array gets.
+(define (arrays-null-array name)
+  (throw-jvm 'NullPointerException
+             (string-append "Cannot read the array length because \"" name "\" is null")))
+(define (arrays-range-check! a f t name)
+  (when (jolt-nil? a) (arrays-null-array name))
+  (cond ((> f t)
+         (throw-jvm 'IllegalArgumentException
+                    (string-append "fromIndex(" (number->string f)
+                                   ") > toIndex(" (number->string t) ")")))
+        ((< f 0) (arrays-range-throw f))
+        ((> t (ja-len a)) (arrays-range-throw t))))
+(define (arrays-sign n) (cond ((< n 0) -1) ((> n 0) 1) (else 0)))
+;; Double.compare: -0.0 before 0.0, NaN after everything and equal to itself.
+(define (arrays-fl-compare x y)
+  (cond ((fl<? x y) -1)
+        ((fl>? x y) 1)
+        ((eqv? x y) 0)
+        ((flnan? x) (if (flnan? y) 0 1))
+        ((flnan? y) -1)
+        ((eqv? x -0.0) -1)              ; x is -0.0, y is 0.0
+        (else 1)))
+(define (arrays-elem-compare kind x y unsigned?)
+  (case kind
+    ((byte) (if unsigned? (fx- (fxand x 255) (fxand y 255)) (fx- x y)))
+    ((short) (if unsigned? (fx- (fxand x #xFFFF) (fxand y #xFFFF)) (fx- x y)))
+    ((char) (fx- (char->integer x) (char->integer y)))
+    ((int) (arrays-sign (if unsigned? (- (logand x #xFFFFFFFF) (logand y #xFFFFFFFF)) (- x y))))
+    ((long) (arrays-sign (if unsigned?
+                             (- (logand x #xFFFFFFFFFFFFFFFF) (logand y #xFFFFFFFFFFFFFFFF))
+                             (- x y))))
+    ((boolean) (cond ((eq? x y) 0) (x 1) (else -1)))
+    ((double float) (arrays-fl-compare x y))
+    (else (cond ((eq? x y) 0)
+                ((jolt-nil? x) -1)
+                ((jolt-nil? y) 1)
+                (else (jnum->exact (jolt-compare x y)))))))
+;; The two ranges' elements are equal as mismatch reads them: a primitive by its
+;; bits (so NaN matches NaN and -0.0 does not match 0.0), a reference element by
+;; equals.
+(define (arrays-elem-same? kind x y)
+  (if (na-ref-kind? kind) (objects-equals? x y) (eqv? x y)))
+(define (arrays-backing a) (jolt-array-vec a))
+;; An element as its backing holds it: a float[] element stays a flonum, so the
+;; double compare reads it directly.
+(define (arrays-backing-ref v i)
+  (cond ((fxvector? v) (fxvector-ref v i))
+        ((vector? v) (vector-ref v i))
+        ((string? v) (string-ref v i))
+        ((bytevector? v) (bytevector-s8-ref v i))
+        (else (flvector-ref v i))))
+(define (arrays-compare-range a af at b bf bt unsigned?)
+  (let ((kind (jolt-array-kind a)) (va (arrays-backing a)) (vb (arrays-backing b))
+        (n (min (- at af) (- bt bf))))
+    (let loop ((i 0))
+      (if (= i n)
+          (- (- at af) (- bt bf))
+          (let ((c (arrays-elem-compare kind (arrays-backing-ref va (+ af i)) (arrays-backing-ref vb (+ bf i))
+                                        unsigned?)))
+            (if (eqv? c 0) (loop (+ i 1)) c))))))
+(define (arrays-mismatch-range a af at b bf bt)
+  (let ((kind (jolt-array-kind a)) (va (arrays-backing a)) (vb (arrays-backing b))
+        (la (- at af)) (lb (- bt bf)))
+    (let ((n (min la lb)))
+      (let loop ((i 0))
+        (cond ((= i n) (if (= la lb) -1 n))
+              ((arrays-elem-same? kind (arrays-backing-ref va (+ af i)) (arrays-backing-ref vb (+ bf i)))
+               (loop (+ i 1)))
+              (else i))))))
+;; The two-array forms accept null arrays (null before any array); the range
+;; forms do not.
+(define (arrays-compare-entry unsigned?)
+  (case-lambda
+    ((a b)
+     (cond ((eq? a b) 0)
+           ((jolt-nil? a) -1)
+           ((jolt-nil? b) 1)
+           (else (arrays-compare-range a 0 (ja-len a) b 0 (ja-len b) unsigned?))))
+    ((a af at b bf bt)
+     (let ((af (jnum->exact af)) (at (jnum->exact at)) (bf (jnum->exact bf)) (bt (jnum->exact bt)))
+       (arrays-range-check! a af at "a")
+       (arrays-range-check! b bf bt "b")
+       (arrays-compare-range a af at b bf bt unsigned?)))))
+;; compareUnsigned exists for the integral arrays only, as on the JVM.
+(define (arrays-unsigned-check! a)
+  (unless (or (jolt-nil? a) (memq (jolt-array-kind a) '(byte short int long)))
+    (throw-jvm 'IllegalArgumentException "No matching field or method: java.util.Arrays/compareUnsigned")))
+(define arrays-compare (arrays-compare-entry #f))
+(define arrays-compare-unsigned
+  (let ((f (arrays-compare-entry #t)))
+    (case-lambda
+      ((a b) (arrays-unsigned-check! a) (arrays-unsigned-check! b) (f a b))
+      ((a af at b bf bt) (arrays-unsigned-check! a) (arrays-unsigned-check! b) (f a af at b bf bt)))))
+(define arrays-mismatch
+  (case-lambda
+    ((a b)
+     (when (jolt-nil? a) (arrays-null-array "a"))
+     (when (jolt-nil? b) (arrays-null-array "b"))
+     (arrays-mismatch-range a 0 (ja-len a) b 0 (ja-len b)))
+    ((a af at b bf bt)
+     (let ((af (jnum->exact af)) (at (jnum->exact at)) (bf (jnum->exact bf)) (bt (jnum->exact bt)))
+       (arrays-range-check! a af at "a")
+       (arrays-range-check! b bf bt "b")
+       (arrays-mismatch-range a af at b bf bt)))))
+;; --- Arrays.toString / deepToString ----------------------------------------
+;; "[a, b]": the elements comma-separated, "null" for a nil array or element.
+(define (arrays-join-strings parts)
+  (string-append "[" (if (null? parts) ""
+                         (fold-left (lambda (acc s) (string-append acc ", " s))
+                                    (car parts) (cdr parts)))
+                 "]"))
+(define (arrays-to-string a)
+  (if (jolt-nil? a) "null"
+      (arrays-join-strings
+       (map (lambda (x) (if (jolt-nil? x) "null" (jolt-str-render-one x))) (ja->list a)))))
+;; deepToString descends into nested arrays: a reference array as deepToString,
+;; a primitive one as toString, and an array already being rendered (one that
+;; contains itself) as "[...]".
+(define (arrays-deep-to-string a)
+  (let walk ((a a) (seen '()))
+    (if (jolt-nil? a) "null"
+        (arrays-join-strings
+         (map (lambda (x)
+                (cond ((jolt-nil? x) "null")
+                      ((not (jolt-array? x)) (jolt-str-render-one x))
+                      ((not (na-ref-kind? (jolt-array-kind x))) (arrays-to-string x))
+                      ((memq x seen) "[...]")
+                      (else (walk x (cons a seen)))))
+              (ja->list a))))))
+
+;; --- Arrays.binarySearch ----------------------------------------------------
+;; The JDK's binarySearch0 over [from, to): the index of KEY, else -(insertion
+;; point + 1). A primitive array compares as its element type's compare does
+;; (a double by Double.compare's order, the key first narrowed to the element
+;; type as the overload's parameter is); a reference array by compareTo, or by
+;; the comparator given (nil is natural order).
+(define (arrays-binary-search a from to key cmp)
+  (let* ((kind (jolt-array-kind a))
+         (key (if (na-ref-kind? kind) key (na-elem-of kind key)))
+         ;; a primitive element read off the backing, as compare reads it (a
+         ;; float[] element stays the flonum the double order takes)
+         (ref (if (na-ref-kind? kind)
+                  (lambda (i) (ja-ref a i))
+                  (let ((v (arrays-backing a))) (lambda (i) (arrays-backing-ref v i)))))
+         (c (cond ((not (na-ref-kind? kind))
+                   (lambda (x) (arrays-elem-compare kind x key #f)))
+                  ((jolt-nil? cmp) (lambda (x) (jnum->exact (jolt-compare x key))))
+                  (else (let ((f (jolt-comparator->cmp cmp)))
+                          (lambda (x) (jnum->exact (f x key))))))))
+    (let loop ((low from) (high (- to 1)))
+      (if (> low high)
+          (- (+ low 1))
+          (let* ((mid (quotient (+ low high) 2)) (r (c (ref mid))))
+            (cond ((< r 0) (loop (+ mid 1) high))
+                  ((> r 0) (loop low (- mid 1)))
+                  (else mid)))))))
+(define arrays-binary-search-static
+  (case-lambda
+    ((a key)
+     (when (jolt-nil? a) (arrays-null-array "a"))
+     (arrays-elem-arg-check! a key "binarySearch" 2)
+     (arrays-binary-search a 0 (ja-len a) key jolt-nil))
+    ((a key cmp)
+     (when (jolt-nil? a) (arrays-null-array "a"))
+     (arrays-binary-search a 0 (ja-len a) key cmp))
+    ((a from to key)
+     (arrays-elem-arg-check! a key "binarySearch" 4)
+     (let ((f (jnum->exact from)) (t (jnum->exact to)))
+       (arrays-range-check! a f t "a")
+       (arrays-binary-search a f t key jolt-nil)))
+    ((a from to key cmp)
+     (let ((f (jnum->exact from)) (t (jnum->exact to)))
+       (arrays-range-check! a f t "a")
+       (arrays-binary-search a f t key cmp)))))
+
 (let ((arrays-statics
        (list
          (cons "equals" (lambda (a b)
@@ -3941,8 +4452,10 @@
                                 ((or (jolt-nil? a) (jolt-nil? b)) #f)
                                 (else (ja-equal? a b)))))
          (cons "fill" (case-lambda
-                        ((a v) (arrays-fill! a 0 (ja-len a) v))
+                        ((a v) (arrays-elem-arg-check! a v "fill" 2)
+                               (arrays-fill! a 0 (ja-len a) v))
                         ((a from to v)
+                         (arrays-elem-arg-check! a v "fill" 4)
                          (let ((f (jnum->exact from)) (t (jnum->exact to)))
                            (cond ((> f t)
                                   (throw-jvm 'IllegalArgumentException
@@ -3977,19 +4490,20 @@
                                    (sys-arraycopy a f out 0 (min len (- alen f)))
                                    out))))
          (cons "sort" arrays-sort)
+         (cons "compare" arrays-compare)
+         (cons "compareUnsigned" arrays-compare-unsigned)
+         (cons "mismatch" arrays-mismatch)
          (cons "deepEquals" (lambda (a b) (objects-deep-equals? a b)))
+         ;; Arrays.hashCode, every overload: 31*h + the element's hash from 1, the
+         ;; element hashed as its primitive's wrapper does (an int[] element is
+         ;; its value, a long[] one Long.hashCode), and 0 for a nil array.
+         (cons "hashCode" (lambda (a) (->num (arrays-hash-code a))))
          ;; Arrays.toString is "[a, b]" — comma-separated element toString, "null"
          ;; for a nil array. It used to print the elements as a jolt VECTOR, which
          ;; renders "[a b]" (no commas) and pr-quotes a string element.
-         (cons "toString" (lambda (a)
-                            (if (jolt-nil? a) "null"
-                                (let ((parts (map (lambda (x) (if (jolt-nil? x) "null" (jolt-str-render-one x)))
-                                                  (ja->list a))))
-                                  (string-append
-                                    "[" (if (null? parts) ""
-                                            (fold-left (lambda (acc s) (string-append acc ", " s))
-                                                       (car parts) (cdr parts)))
-                                    "]")))))
+         (cons "toString" arrays-to-string)
+         (cons "deepToString" arrays-deep-to-string)
+         (cons "binarySearch" arrays-binary-search-static)
          (cons "asList" arrays-as-list))))
   (register-class-statics! "Arrays" arrays-statics)
   (register-class-statics! "java.util.Arrays" arrays-statics))
@@ -4018,11 +4532,30 @@
 ;; 32-bit int arithmetic, nil hashing to 0.
 (define (objects-hash-of xs)
   (fold-left (lambda (h x) (i32 (+ (* 31 h) (jolt-java-hashcode x)))) 1 xs))
+(define (arrays-hash-code a)
+  (if (jolt-nil? a)
+      0
+      (let ((kind (jolt-array-kind a)) (n (ja-len a)))
+        (let loop ((i 0) (h 1))
+          (if (fx=? i n)
+              h
+              (let* ((x (ja-ref a i))
+                     (eh (case kind
+                           ((int short byte) (i32 (jnum->exact x)))
+                           ((char) (char->integer x))
+                           (else (jolt-java-hashcode x)))))
+                (loop (fx+ i 1) (i32 (+ (* 31 h) eh)))))))))
 ;; A Supplier argument: a reified Supplier's get, or a plain fn (as withInitial
 ;; takes above).
 (define (objects-supply f)
   (if (iface-method f "get" 1) (record-method-dispatch f "get" jolt-nil) (jolt-invoke f)))
 (define (objects-npe msg) (throw-jvm 'NullPointerException msg))
+;; Objects.checkIndex's answer, over integers already of the overload's width
+(define (objects-check-index i n)
+  (if (and (>= i 0) (< i n))
+      i
+      (throw-jvm 'IndexOutOfBoundsException
+                 (string-append "Index " (number->string i) " out of bounds for length " (number->string n)))))
 (let ((objects-statics
        (list
          (cons "equals" (lambda (a b) (objects-equals? a b)))
@@ -4063,14 +4596,13 @@
                                (if (jolt-nil? v) (objects-npe "supplier.get()") v))))))
          (cons "compare"
                (lambda (a b c) (if (eq? a b) 0 ((jolt-comparator-fn c) a b))))
-         (cons "checkIndex"
-               (lambda (i n)
-                 (let ((i (jnum->exact i)) (n (jnum->exact n)))
-                   (if (and (>= i 0) (< i n))
-                       (->num i)
-                       (throw-jvm 'IndexOutOfBoundsException
-                         (string-append "Index " (number->string i)
-                                        " out of bounds for length " (number->string n))))))))))
+         ;; checkIndex(int, int) and (long, long): a call the compiler resolves to
+         ;; the long one takes its own member (records-interop.ss); this one is the
+         ;; int overload, which the Reflector also picks for an untyped call (it is
+         ;; first in getMethods order), so a long wraps to its intValue
+         (cons "checkIndex" (lambda (i n) (objects-check-index (jvm-wrap (jnum->exact i) 32)
+                                                               (jvm-wrap (jnum->exact n) 32))))
+         (cons "checkIndex(long)" (lambda (i n) (objects-check-index (jnum->exact i) (jnum->exact n)))))))
   (register-class-statics! "Objects" objects-statics)
   (register-class-statics! "java.util.Objects" objects-statics))
 
@@ -4114,10 +4646,41 @@
         ;; uniquifier; jolt-random is already seeded per process and per thread, so
         ;; drawing the 48-bit seed from it gives distinct instances the same way.
         (let ((given (if (pair? args) (car args) (jolt-random 281474976710656))))
-          (make-jhost "random" (vector (random-init-seed given)))))))
+          ;; #(seed have-next-next-gaussian? next-next-gaussian)
+          (make-jhost "random" (vector (random-init-seed given) #f 0.0))))))
   '("Random" "java.util.Random"))
+;; Random.nextGaussian: the JDK's polar method, which draws a pair and caches the
+;; second for the next call; setSeed drops the cached one. A state written
+;; before the cache slots (one slot) gains them on first use.
+(define (random-gaussian-state self)
+  (let ((st (jhost-state self)))
+    (if (fx=? (vector-length st) 3)
+        st
+        (let ((nst (vector (vector-ref st 0) #f 0.0))) (jhost-state-set! self nst) nst))))
+(define (random-next-double st)
+  (* (+ (* (random-next 26 st) (expt 2 27)) (random-next 27 st)) (/ 1.0 (expt 2 53))))
 (register-host-methods! "random"
   (list
+    (cons "setSeed" (lambda (self seed)
+                      (let ((st (random-gaussian-state self)))
+                        (vector-set! st 0 (random-init-seed (jnum->exact seed)))
+                        (vector-set! st 1 #f)
+                        jolt-nil)))
+    (cons "nextGaussian"
+          (lambda (self)
+            (let ((st (random-gaussian-state self)))
+              (if (vector-ref st 1)
+                  (begin (vector-set! st 1 #f) (vector-ref st 2))
+                  (let loop ()
+                    (let* ((v1 (- (* 2.0 (random-next-double st)) 1.0))
+                           (v2 (- (* 2.0 (random-next-double st)) 1.0))
+                           (s (+ (* v1 v1) (* v2 v2))))
+                      (if (or (>= s 1.0) (= s 0.0))
+                          (loop)
+                          (let ((m (sqrt (/ (* -2.0 (log s)) s))))
+                            (vector-set! st 1 #t)
+                            (vector-set! st 2 (* v2 m))
+                            (* v1 m)))))))))
     ;; nextBytes draws one nextInt() per FOUR bytes, taking them low-to-high — it
     ;; does not draw 8 bits per byte, which consumed the LCG four times as fast and
     ;; produced a different stream from the JVM's for the same seed. Elements are
@@ -4330,6 +4893,142 @@
                                                 (* (+ (* d (- (* 0.5 b) ho)) ho) 2.0)))))
                                   (if (>= r b) (sr-next-down b) r))))))))
     (cons "nextBoolean" (lambda (self) (< (sr-next-int (jhost-state self)) 0)))))
+
+;; --- java.util.concurrent.ThreadLocalRandom ------------------------------------
+;; One shared instance, as on the JDK, whose draws come from the calling thread's
+;; own SplitMix64 state (the generator above), seeded on the thread's first draw.
+;; Bounded draws go through the same RandomSupport rejection sampling as
+;; SplittableRandom, in exact integers, so a nextLong range past 2^53 is drawn
+;; exactly. setSeed is UnsupportedOperationException, as on the JDK.
+;; The state lives in this thread's ThreadLocal table (tl-table, vreg slot 10)
+;; under a key of its own, NOT in a thread parameter: a forked thread inherits a
+;; parameter's value, so a thread started after its parent drew would share the
+;; parent's state vector and both would advance it unsynchronized.
+(define tlr-state-key (list 'tlr-state))
+(define (tlr-st)
+  (let ((tbl (tl-table)))
+    (or (hashtable-ref tbl tlr-state-key #f)
+        (let* ((s (jolt-random #x10000000000000000))
+               (st (vector (sr-u64 (sr-mix64 s)) (sr-mix-gamma (sr-u64 (+ s sr-golden))))))
+          (hashtable-set! tbl tlr-state-key st)
+          st))))
+(define tlr-instance (make-jhost "thread-local-random" #f))
+;; Math.nextDown for a float
+(define (tlr-float-next-down f)
+  (if (= f 0.0)
+      (- (expt 2.0 -149))
+      (let ((bv (make-bytevector 4)))
+        (bytevector-ieee-single-set! bv 0 f (endianness little))
+        (let ((bits (bytevector-s32-ref bv 0 (endianness little))))
+          (bytevector-s32-set! bv 0 (if (> f 0.0) (- bits 1) (+ bits 1)) (endianness little))
+          (bytevector-ieee-single-ref bv 0 (endianness little))))))
+(define (tlr-next-float st)
+  (* (bitwise-arithmetic-shift-right (bitwise-and (sr-next-int st) #xFFFFFFFF) 8) (expt 2.0 -24)))
+;; the polar method over the thread's doubles: one value per call
+(define (tlr-next-gaussian st)
+  (let loop ()
+    (let* ((v1 (- (* 2.0 (sr-next-double st)) 1.0))
+           (v2 (- (* 2.0 (sr-next-double st)) 1.0))
+           (s (+ (* v1 v1) (* v2 v2))))
+      (if (or (>= s 1.0) (= s 0.0))
+          (loop)
+          (* v1 (sqrt (/ (* -2.0 (log s)) s)))))))
+(define (tlr-stream kind draw args)
+  ;; ints/longs/doubles: () unlimited, (size), (origin bound), (size origin bound)
+  (let* ((cls (case kind
+                ((int) "java.util.stream.IntStream")
+                ((long) "java.util.stream.LongStream")
+                (else "java.util.stream.DoubleStream")))
+         (n (length args))
+         (size (and (odd? n) (sr-long-arg (car args))))
+         (range (cond ((= n 2) args) ((= n 3) (cdr args)) (else '()))))
+    (when (and size (< size 0))
+      (throw-jvm 'IllegalArgumentException "size must be non-negative"))
+    (unless (null? range)
+      ;; the range is checked when the stream is made, not on its first draw
+      (draw range))
+    (let ((s (host-static-call cls "generate" (lambda () (draw range)))))
+      (if size (record-method-dispatch s "limit" (list->cseq (list size))) s))))
+(define (tlr-next-int . a)
+  (let ((st (tlr-st)))
+    (cond ((null? a) (sr-next-int st))
+          ((null? (cdr a)) (let ((b (sr-int-arg (car a)))) (sr-check-bound b) (sr-bounded-int st 0 b)))
+          (else (let ((o (sr-int-arg (car a))) (b (sr-int-arg (cadr a))))
+                  (sr-check-range o b) (sr-bounded-int st o b))))))
+(define (tlr-next-long . a)
+  (let ((st (tlr-st)))
+    (cond ((null? a) (sr-next-long st))
+          ((null? (cdr a)) (let ((b (sr-long-arg (car a)))) (sr-check-bound b) (sr-bounded-long st 0 b)))
+          (else (let ((o (sr-long-arg (car a))) (b (sr-long-arg (cadr a))))
+                  (sr-check-range o b) (sr-bounded-long st o b))))))
+(define (tlr-next-double . a)
+  (let ((st (tlr-st)))
+    (cond
+      ((null? a) (sr-next-double st))
+      ((null? (cdr a))
+       (let ((b (inexact (car a))))
+         (unless (and (> b 0.0) (< b +inf.0))
+           (throw-jvm 'IllegalArgumentException "bound must be finite and positive"))
+         (let ((r (* (sr-next-double st) b))) (if (>= r b) (sr-next-down b) r))))
+      (else
+       (let ((o (inexact (car a))) (b (inexact (cadr a))))
+         (unless (and (finite? o) (finite? b) (< o b))
+           (throw-jvm 'IllegalArgumentException "bound must be greater than origin"))
+         (let* ((d (sr-next-double st))
+                (r (if (< (- b o) +inf.0)
+                       (+ (* d (- b o)) o)
+                       (let ((ho (* 0.5 o))) (* (+ (* d (- (* 0.5 b) ho)) ho) 2.0)))))
+           (if (>= r b) (sr-next-down b) r)))))))
+(register-class-statics! "java.util.concurrent.ThreadLocalRandom"
+  (list (cons "current" (lambda () tlr-instance))))
+(register-host-methods! "thread-local-random"
+  (list
+    (cons "nextInt" (lambda (self . a) (apply tlr-next-int a)))
+    (cons "nextLong" (lambda (self . a) (apply tlr-next-long a)))
+    (cons "nextDouble" (lambda (self . a) (apply tlr-next-double a)))
+    (cons "nextBoolean" (lambda (self) (< (sr-next-int (tlr-st)) 0)))
+    (cons "nextFloat"
+          (lambda (self . a)
+            (let ((st (tlr-st)))
+              (make-jfloat
+                (cond
+                  ((null? a) (tlr-next-float st))
+                  ((null? (cdr a))
+                   (let ((b (flsingle (inexact (jfloat-unbox (car a))))))
+                     (unless (and (> b 0.0) (< b +inf.0))
+                       (throw-jvm 'IllegalArgumentException "bound must be finite and positive"))
+                     (let ((r (flsingle (* (tlr-next-float st) b))))
+                       (if (>= r b) (tlr-float-next-down b) r))))
+                  (else
+                   (let ((o (flsingle (inexact (jfloat-unbox (car a)))))
+                         (b (flsingle (inexact (jfloat-unbox (cadr a))))))
+                     (unless (and (finite? o) (finite? b) (< o b))
+                       (throw-jvm 'IllegalArgumentException "bound must be greater than origin"))
+                     (let ((r (flsingle (+ (flsingle (* (tlr-next-float st) (flsingle (- b o)))) o))))
+                       (if (>= r b) (tlr-float-next-down b) r)))))))))
+    (cons "nextGaussian"
+          (lambda (self . a)
+            (let ((g (tlr-next-gaussian (tlr-st))))
+              (if (null? a)
+                  g
+                  (let ((mean (inexact (jfloat-unbox (car a)))) (sd (inexact (jfloat-unbox (cadr a)))))
+                    (when (< sd 0.0)
+                      (throw-jvm 'IllegalArgumentException "standard deviation must be non-negative"))
+                    (+ mean (* sd g)))))))
+    (cons "nextBytes"
+          (lambda (self ba)
+            (let ((n (ja-len ba)) (st (tlr-st)))
+              (let loop ((i 0))
+                (when (fx<? i n)
+                  (let inner ((rnd (sr-next-int st)) (k (min (fx- n i) 4)) (i i))
+                    (if (fx=? k 0) (loop i)
+                        (begin (ja-set! ba i (na-byte-of (bitwise-and rnd #xff)))
+                               (inner (bitwise-arithmetic-shift-right rnd 8) (fx- k 1) (fx+ i 1)))))))
+              jolt-nil)))
+    (cons "ints" (lambda (self . a) (tlr-stream 'int (lambda (r) (apply tlr-next-int r)) a)))
+    (cons "longs" (lambda (self . a) (tlr-stream 'long (lambda (r) (apply tlr-next-long r)) a)))
+    (cons "doubles" (lambda (self . a) (tlr-stream 'double (lambda (r) (apply tlr-next-double r)) a)))
+    (cons "setSeed" (lambda (self seed) (throw-jvm 'UnsupportedOperationException jolt-nil)))))
 
 ;; --- java.security.SecureRandom ----------------------------------------------
 ;; Every draw comes straight from the OS CSPRNG (jolt-random-bytes), so there is
@@ -4613,10 +5312,25 @@
 ;; them) were most of its cost for a vector.
 (define-syntax shim-nth-native?
   (syntax-rules () ((_ c) (or (pvec? c) (string? c) (cseq? c) (jolt-nil? c)))))
+;; An index outside a List is List.get's refusal, which names the index and
+;; length; the seq walk's own refusal is RT.nthFrom's bare one.
+(define (al-nth coll i)
+  (let* ((ls (al->list coll)) (n (length ls)))
+    (if (and (fixnum? i) (or (fx<? i 0) (fx>=? i n)))
+        (throw-jvm 'IndexOutOfBoundsException
+                   (string-append "Index " (number->string i) " out of bounds for length " (number->string n)))
+        (%shim-nth (list->cseq ls) i))))
+;; RT.nthFrom reads a List by index only when it is RandomAccess, so a
+;; LinkedList is refused with either arity, as an ArrayDeque or a set is.
 (set! jolt-nth
   (case-lambda
-    ((coll i) (if (shim-nth-native? coll) (%shim-nth coll i) (%shim-nth (shim-nth-target coll) i)))
-    ((coll i d) (if (shim-nth-native? coll) (%shim-nth coll i d) (%shim-nth (shim-nth-target coll) i d)))))
+    ((coll i) (cond ((shim-nth-native? coll) (%shim-nth coll i))
+                    ((al-family? coll)
+                     (if (al-linked? coll) (unsupported-on-type "nth" coll) (al-nth coll i)))
+                    (else (%shim-nth (shim-nth-target coll) i))))
+    ((coll i d) (cond ((shim-nth-native? coll) (%shim-nth coll i d))
+                      ((and (al-family? coll) (al-linked? coll)) (unsupported-on-type "nth" coll))
+                      (else (%shim-nth (shim-nth-target coll) i d))))))
 (def-var! "clojure.core" "nth" jolt-nth)
 
 ;; --- java.nio.charset ---------------------------------------------------------
@@ -4826,6 +5540,11 @@
   ;; segment, so fake.pkg.String answered java.lang.String's registration and
   ;; resolve handed back a token for a class that exists nowhere — the opposite
   ;; of the feature-detection answer this is here to give.
+  ;; a deftype/defrecord by any dotted spelling, a lowercase type name included
+  ;; (my_ns.t.exception-record): the case of the last segment says nothing there.
+  (cond
+   ((hc-deftype-dotted-tag nm) => jolt-class-for)
+   (else
   (and (hc-fq-class-name? nm)
        (let ((c (if (or (jch-known-exact? nm) (host-class-registered? nm))
                     nm
@@ -4833,7 +5552,7 @@
                     ;; (rf.def_two.R3), what a library builds from
                     ;; (namespace-munge *ns*) — the same class, one token
                     (jch-registered-name nm))))
-         (and c (jolt-class-for c)))))
+         (and c (jolt-class-for c)))))))
 (define (rsv-through v sym ns)
   (cond ((jolt-nil? v)
          (or (and (symbol-t? sym) (not (string? (symbol-t-ns sym)))

@@ -27,9 +27,10 @@
 ;; Sites resolve to Clojure fns and lines only when the profile is read, through
 ;; the same path error traces use (source-registry.ss srcreg-logical-frames).
 ;;
-;; What it cannot show: frames erased by tail calls, threads blocked in a wait
-;; (this is a CPU profile), and the difference between a leaf and its caller when
-;; the leaf makes no call the timer could be polled at.
+;; What it cannot show: frames erased by tail calls (code compiled under
+;; jolt.profile's :frames mode keeps them), threads blocked in a wait (this is a
+;; CPU profile), and the difference between a leaf and its caller when the leaf
+;; makes no call the timer could be polled at.
 
 (define jolt-sample-gen 0)            ; bumped by each start; a thread on an older one rejoins
 (define jolt-sample-interval 1000000) ; nanoseconds of thread CPU time between samples
@@ -61,7 +62,7 @@
 (define (sample-rec-sites r) (vector-ref r 4))
 
 ;; A stack is a vector of sites, innermost first. A site is #(id name
-;; source-pair), one per thread for each place a frame was seen stopped, so two
+;; source-pair code-weak-pair t0-weak-pair-or-#f), one per thread for each place a frame was seen stopped, so two
 ;; stacks are the same when their sites are the same objects, and the hash folds
 ;; the small fixnum ids.
 (define (sample-stack-hash v)
@@ -80,15 +81,36 @@
            (or (fx=? i n)
                (and (eq? (vector-ref a i) (vector-ref b i)) (loop (fx+ i 1))))))))
 
+;; A Tier-0 call-site helper's code (interp.ss, every one named "t0-sf…") is
+;; shared by every interpreted fn; the fn is the t0-frame-site record the frame
+;; keeps live, so such a frame's site is keyed by that record instead, and
+;; resolves through it (srcreg-t0-site-frames). The codes seen, so the name is
+;; read once per code.
+(define sample-t0-codes (make-weak-eq-hashtable))
+(define (sample-t0-code? code)
+  (let ((hit (hashtable-ref sample-t0-codes code 'unseen)))
+    (if (eq? hit 'unseen)
+        (let* ((nm (sa-code-name code))
+               (t0? (and nm (fx>=? (string-length nm) 5) (string=? (substring nm 0 5) "t0-sf"))))
+          (hashtable-set! sample-t0-codes code t0?)
+          t0?)
+        hit)))
 (define (sample-site! r code offset frame)
   (let* ((sites (sample-rec-sites r))
-         (by-off (hashtable-ref sites code '()))
+         (t0 (and (sample-t0-code? code) (let ((io (sa-frame-inspector frame))) (and io (srcreg-t0-site-of io)))))
+         (key (or t0 code))
+         (by-off (hashtable-ref sites key '()))
          (hit (assv offset by-off)))
     (if hit
         (cdr hit)
-        (let ((site (vector (vector-ref r 8) (sa-code-name code) (sa-frame-source-pair frame))))
+        ;; the code only weakly: the site is the value of SITES, a weak table
+        ;; keyed by that code, and a value holding its key strongly keeps the key,
+        ;; and every dead fn's code it reaches, for as long as the samples live.
+        ;; A Tier-0 record is held weakly for the same reason.
+        (let ((site (vector (vector-ref r 8) (sa-code-name code) (sa-frame-source-pair frame)
+                            (weak-cons code #f) (and t0 (weak-cons t0 #f)))))
           (vector-set! r 8 (fx+ 1 (vector-ref r 8)))
-          (hashtable-set! sites code (cons (cons offset site) by-off))
+          (hashtable-set! sites key (cons (cons offset site) by-off))
           site))))
 
 ;; The scheduler's own frames sit above the interrupted call: this client, and
@@ -124,7 +146,7 @@
                 (begin (vector-set! cell 0 (fx+ 1 (vector-ref cell 0)))
                        (vector-set! cell 1 (+ weight (vector-ref cell 1))))
                 (hashtable-set! (sample-rec-stacks r) key (vector 1 weight)))))))))
-(define sample-truncated-site (vector -1 "[truncated]" #f))
+(define sample-truncated-site (vector -1 "[truncated]" #f #f #f))
 
 ;; The next tick demand, from the demand PREV just spent, the CPU nanoseconds
 ;; SPENT doing it and the nanoseconds REMAINING to the next sample: ticks per
@@ -193,25 +215,44 @@
     (set! jolt-sample-stop-stats (sa-stats))))
 
 ;; --- reading ------------------------------------------------------------------
+;; The code a site was seen in, while it is alive; #f once collected (a core fn,
+;; the one case srcreg-logical-frames needs it for, never is).
+(define (sample-site-code site)
+  (let ((w (vector-ref site 3)))
+    (and (weak-pair? w)
+         (let ((c (car w))) (and (not (bwp-object? c)) c)))))
 ;; A site's frames as #(name file line def-line), innermost first: one site can
 ;; stand for several fns when code was inlined into it. #f where there is none.
 (define (sample-site-frames site cache)
   (or (hashtable-ref cache site #f)
       (let* ((nm (vector-ref site 1))
-             (fs (if (eq? site sample-truncated-site)
-                     (list (vector "[truncated]" #f #f #f))
-                     (map sample-frame-row
-                          (srcreg-logical-frames nm (lambda () (vector-ref site 2)))))))
+             (t0 (let ((w (vector-ref site 4)))
+                   (and (weak-pair? w) (not (bwp-object? (car w))) (car w))))
+             (fs (cond
+                   ((eq? site sample-truncated-site)
+                    (list (vector "[truncated]" #f #f #f)))
+                   (t0 (map sample-frame-row (srcreg-t0-site-frames t0)))
+                   (else
+                    (map sample-frame-row
+                         (srcreg-logical-frames nm (lambda () (vector-ref site 2))
+                                                (sample-site-code site)))))))
         (hashtable-set! cache site fs)
         fs)))
 (define (sample-frame-row f)
   (let ((r (srcreg-frame-rec f)) (line (srcreg-frame-line f)))
-    (if (vector? r)
-        (vector (string-append (vector-ref r 0) "/" (vector-ref r 1))
-                (and (string? (vector-ref r 2)) (vector-ref r 2))
-                (or line (vector-ref r 3))
-                (vector-ref r 3))
-        (vector (srcreg-display-name (srcreg-frame-nm f)) #f #f #f))))
+    (cond
+      ((vector? r)
+       (vector (string-append (vector-ref r 0) "/" (vector-ref r 1))
+               (and (string? (vector-ref r 2)) (vector-ref r 2))
+               (or line (vector-ref r 3))
+               (vector-ref r 3)))
+      ;; an anonymous fn in a registered def: ns/def/fn--n at the def's file
+      ((srcreg-anon-frame-info f)
+       => (lambda (a)
+            (vector (car a) (cadr a) (or (caddr a) (cadddr a)) (cadddr a))))
+      ;; anything else by its display name, which demangles an anonymous fn
+      ;; of a def nothing registered (clojure.core's) the same way
+      (else (vector (srcreg-display-name (srcreg-frame-nm f)) #f #f #f)))))
 
 ;; Every recorded stack as (thread count nanos frames), frames a list of
 ;; #(name file line def-line) ROOT FIRST.
@@ -265,9 +306,11 @@
 ;; does a built binary's launcher, which is why the report does not depend on
 ;; jolt.profile: a binary has it only when the app requires it. When it is there
 ;; its report is used; otherwise the fns tables are printed from here.
+;; sample-frames is the same sampling; the CLI also compiles the app under
+;; :frames for it, which a built binary, compiled already, cannot.
 (define (jolt-sample-init-from-env!)
   (let ((e (getenv "JOLT_PROFILE")))
-    (when (and (string? e) (string=? e "sample")
+    (when (and (string? e) (or (string=? e "sample") (string=? e "sample-frames"))
                (jolt-sample-start! jolt-sample-interval jolt-sample-depth))
       (jolt-add-runtime-shutdown-hook jolt-sample-report-at-exit))))
 

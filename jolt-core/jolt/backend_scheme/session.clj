@@ -11,7 +11,7 @@
             [jolt.host
              :refer [inline-enabled? var-dynamic? var-root-callable? var-linked?]]
             [jolt.passes.types :as types]
-            [jolt.backend-scheme.names :refer [chez-str-lit dl-fqn munge-name]]))
+            [jolt.backend-scheme.names :refer [chez-str-lit dl-fqn munge-name target-prims]]))
 
 ;; The current compilation-unit context (jolt.passes.types unit). ALL emit-session
 ;; state — the mode flags, the direct-link name registries, the record-ctor shape
@@ -64,17 +64,10 @@
 ;; runtime eval path turns it on for user code, where it's the big win.
 (defn var-cache? [] @(:var-cache? (cur)))
 
-;; TARGET PRIMITIVES. The back end emits a small set of Chez-only spellings
-;; directly — the #3% unsafe variants of runtime ops (vector-ref, fx=, the
-;; flonum arithmetic ops) that the PIC inline-cache probe and the proven-
-;; :double/:long emit sites rely on. A target port swaps THIS table, never the
-;; emitter: each key is a MEANING, and all seven emission sites derive their
-;; spelling from :unsafe-prefix + the safe op name (one mechanism, no per-site
-;; strings). A target without unsafe variants maps :unsafe-prefix to "" — every
-;; derived spelling degrades to the checked op, safe-and-slower, never wrong.
+;; The emission target, and its unsafe-op prefix from the per-target table
+;; (names.clj target-prims, where a port adds its entry): all seven emission
+;; sites that write a #3% unsafe variant derive it from here + the safe op name.
 (defn target [] @(:target (cur)))
-(def ^:private target-prims
-  {:chez {:unsafe-prefix "#3%"}})
 (defn unsafe-prefix [] (get-in target-prims [(target) :unsafe-prefix]))
 
 ;; contagion clone sites (jolt devirt-gated fl* contagion for :num fields): a set of
@@ -151,9 +144,39 @@
     (when (and (seq ch) (every? (fn [e] (marker-safe-fqn? (nth e 0))) ch))
       (apply str (map (fn [e] (str "@" (nth e 0) "@" (nth e 1))) ch)))))
 
+;; Relative lines. A form compiled on the runtime load path emits its own
+;; lines relative to the line it starts on, *unit-line-base* (compile-eval.ss
+;; supplies it with the form; nil everywhere else: builds, the seed, Gambit), so
+;; the same form emits the same text wherever it sits and the per-form compile
+;; cache (loader.ss) still serves it after an edit above it moved it. A line
+;; value stays an integer literal, the offset plus line-rel-flag, and whatever
+;; reads it adds back the base the load binds as the unit runs
+;; (values.ss jolt-unit-line); so it is relative only where its reader runs
+;; during that load (hoist.clj line-text). A trace's line is a lowercase
+;; #|l<k>|# marker, which the marker table resolves against the base the unit
+;; registered with (source-registry.ss).
+(def ^:dynamic *unit-line-base* nil)
+;; true while emit-top-form is on the stack: a compile that starts then is
+;; nested in another form's emit, and takes fresh emit state
+;; (jolt.backend-scheme with-fresh-emit-state).
+(def ^:dynamic *in-emit?* false)
+(def line-rel-flag 1099511627776)
+;; true inside a fn body: code there runs when the fn is called, after the load
+;; that supplied the base
+(def ^:dynamic *in-fn?* false)
+;; true while the def whose call sites *callsites* collects registers them as it
+;; loads: its site constants' lines may then be relative. *site-bases* collects
+;; the site names that have one, and the def registers each name's base as it
+;; loads (trace-callsite-reg), which a throw's snapshot resolves them against
+;; (rt.ss jolt-site-snapshot).
+(def ^:dynamic *callsites-at-load?* false)
+(def ^:dynamic *site-bases* nil)
+(defn marker-head [l]
+  (if-let [b *unit-line-base*] (str "l" (- l b)) (str "L" l)))
+
 (defn with-site [node s]
   (if-let [l (and (trace-frames?) (node-line node))]
-    (str "#|L" l (or (inline-chain-suffix node) "") "|# " s)
+    (str "#|" (marker-head l) (or (inline-chain-suffix node) "") "|# " s)
     s))
 
 ;; Source-map registration for a fn def: one hashtable insert at definition time,
@@ -164,6 +187,19 @@
 ;; baking this machine's paths into prelude.ss would break the byte-fixpoint
 ;; everywhere else.
 (defn source-reg? [] @(:source-reg? (cur)))
+;; Deferred compilation of top-level fn defs. Most fns a cold load compiles are
+;; never called in that run, yet each one costs Chez a full compile as it loads.
+;; With this on, a top-level def whose init is a fn literal wraps that init in
+;; (jolt-deferrable-fn MASK VFIXED INIT): an identity macro (rt.ss) wherever the
+;; text is compiled as a file, and to the runtime's in-process eval a mark that
+;; INIT may be compiled on its first call instead (rt.ss jolt-eval-top-form).
+;; On for runtime eval (compile-eval.ss). Off for the seed mint (emit-image.ss)
+;; and for `jolt build`, whose fresh unit starts with it off. See lambda.clj emit-def-fn-init.
+(defn defer-fns? [] @(:defer-fns? (cur)))
+;; The node emit-top-form is emitting, so a def can tell it is the ROOT of its
+;; top-level form — nothing lexical encloses it — rather than one nested in a
+;; let or a fn body. Only a root def's init can be deferred (defer-fns?).
+(def ^:dynamic *top-level-node* nil)
 ;; Debug locals (jolt.profile/instrument! :debug, #1464). Code compiled while it
 ;; is on keeps every fn's params and let-locals visible to its frame, so
 ;; jolt.debug/frames can read them off a throwable's captured continuation. Chez
@@ -179,6 +215,13 @@
 ;; jump (emit-recur). So debug-compiled code loses tail calls except recur, as on
 ;; the JVM. Off, nothing here emits a byte, so the seed mint is unchanged.
 (defn debug-locals? [] (boolean (some-> (:debug-locals? (cur)) deref)))
+;; Kept frames (jolt.profile/instrument! :frames, #2122): the tail-leaf half of
+;; debug locals and nothing else. Every tail leaf in a fn body is emitted
+;; non-tail and followed by (keep-live #f), which cp0 leaves in place, so the
+;; fn's frame is on the stack while its last call runs and a stack sampler sees
+;; the caller. No scope records, and recur stays a jump, so a loop runs at its
+;; usual speed. Off, nothing emits a byte.
+(defn keep-frames? [] (boolean (some-> (:keep-frames? (cur)) deref)))
 (def ^:dynamic *dbg-scope* nil)
 ;; The analyzer's own locals (gen-name: _r$<prefix><n>, a raw catch value, a
 ;; destructured arg) are not the program's, so no scope record names them, and
@@ -199,6 +242,15 @@
 ;; this fn yet while it compiles (unbound, or the previous definition), so a
 ;; call to it from its body is checked against the arities it declares.
 (def ^:dynamic *dl-self* nil)
+;; While a defn's fn emits: {:ns :name :proc :me :used :arities}, the var it is
+;; the root of, the Scheme name its letrec binds it under, and :me, a variable
+;; bound beside it holding what the var's root is while it still holds this fn
+;; (the fn, or the stand-in or arity wrapper around it), learned on the first
+;; call. A call through that var compares the root with :me and calls :proc
+;; directly when they agree, so self-recursion keeps a direct call and still
+;; sees with-redefs, alter-var-root and a re-def. :used says a call did.
+;; Nil for a ^:dynamic defn, whose self-call reads the var as any call does.
+(def ^:dynamic *defn-self* nil)
 (defn direct-linkable? [ns nm]
   (and (direct-link?) (contains? @(:direct-link-defined (cur)) (dl-fqn ns nm))
        ;; A form the runtime spine compiles direct-linked (the unit flag is off)
@@ -234,6 +286,10 @@
 ;; carries: ns/name for a def's direct init, the registry label for a nested
 ;; literal), so a call site inside it records the same name the frame reports.
 (def ^:dynamic *recur-target* nil)
+;; Lexical sentinel-catch targets (jolt.backend-scheme.sentinel): maps
+;; [:var ns name] or [:local name] -> {:k scheme-cont :catch-class class-or-nil}.
+;; Cleared on entering a fn boundary (lambda.clj) or an opaque catch block.
+(def ^:dynamic *sentinel-catches* {})
 (def ^:dynamic *known-procs* {})
 ;; munged local name -> the Scheme name holding its backing flvector, for the
 ;; ^doubles PARAMS of the arities being emitted. emit-arity-clause binds one per
@@ -251,6 +307,19 @@
 ;; emit-deftype-slot-read). Only set for an arity no binder in which shadows the
 ;; param, so the name means the receiver everywhere the body reaches.
 (def ^:dynamic *self-recs* {})
+;; The hot-site specializer's OWNER (#1861): the registry name of the
+;; top-level fn literal whose protocol call sites are being emitted. A site
+;; carrying a :psite path (jolt.passes.specialize) under an owner counts its
+;; record-receiver calls and samples what they call (specialize.ss), keyed by
+;; [owner path], and the specializer recompiles the owner from its registered
+;; source. nil outside any fn; :none inside one no specialization can replace
+;; (a def's own init, a closure, a literal nested in either).
+(def ^:dynamic *psite-owner* nil)
+;; Locals a specialized site's guard proved to be a record of one exact type
+;; (jolt.passes.specialize, backend emit-specialized-then): munged name ->
+;; {:fields [field keys in slot order] :dbl [^double flags] or nil}. A field read
+;; or write the layout puts where the deftype macro put it is a bare slot access.
+(def ^:dynamic *proven-recs* {})
 ;; When set (in the :def emit path), the def's direct named init is emitted with
 ;; a qualified letrec binding (ns/name) so Chez reports a unique per-var frame
 ;; name — no collisions across namespaces — and that name is what the source
@@ -358,17 +427,24 @@
 ;; and `jolt build` emit with tracing off, so they stay byte-identical. Entries
 ;; sorted for deterministic output; "last call emitted on a line wins" (a tail
 ;; call is emitted after its operands, so its callee wins a shared line).
-(defn trace-callsite-reg []
-  (if (and (trace-frames?) *callsites* (seq @*callsites*))
-    (str/join ""
-      (for [[site sites] (sort-by key @*callsites*)
-            [line callees] (sort-by key sites)
-            [callee tail?] (sort-by (fn [e] (nth e 0)) callees)]
-        (str " (jolt-register-callsite! " (chez-str-lit site) " " line " "
-             (chez-str-lit callee) " " (if tail? "#t" "#f") ")")))
-    ""))
+;; RENDER-LINE renders a line as emitted text (hoist.clj line-text).
+(defn trace-callsite-reg [render-line]
+  (str
+   (if (and (trace-frames?) *callsites* (seq @*callsites*))
+     (str/join ""
+       (for [[site sites] (sort-by key @*callsites*)
+             [line callees] (sort-by key sites)
+             [callee tail?] (sort-by (fn [e] (nth e 0)) callees)]
+         (str " (jolt-register-callsite! " (chez-str-lit site) " " (render-line line) " "
+              (chez-str-lit callee) " " (if tail? "#t" "#f") ")")))
+     "")
+   (if (and (trace-frames?) *site-bases* (seq @*site-bases*))
+     (str/join "" (map (fn [q] (str " (jolt-register-site-base! " (chez-str-lit q) ")"))
+                       (sort @*site-bases*)))
+     "")))
 
-(defn fresh-label [prefix] (str prefix (swap! (:gensym-counter (cur)) inc)))
+(defn fresh-label [prefix]
+  (str prefix (or (jolt.host/name-frame-next! 6) (swap! (:gensym-counter (cur)) inc))))
 ;; The source names a letrec* group is CURRENTLY initialising (letfn, and the
 ;; state-machine loops core.async's CPS transform builds out of it). A literal in
 ;; one of those inits may reference a sibling — or itself — and letrec* makes

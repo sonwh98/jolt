@@ -140,8 +140,17 @@
 ;; equals). get / keyword lookup: MISS (record is NOT ILookup).
 ;; error-offset stores ParseException.getErrorOffset (0 when not set).
 (define-record-type jolt-ex-info-record
-  (fields class-name message cause data (mutable error-offset))
-  (nongenerative jolt-ex-info-record-v1))
+  (fields class-name message (mutable cause) data (mutable error-offset))
+  (nongenerative jolt-ex-info-record-v2))
+;; A throwable whose cause is set to nil (a constructor given nil, or
+;; initCause(nil)): the JVM tells it from no cause at all (initCause then
+;; refuses). The cause field stays nil, so every reader of the cause is
+;; unchanged, and this keyword marks the record's error-offset slot instead,
+;; which only a ParseException's int or a detail vector otherwise holds
+;; (records-interop.ss throwable-field-cause). A keyword travels in an image as
+;; itself.
+(define jolt-cause-given-nil (keyword "jolt" "cause-given-nil"))
+(define jolt-ex-info-class-name "clojure.lang.ExceptionInfo")
 
 ;; --- exceptions --------------------------------------------------------------
 ;; throw raises a Chez condition WRAPPING the jolt value; catch (emitted as
@@ -240,6 +249,11 @@
           (jolt-truthy? (jolt-var-get pr-readably-cell)))
         (jolt-truthy? o))))
 (define (jolt-trace-enable!) (set! jolt-trace-on? #t))
+;; compile-eval.ss runs every form it evaluates through this. On Chez it puts
+;; off compiling a marked fn def until its first call and interprets what holds
+;; no lambda and no loop (rt.ss); the emitter marks nothing for a :gambit target, so here
+;; every form is evaluated as it is.
+(define (jolt-eval-top-form form) (eval form (interaction-environment)))
 
 ;; TAIL call emissions store their static ('ns/fn' . line) pair here right
 ;; before the call (sited-tail-call / the :throw case), and a non-tail call puts
@@ -247,6 +261,9 @@
 ;; tail call whose chain is still running. Consumers read the THROW-TIME snapshot
 ;; (jolt-throw-sitep), and the reporter still validates it against the callsite
 ;; table before splicing: code compiled untraced (the seed) restores nothing.
+;; A procedure here, where rt.ss has syntax: code the Gambit boot evals at run
+;; time cannot see the unit's macros (eval-fns.ss), and the emitter writes this
+;; call into every traced tail site.
 (define (jolt-site! p) (set-virtual-register! jolt-vreg-site p))
 ;; A non-tail call moves the slot's pair to jolt-vreg-outer-site and clears the
 ;; slot while it runs (backend_scheme site-restore); a throw keeps the slot's
@@ -334,6 +351,20 @@
     (unless (hashtable-ref seen k #f)
       (hashtable-set! seen k #t)
       (hashtable-set! tbl key (cons entry (hashtable-ref tbl key '()))))))
+;; One copy of each name a load-time registry keeps. A name arrives as a
+;; constant of the code registering it, and a fasl shares constants only within
+;; a top-level form, so every form calling clojure.core/str brought its own
+;; "clojure.core/str", every fn literal in malli.core its own "malli.core", and
+;; the registries kept them all: thousands of copies of the common names after a
+;; large app loads. A registry stores (jolt-shared-string s) instead, the first
+;; copy of S it was given. Names only: the table keeps every string it is
+;; handed for good.
+(define jolt-shared-strings (make-hashtable string-hash string=?))
+(define jolt-shared-strings-mu (make-mutex))
+(define (jolt-shared-string s)
+  (jolt-with-mutex jolt-shared-strings-mu
+    (or (hashtable-ref jolt-shared-strings s #f)
+        (begin (hashtable-set! jolt-shared-strings s s) s))))
 ;; A TAIL call whose callee is dynamic (a fn value, a keyword, a collection) has
 ;; no callee to name, so the emitter registers it as "?" and it lands only here:
 ;; fqn -> (line …). Nothing walks through it. It answers one question, whether a
@@ -341,7 +372,10 @@
 ;; (source-registry jolt-site-exited?), which a dynamic tail call answers the
 ;; same way a static one does.
 (define jolt-dynamic-tail-lines (make-hashtable string-hash string=?))
-(define (jolt-register-callsite! fqn line callee tail?)
+(define (jolt-register-callsite! fqn0 line0 callee0 tail?)
+  (define line (jolt-unit-line line0))
+  (define fqn (jolt-shared-string fqn0))
+  (define callee (jolt-shared-string callee0))
   (if (string=? callee "?")
       (jolt-table-add! jolt-dynamic-tail-lines fqn line)
       (begin
@@ -450,7 +484,7 @@
 ;; ex-data is nil.
 (define (jolt-ex-info msg data . more)
   (jolt-capture-throwable!
-    (make-jolt-ex-info-record "clojure.lang.ExceptionInfo" msg
+    (make-jolt-ex-info-record jolt-ex-info-class-name msg
                               (if (null? more) jolt-nil (car more))
                               (if (jolt-nil? data) empty-pmap data) 0)))
 ;; A host-constructed throwable (RuntimeException. etc.): a jolt-ex-info-record
@@ -458,6 +492,11 @@
 ;; ex-message all reflect the real type.
 ;; java.text.ParseException carries an int error offset (getErrorOffset). Stored
 ;; in the record's error-offset field.
+;; ...and one constructed with a nil cause GIVEN, marked as set
+;; (jolt-cause-given-nil) in the one allocation.
+(define (jolt-host-throwable/nil-cause class-name msg)
+  (jolt-capture-throwable!
+    (make-jolt-ex-info-record class-name msg jolt-nil jolt-nil jolt-cause-given-nil)))
 (define (jolt-host-throwable class-name msg . more)
   (jolt-capture-throwable!
     (make-jolt-ex-info-record class-name msg
@@ -500,6 +539,13 @@
       (else (jvm-throwable-fqn-fallback sym)))))
 (define (throw-jvm type msg)
   (jolt-throw (jolt-host-throwable (jvm-throwable-fqn type) msg)))
+;; A nil where a JDK method takes an array buffer (byte[], char[]): the
+;; NullPointerException its first read of the length raises, NAME being the
+;; JDK's parameter name. One seam for every buffer converter, so none of them
+;; renders nil as an empty buffer or reports it as the wrong type.
+(define (throw-null-array name)
+  (throw-jvm 'NullPointerException
+             (string-append "Cannot read the array length because \"" name "\" is null")))
 
 ;; --- host interop ------------------------------------------------------------
 ;; (.method target arg*) with method in backend supported-host-methods
@@ -541,6 +587,11 @@
   (fields ns name (mutable root) (mutable defined?) (mutable meta) (mutable macro?)
           (mutable dyn-bound?) (mutable dynamic?))
   (nongenerative var-cell-v5))
+(jolt-var-value-install! var-cell?
+                         (lambda (a b) (and (string=? (var-cell-ns a) (var-cell-ns b))
+                                            (string=? (var-cell-name a) (var-cell-name b))))
+                         (make-var-cell "jolt.probe" "a" #f #f #f #f #f #f)
+                         (make-var-cell "jolt.probe" "b" #f #f #f #f #f #f))
 (define var-table (make-hashtable string-hash string=?))
 ;; The whole-table snapshots host-contract.ss's completion scan reads (mirrors
 ;; host/chez/rt.ss: a locked copy, iterated by the caller outside the lock).
@@ -559,6 +610,9 @@
                   b))))
     (hashtable-set! b (var-cell-name c) c)))
 (define (ns-cells-list ns)
+  ;; a namespace whose code loads on demand has no bucket until it does: load
+  ;; it first (var-table-miss-hook, below; no lock held here)
+  (when var-table-miss-hook (var-table-miss-hook ns #f))
   (jolt-with-mutex var-table-mu
     (let ((b (hashtable-ref ns-cells-index ns #f)))
       (if b (vector->list (hashtable-values b)) '()))))
@@ -572,9 +626,27 @@
 (define (var-table-entries)
   (jolt-with-mutex var-table-mu
     (let-values (((ks vs) (hashtable-entries var-table))) (cons ks vs))))
+;; The miss hook mirrors host/chez/rt.ss: lazy namespace units and lazy host
+;; files set it. Gambit registers neither, so it stays #f.
+(define var-table-miss-hook #f)
+;; F: (ns "ns/name") -> true when it loaded something, so the miss looks again;
+;; (ns #f) is a listing of NS (ns-cells-list), which wants every var there.
+;; Hooks chain, newest first: a miss stops at the first that loads, a listing
+;; asks them all.
+(define (add-var-table-miss-hook! f)
+  (let ((prev var-table-miss-hook))
+    (set! var-table-miss-hook
+          (if prev
+              (lambda (ns k) (if k (or (f ns k) (prev ns k)) (begin (f ns k) (prev ns k))))
+              f))))
+(define (var-table-miss! ns k)
+  (and var-table-miss-hook
+       (var-table-miss-hook ns k)
+       (hashtable-ref var-table k #f)))
 (define (jolt-var ns name)
   (let ((k (string-append ns "/" name)))
     (or (hashtable-ref var-table k #f)
+        (var-table-miss! ns k)
         (jolt-with-mutex var-table-mu
           (or (hashtable-ref var-table k #f)
               (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f)))
@@ -583,7 +655,10 @@
                 c))))))
 ;; non-creating lookup (resolve / find-var / ns-unmap): #f when absent, so a
 ;; probe never interns an empty cell.
-(define (var-cell-lookup ns name) (hashtable-ref var-table (string-append ns "/" name) #f))
+(define (var-cell-lookup ns name)
+  (let ((k (string-append ns "/" name)))
+    (or (hashtable-ref var-table k #f)
+        (var-table-miss! ns k))))
 (define (var-deref ns name) (var-cell-root (jolt-var ns name)))
 ;; def-var! / declare-var! return the VAR CELL, not the value — Clojure's `def`
 ;; evaluates to #'ns/name (a first-class var), so (var? (def x 1)) is true and
@@ -644,11 +719,35 @@
 ;; the root-write hook host-contract.ss installs (chez rt.ss var-root-write-hook)
 (define var-root-write-hook #f)
 (define (set-var-root-write-hook! f) (set! var-root-write-hook f))
+;; chez rt.ss jolt-resolve-epoch: ns.ss bumps it; only the Chez specializer reads it
+(define jolt-resolve-epoch 0)
+(define (jolt-resolve-epoch-bump!) (set! jolt-resolve-epoch (fx+ jolt-resolve-epoch 1)))
+;; chez rt.ss's per-namespace part: a refer or unmap moves only its namespace's
+;; box; host-contract.ss's resolution cache keys on the sum
+(define jolt-ns-epochs (make-hashtable string-hash string=?))
+(define jolt-ns-epochs-mu (make-mutex))
+(define (jolt-ns-epoch-box ns)
+  (or (hashtable-ref jolt-ns-epochs ns #f)
+      (jolt-with-mutex jolt-ns-epochs-mu
+        (or (hashtable-ref jolt-ns-epochs ns #f)
+            (let ((b (box 0)))
+              (hashtable-set! jolt-ns-epochs ns b)
+              b)))))
+(define (jolt-ns-resolve-bump! ns)
+  (if (string? ns)
+      (let ((b (jolt-ns-epoch-box ns)))
+        (jolt-with-mutex jolt-ns-epochs-mu (set-box! b (fx+ (unbox b) 1))))
+      (jolt-resolve-epoch-bump!)))
+(define (jolt-resolve-epoch-in ns)
+  (if (string? ns)
+      (fx+ jolt-resolve-epoch (unbox (jolt-ns-epoch-box ns)))
+      jolt-resolve-epoch))
 (define (var-root-set! c v)
   (if var-root-write-hook (var-root-write-hook c))
   (var-cell-root-set! c v)
   (let ((l (hashtable-ref var-linked-tbl c #f)))
-    (when l ((cdr l) v))))
+    ;; a #f setter is a Chez build's top-level binding (rt.ss); none arrives here
+    (when (and l (cdr l)) ((cdr l) v))))
 (define (var-linked-symbol c)
   (let ((l (hashtable-ref var-linked-tbl c #f)))
     (and l (car l))))
@@ -711,14 +810,35 @@
 (define jolt-kw-var-ns (keyword #f "ns"))
 (define jolt-kw-var-name (keyword #f "name"))
 (define jolt-kw-var-macro (keyword #f "macro"))
-(define (def-var-with-meta! ns name v m)
+;; A def's :line under a unit base is relative (values.ss jolt-unit-line),
+;; resolved here as the def loads.
+(define jolt-meta-kw-line (keyword #f "line"))
+(define (jolt-meta-unit-line m)
+  (if (and (jolt-unit-line-base) (pmap? m))
+      (let ((l (jolt-get m jolt-meta-kw-line jolt-nil)))
+        (if (jolt-unit-line-rel? l) (jolt-assoc1 m jolt-meta-kw-line (jolt-unit-line l)) m))
+      m))
+;; A def's :file, one string per file rather than one per def: each def's
+;; metadata map is a constant of its own top-level form (jolt-shared-string).
+(define jolt-meta-kw-file (keyword #f "file"))
+(define (jolt-meta-shared-file m)
+  (if (pmap? m)
+      (let ((f (jolt-get m jolt-meta-kw-file jolt-nil)))
+        (if (string? f)
+            (let ((g (jolt-shared-string f)))
+              (if (eq? f g) m (jolt-assoc1 m jolt-meta-kw-file g)))
+            m))
+      m))
+(define (def-var-with-meta! ns name v m0)
+  (define m (jolt-meta-shared-file (jolt-meta-unit-line m0)))
   (let ((c (def-var! ns name v)))
     (var-cell-meta-set! c m)
     (var-cell-dynamic?-set! c (var-meta-dynamic? m))
     c))
+(define kw-dynamic (keyword #f "dynamic"))
 (define (var-meta-dynamic? m)
   (and m (not (jolt-nil? m))
-       (jolt-truthy? (jolt-get m (keyword #f "dynamic")))))
+       (jolt-truthy? (jolt-get m kw-dynamic))))
 ;; A runtime-defined DYNAMIC var (the *earmuffed* core vars): tagged :dynamic so
 ;; push-thread-bindings accepts it — with no meta entry a var is non-dynamic and
 ;; binding throws, like the JVM.
@@ -727,7 +847,8 @@
     (jolt-hash-map (keyword #f "dynamic") #t)))
 ;; Attach meta to an already-interned var (the declare/no-init emission path:
 ;; (def ^:dynamic *x*) must be bindable before its root is set).
-(define (set-var-meta! ns name m)
+(define (set-var-meta! ns name m0)
+  (define m (jolt-meta-shared-file (jolt-meta-unit-line m0)))
   (let ((c (jolt-var ns name)))
     (var-cell-meta-set! c m)
     (var-cell-dynamic?-set! c (var-meta-dynamic? m))))
@@ -959,9 +1080,9 @@
 ;; plain Object — the same outcomes the guarded call used to reach by raising.
 (define (jolt-class-name x) #f)
 ;; alength in call position (the op registry's native, natives-array.ss on
-;; Chez): the count of any array-like, nil refused — post-prelude names it.
+;; Chez): the count of any array-like, nil 0 as on Chez — post-prelude names it.
 (define (jolt-alength a)
-  (if (jolt-nil? a) (error 'alength "null") (jolt-count a)))
+  (if (jolt-nil? a) 0 (jolt-count a)))
 ;; the hinted alength the numeric pass emits (natives-array.ss)
 (define (jolt-valength a) (jolt-alength a))
 ;; natives-array.ss's typed reference array, for the shared interop files that
@@ -1307,6 +1428,15 @@
     ((string=? method "contains") (fx>=? (str-index-of s (str-needle (arg 0)) 0) 0))
     ((string=? method "concat") (string-append s (jolt-need-str (arg 0))))
     ((string=? method "equals") (let ((o (arg 0))) (and (string? o) (string=? s o))))
+    ;; the JDK signature table's String methods (records-interop.ss): compareTo
+    ;; refuses another class with Class.cast's wording, as natives-str.ss does
+    ((string=? method "compareTo")
+     (let ((o (arg 0)))
+       (if (string? o) (jolt-strcmp s o) (jolt-compare-to-fail o "java.lang.String"))))
+    ((string=? method "strip") (str-strip s #t #t))
+    ((string=? method "stripLeading") (str-strip s #t #f))
+    ((string=? method "stripTrailing") (str-strip s #f #t))
+    ((string=? method "intern") s)
     (else (error 'jolt-string-method "unhandled string method on gambit" method))))
 
 ;; ---- clojure.core/str-* natives ---------------------------------------------
@@ -1539,6 +1669,9 @@
 ;; the source text a registration carries is (image-fn-form-src "..."): a
 ;; bytevector constant on chez, an inert argument here
 (define (image-fn-form-src s) s)
+;; ...and a literal's reader positions, which only chez's runtime specializer
+;; reads (#1861)
+(define (image-register-fn-pos! . _) #f)
 ;; chez's def-var! records the var name of a code value (a multimethod, a reify)
 ;; so a state image can write it as a reference. Gambit has no image, so the
 ;; registration is a no-op and nothing is ever a named code value.
@@ -1582,6 +1715,13 @@
 (define (jts? x) #f)
 (define (jfile? x) #f)
 (define (jbigdec? x) #f)
+;; no BigDecimal or #inst value exists here, so a macro's 1M / #inst argument
+;; stays the reader's tagged form (host-contract.ss hc-literal-form->value)
+(define jolt-host-bigdec? #f)
+(define jolt-host-inst? #f)
+;; records-interop.ss's Number.intValue reads a BigDecimal's integer part only
+;; behind jbigdec?, which nothing here satisfies
+(define (jbd->integer x) (error "jbd->integer: no BigDecimal on the gambit target" x))
 
 ;; ---- concurrency tier stubs (demo boot: single-threaded) ---------------------
 ;; java/concurrency.ss + natives-queue.ss are excluded from this boot. Gambit

@@ -5,7 +5,8 @@
 ;; Run: bin/jolt run test/chez/sample-test.clj (smoke.sh greps "SAMPLE-TEST OK").
 (ns sample-test
   (:require [clojure.string :as str]
-            [jolt.profile :as prof]))
+            [jolt.profile :as prof]
+            [jolt.scheme :as scm]))
 
 (def failures (atom []))
 (defn check [label got want]
@@ -27,6 +28,7 @@
 (check "stopped" (prof/sampling?) false)
 
 (def counts (prof/sample-counts))
+
 (def hot-row (row counts 'sample-fixture/hot))
 (def cold-row (row counts 'sample-fixture/cold))
 (def spin-row (row counts 'sample-fixture/spin))
@@ -50,14 +52,24 @@
 (check "rows sorted by self time"
        (= (map :self-ms counts) (sort > (map :self-ms counts))) true)
 
-;; The loop makes no call a line marker could sit before, so the frame stopped
-;; in it reads at spin's own line, inside the fn either way.
+;; The loop makes no out-of-line call, so every sample stops it at its own
+;; interrupt check. A kernel carrying jolt's patches gives that check the
+;; position of the loop's jump back to its head (chez-patches/0014), so the
+;; hottest line is inside the loop body, 4-6; a kernel without it reads it at
+;; spin's def line, 3. test/chez/trap-source-probe.ss asks the kernel; CI's
+;; kernels all carry the patch (JOLT_REQUIRE_LOCKFREE_CHEZ).
+(def patched-kernel?
+  (= "#t" (scm/eval-string
+           "(begin (load \"test/chez/trap-source-probe.ss\")
+                   (if (trap-check-has-source?) \"#t\" \"#f\"))")))
 (def lines (prof/sample-lines))
-(check "the hottest line is in the loop's fn"
-       (let [{:keys [file line fn]} (first lines)]
-         (and (str/ends-with? (str file) "sample_fixture.clj") (<= 3 line 7)
-              (= fn 'sample-fixture/spin)))
-       true)
+(let [{:keys [file line fn]} (first lines)
+      loop-body? (or patched-kernel? (= "1" (System/getenv "JOLT_REQUIRE_LOCKFREE_CHEZ")))]
+  (check (str "the hottest line is in the loop's " (if loop-body? "body" "fn") " (" line ")")
+         (and (str/ends-with? (str file) "sample_fixture.clj")
+              (if loop-body? (<= 4 line 6) (<= 3 line 7))
+              (= fn 'sample-fixture/spin))
+         true))
 
 ;; the stacks, root first, as collapsed lines
 (def folded (with-out-str (prof/write-folded *out*)))
@@ -70,6 +82,19 @@
 
 (def report (with-out-str (prof/sample-report)))
 (check "report names the loop" (str/includes? report "sample-fixture/spin") true)
+
+;; A loop whose arithmetic leaves the fixnum fast path stops in the generic +
+;; its expansion calls out to, and that call reads at the arithmetic's own line,
+;; 30, rather than at the defn's (jolt-1q1xz): under 5% at the def line, 27.
+;; Without the macros' positions about a third of the samples read there.
+(prof/sample! {:interval-ms 1})
+((resolve 'sample-fixture/ratio-spin) 3000000)
+(prof/stop-sampling!)
+(let [ratio-lines (filter #(= 'sample-fixture/ratio-spin (:fn %)) (prof/sample-lines))
+      at (fn [l] (reduce + 0 (map :samples (filter #(= l (:line %)) ratio-lines))))]
+  (check (str "samples in ratio-spin read at the arithmetic's line ("
+              (at 30) " at 30, " (at 31) " at 31, " (at 27) " at 27)")
+         (and (pos? (at 30)) (< (* 20 (at 27)) (+ (at 27) (at 30) (at 31)))) true))
 
 ;; another thread is sampled too, as its own thread
 (prof/sample! {:interval-ms 1})
@@ -131,6 +156,71 @@
 (prof/stop-sampling!)
 (check "a pool thread idle when sampling starts joins"
        (sampled-fn? 'sample-fixture/driver) true)
+
+;; A fn that ends in a call has no frame while the callee runs. Compiled under
+;; :frames it keeps it, and so does code loaded while sample! runs with
+;; :keep-frames.
+;; A stack of nothing but runtime plumbing reads as {:fn [runtime]}, not a symbol.
+(defn tail-fns [stacks]
+  (set (keep (fn [{s :fn}] (when (and (symbol? s) (= "sample-tail-fixture" (namespace s))) (name s)))
+             (mapcat :stack stacks))))
+(defn sample-outer []
+  (prof/sample! {:interval-ms 1})
+  (dotimes [_ 5] ((resolve 'sample-tail-fixture/outer) (* 2 n)))
+  (prof/stop-sampling!)
+  (prof/samples))
+
+(load-file "test/chez/fixtures/sample_tail_fixture.clj")
+(check "plain compiled callers that end in a call are not on the stack"
+       (tail-fns (sample-outer)) #{"leaf"})
+
+(check "instrument! :frames" (prof/instrument! :frames) true)
+(check "instrument-mode :frames" (prof/instrument-mode) :frames)
+(load-file "test/chez/fixtures/sample_tail_fixture.clj")
+(prof/instrument! false)
+(check "instrument! false clears :frames" (prof/instrument-mode) nil)
+(check "code compiled under :frames keeps its callers"
+       (tail-fns (sample-outer)) #{"leaf" "middle" "outer"})
+(check ":frames keeps a loop's speed: recur is still a jump"
+       ((resolve 'sample-tail-fixture/leaf) 10) 29)
+
+(load-file "test/chez/fixtures/sample_tail_fixture.clj")
+(prof/sample! {:interval-ms 1 :keep-frames true})
+(check "sample! :keep-frames compiles code loaded while it runs with frames"
+       (prof/instrument-mode) :frames)
+(load-file "test/chez/fixtures/sample_tail_fixture.clj")
+(dotimes [_ 5] ((resolve 'sample-tail-fixture/outer) (* 2 n)))
+(prof/stop-sampling!)
+(check "stop-sampling! ends the :keep-frames compile" (prof/instrument-mode) nil)
+(check "code loaded under sample! :keep-frames keeps its callers"
+       (tail-fns (prof/samples)) #{"leaf" "middle" "outer"})
+
+;; An anonymous fn reads as Clojure demunges its class, ns/def/fn--n, with its
+;; def's file; a core one too, where the def has no file.
+(prof/sample! {:interval-ms 1})
+(dotimes [_ 5] ((resolve 'sample-tail-fixture/folder) n))
+(prof/stop-sampling!)
+(def anon-names (map (comp str :fn) (prof/sample-counts)))
+(check "no fn reads as a mangled jfn$ name"
+       (filter #(str/starts-with? % "jfn$") anon-names) [])
+(let [r (first (filter #(re-matches #"sample-tail-fixture/folder/fn--\d+" (str (:fn %)))
+                       (prof/sample-counts)))]
+  (check "an anonymous fn is named ns/def/fn--n" (some? r) true)
+  (check "an anonymous fn carries its def's file"
+         (str/ends-with? (str (:file r)) "sample_tail_fixture.clj") true)
+  (check "an anonymous fn carries its def's line" (:line r) 15))
+
+;; A clojure.core fn the runtime defines as a Chez procedure (mapv) reads by
+;; its var, not by the Scheme definition's bare name.
+(defn mapv-work [n] (dotimes [_ n] (mapv (fn [x] (* x x)) (range 2000))))
+(prof/sample! {:interval-ms 1})
+(mapv-work 3000)
+(prof/stop-sampling!)
+(let [names (set (map (comp str :fn) (prof/sample-counts)))]
+  (check "a runtime clojure.core fn reads as clojure.core/<name>"
+         (contains? names "clojure.core/mapv") true)
+  (check "a runtime clojure.core fn does not read by its bare Scheme name"
+         (contains? names "mapv") false))
 
 (if (empty? @failures)
   (println "SAMPLE-TEST OK")

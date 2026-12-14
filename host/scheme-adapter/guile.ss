@@ -164,9 +164,13 @@
 ;; tier: capability-native-compile
 ;; ---------------------------------------------------------------------------
 ;;   sa-baked-global        UNIMPLEMENTED  ?? baked-runtime fingerprint plumbing.
+;;   sa-top-level-set!      UNIMPLEMENTED  Guile: module-set! on the current module; only
+;;                                        reached if its builds drop linked-def setters.
 ;;   sa-compile-file        UNIMPLEMENTED  Guile: compile-file (Guile native, emits .go).
 ;;                                        must verify profile-alist mapping and AOT-cache
 ;;                                        contract; may RAISE (cache disables, loads source).
+;;   sa-compile-settings    UNIMPLEMENTED  Guile: '() until compile-file is mapped.
+;;   sa-call-with-compile-settings UNIMPLEMENTED  Guile: (thunk) until then.
 ;;   sa-make-boot-file      UNIMPLEMENTED  ?? Guile has no boot files (different build
 ;;                                        model); raise candidate — must verify.
 
@@ -199,7 +203,9 @@
 ;;   sa-stack-walk          UNIMPLEMENTED  ?? Guile's stack API (make-stack) walks
 ;;                                        frames, and setitimer could drive it; degrade (#f).
 ;;   sa-frame-source-pair   UNIMPLEMENTED  #f.
+;;   sa-frame-inspector     UNIMPLEMENTED  #f.
 ;;   sa-code-name           UNIMPLEMENTED  #f.
+;;   sa-procedure-code      UNIMPLEMENTED  #f.
 ;;   sa-thread-cpu-nanos    UNIMPLEMENTED  0.
 
 ;; ---------------------------------------------------------------------------
@@ -218,6 +224,9 @@
 ;;   sa-ubytevector-ieee-{single,double}-native-{ref,set!}
 ;;                                        UNIMPLEMENTED  Guile: the R6RS
 ;;                                        bytevector-ieee-*-native accessors.
+;;   sa-ubytevector-{u16,s16,u32,s32,u64,s64,ieee-single,ieee-double}-{ref,set!}
+;;                                        UNIMPLEMENTED  Guile: the R6RS
+;;                                        bytevector-* accessors over 'big/'little.
 ;;   sa-vector-copy-range!                UNIMPLEMENTED  Guile: R7RS vector-copy!
 ;;                                        has the contract's argument order.
 ;;   sa-vector-copy                       UNIMPLEMENTED  Guile: vector-copy.
@@ -234,10 +243,16 @@
 ;; ---------------------------------------------------------------------------
 ;;   sa-flonum->bits        UNIMPLEMENTED  Guile: bytevector-ieee-double-set! + bytevector-u64-ref.
 ;;   sa-bits->flonum        UNIMPLEMENTED  Guile: bytevector-u64-set! + bytevector-ieee-double-ref.
+;;   sa-flonum->s64         UNIMPLEMENTED  Guile: bytevector-ieee-double-set! + bytevector-s64-ref.
+;;   sa-s64->flonum         UNIMPLEMENTED  Guile: bytevector-s64-set! + bytevector-ieee-double-ref.
+;;   sa-flonum->f32-bits    UNIMPLEMENTED  Guile: bytevector-ieee-single-set! + bytevector-u32-ref.
+;;   sa-f32-bits->flonum    UNIMPLEMENTED  Guile: bytevector-u32-set! + bytevector-ieee-single-ref.
 ;;   sa-flonum-hi32         UNIMPLEMENTED  Guile: as sa-flonum->bits, the upper u32.
 ;;   sa-flonum-lo32         UNIMPLEMENTED  Guile: as sa-flonum->bits, the lower u32.
 ;;   sa-hi32->flonum        UNIMPLEMENTED  Guile: as sa-bits->flonum over a zero lower u32.
 ;;   sa-bignum-s64?         UNIMPLEMENTED  Guile: (<= -2^63 x (- 2^63 1)).
+;;   sa-define-sourced-syntax UNIMPLEMENTED  Guile: (define-syntax name transformer);
+;;                                        syntax-source could carry the position.
 ;;   gensym                 UNIMPLEMENTED  Guile: (gensym) native.
 ;;   format                 UNIMPLEMENTED  Guile: SRFI-28 (format #f ...) — ~a ~s ~d subset;
 ;;                                        (ice-9 format) is the full superset.

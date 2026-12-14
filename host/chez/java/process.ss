@@ -48,17 +48,11 @@
   (or (jolt-foreign-proc-safe "getpid" '() 'int)
       (jolt-foreign-proc-safe "_getpid" '() 'int)
       (jolt-foreign-proc-safe "GetCurrentProcessId" '() 'unsigned-32)))
-;; errno, to tell a waitpid that was merely interrupted (EINTR — retry) from one
-;; that can never succeed (ECHILD — the child is gone, retrying is an infinite
-;; loop). All three spellings of the location accessor: Darwin/BSD, glibc/musl,
-;; then bionic (Android — __errno_location does not exist there, and leaving it
-;; out reads every error as 0, so an EINTR retry never fires).
-(define proc-errno-loc
-  (or (jolt-foreign-proc-safe "__error" '() 'void*)
-      (jolt-foreign-proc-safe "__errno_location" '() 'void*)
-      (jolt-foreign-proc-safe "__errno" '() 'void*)))
-(define (proc-errno)
-  (if proc-errno-loc (guard (e (#t 0)) (sa-foreign-ref 'int (proc-errno-loc) 0)) 0))
+;; errno tells a call that was merely interrupted (EINTR, retry) from one that
+;; can never succeed (ECHILD: the child is gone, and retrying loops forever).
+;; Every read here goes through io-call+errno (rt.ss), which reads it inside
+;; disable-interrupts from the accessor bionic needs too (no __errno_location
+;; there: without it every error reads as 0 and an EINTR retry never fires).
 
 (define proc-WNOHANG 1)        ; macOS + Linux
 (define proc-SIGTERM 15)
@@ -108,7 +102,7 @@
 ;; fork path leaves SIGINT at SIG_IGN in the child (see the comment above
 ;; proc-spawn-fd-mutex). Correct child signal dispositions are not worth
 ;; trading for O_NONBLOCK.
-(define proc-nonblock-ok? (and proc-fcntl-get proc-fcntl-set proc-errno-loc #t))
+(define proc-nonblock-ok? (and proc-fcntl-get proc-fcntl-set io-errno-loc #t))
 
 (define (proc-set-nonblocking! fd)
   (when proc-nonblock-ok?
@@ -234,11 +228,11 @@
   (if (not proc-waitpid)
       (values -1 #f proc-ECHILD)
       (let ((buf (sa-foreign-alloc 4)))
-        (let* ((rc (proc-waitpid pid buf (if nohang? proc-WNOHANG 0)))
-               (err (if (< rc 0) (proc-errno) 0))
-               (raw (sa-foreign-ref 'int buf 0)))
-          (sa-foreign-free buf)
-          (values rc (and (= rc pid) (proc-decode-status raw)) err)))))
+        (let-values (((rc err0) (io-call+errno (proc-waitpid pid buf (if nohang? proc-WNOHANG 0)))))
+          (let ((err (if (< rc 0) err0 0))
+                (raw (sa-foreign-ref 'int buf 0)))
+            (sa-foreign-free buf)
+            (values rc (and (= rc pid) (proc-decode-status raw)) err))))))
 
 ;; The status to report for a child that can no longer be waited on (ECHILD:
 ;; something else reaped it). If we signalled it, Unix convention gives the answer
@@ -458,7 +452,7 @@
                       (else (f 'rdonly)))))))))
 (define proc-c-open
   (and proc-open-flags
-       (jolt-foreign-proc-safe (__varargs_after 2) "open" '(string int int) 'int)))
+       (jolt-foreign-proc-collect-safe (__varargs_after 2) "open" '(cstring int int) 'int)))
 (define proc-c-strerror (jolt-foreign-proc-safe "strerror" '(int) 'string))
 ;; Open every file in FILES -> ((fd . opened-fd) ...), or throw the JDK's
 ;; IOException naming the path as given. A relative path is the user's
@@ -771,8 +765,8 @@
 (define proc-fa-close   (jolt-foreign-proc-safe "posix_spawn_file_actions_addclose" '(void* int) 'int))
 (define proc-fa-destroy (jolt-foreign-proc-safe "posix_spawn_file_actions_destroy"  '(void*) 'int))
 (define proc-c-spawn (jolt-foreign-proc-safe "posix_spawn" '(void* string void* void* void* void*) 'int))
-(define proc-c-read  (jolt-foreign-proc-blocking "read"  '(int void* size_t) 'ssize_t))
-(define proc-c-write (jolt-foreign-proc-blocking "write" '(int void* size_t) 'ssize_t))
+(define proc-c-read  (jolt-foreign-proc-collect-safe "read"  '(int void* size_t) 'ssize_t))
+(define proc-c-write (jolt-foreign-proc-collect-safe "write" '(int void* size_t) 'ssize_t))
 
 ;; posix_spawn_file_actions_addclosefrom_np(fa, 3): one file action that closes
 ;; every descriptor at or above 3 in the child, after the dup2s below have put
@@ -954,14 +948,18 @@
           (proc-fd-life-busy-set! l (fx- (proc-fd-life-busy l) 1))
           (proc-fd-claim-release! l))
     (proc-fd-release! l)))
+;; The wake counts as an operation: without it, the last operation out could
+;; claim the release and close the fd between the shut and the wake, and the
+;; wake would then cancel a number the next pipe or socket may already hold.
 (define (proc-fd-shut! l)
   (let ((first? (jolt-with-mutex (proc-fd-life-mutex l)
                   (and (not (proc-fd-life-shut? l))
-                       (begin (proc-fd-life-shut?-set! l #t) #t)))))
+                       (begin (proc-fd-life-shut?-set! l #t)
+                              (proc-fd-life-busy-set! l (fx+ (proc-fd-life-busy l) 1))
+                              #t)))))
     (when first?
       ((proc-fd-life-wake l))
-      (when (jolt-with-mutex (proc-fd-life-mutex l) (proc-fd-claim-release! l))
-        (proc-fd-release! l)))))
+      (proc-fd-leave! l))))
 ;; OP inside a counted operation; SHUT is the answer for a port already shut
 (define (proc-fd-op l shut op)
   (if (proc-fd-enter! l)
@@ -1036,7 +1034,7 @@
                   ;; top of every iteration: a fiber woken by a shut resumes here
                   (if (proc-fd-shut-now? l)
                       0
-                      (let ((got (proc-c-read fd buf want)))
+                      (let-values (((got err) (io-call+errno (proc-c-read fd buf want))))
                         (cond
                           ((> got 0)
                            (proc-buf->bv! buf bv start got scratch)
@@ -1044,8 +1042,8 @@
                           ;; the write end is gone and nothing more can arrive: let
                           ;; go of the descriptor now (released when this read leaves)
                           ((= got 0) (proc-fd-shut! l) 0)
-                          ((= (proc-errno) proc-EINTR) (retry))
-                          ((= (proc-errno) proc-EAGAIN)
+                          ((= err proc-EINTR) (retry))
+                          ((= err proc-EAGAIN)
                            (if (proc-poller-wait-ready fd (jolt-keyword "read"))
                                (retry)
                                (begin
@@ -1075,11 +1073,11 @@
                   ;; lands on
                   (if (proc-fd-shut-now? l)
                       (shut-write)
-                      (let ((wrote (proc-c-write fd buf want)))
+                      (let-values (((wrote err) (io-call+errno (proc-c-write fd buf want))))
                         (cond
                           ((>= wrote 0) wrote)
-                          ((= (proc-errno) proc-EINTR) (retry))
-                          ((= (proc-errno) proc-EAGAIN)
+                          ((= err proc-EINTR) (retry))
+                          ((= err proc-EAGAIN)
                            (if (proc-poller-wait-ready fd (jolt-keyword "write"))
                                (retry)
                                (begin
@@ -1291,9 +1289,9 @@
 (define (proc-await-exec fd)
   (let ((buf (sa-foreign-alloc 1)))
     (let retry ()
-      (let ((got (proc-c-read fd buf 1)))
+      (let-values (((got err) (io-call+errno (proc-c-read fd buf 1))))
         (cond ((> got 0) (retry))
-              ((and (< got 0) (= (proc-errno) proc-EINTR)) (retry))
+              ((and (< got 0) (= err proc-EINTR)) (retry))
               (else #f))))
     (sa-foreign-free buf)
     (proc-c-close fd)))
@@ -1508,7 +1506,10 @@
               ((proc-win-close-handle) h)
               (vector-set! (jhost-state st) 11 #f))
             (values rc decoded err)))
-        (proc-waitpid-once (proc-p-pid st) #t))))
+        (let ((c (proc-reaped-take! st)))
+          (if c
+              (values (proc-p-pid st) c 0)
+              (proc-waitpid-once (proc-p-pid st) #t))))))
 
 ;; ProcessBuilder.start resolves the program before spawning and throws
 ;; IOException("…No such file or directory") when it can't be found; our shell
@@ -1985,18 +1986,18 @@
                                     proc-win-FILE-SHARE-DELETE))
                 (h (case kind
                      ((write)
-                      (win32-with-wstr file
+                      (win32-with-path-wstr file
                         (lambda (w) (open w proc-win-GENERIC-WRITE share 0
                                           proc-win-CREATE-ALWAYS proc-win-FILE-ATTRIBUTE-NORMAL 0))))
                      ((append)
                       ;; FILE_APPEND_DATA without FILE_WRITE_DATA is what makes every
                       ;; write land at the end atomically, which is what ">>" means.
-                      (win32-with-wstr file
+                      (win32-with-path-wstr file
                         (lambda (w) (open w (bitwise-ior proc-win-FILE-APPEND-DATA proc-win-SYNCHRONIZE)
                                           share 0 proc-win-OPEN-ALWAYS
                                           proc-win-FILE-ATTRIBUTE-NORMAL 0))))
                      ((read)
-                      (win32-with-wstr file
+                      (win32-with-path-wstr file
                         (lambda (w) (open w proc-win-GENERIC-READ share 0
                                           proc-win-OPEN-EXISTING proc-win-FILE-ATTRIBUTE-NORMAL 0))))
                      ;; NUL is the Windows /dev/null, and it is a device name
@@ -2396,7 +2397,7 @@
                                  hproc)))
                ;; No inherit latches: INHERIT here is real handle inheritance, so
                ;; there is no pump whose output waitFor has to join.
-               (make-jhost "process" pst)))))
+               (proc-reaper-add! (make-jhost "process" pst))))))
         (proc-spawn-fd-ok?
           ;; An INHERITED stream means the child writes jolt's real descriptors,
           ;; so anything jolt has buffered must land first to keep its order.
@@ -2416,7 +2417,7 @@
                                     (proc-in-stream child-stderr cerr proc-pipe-in-class)
                                     pid (box #f) (proc-pb-cmd self) (make-mutex)
                                     child-stdout child-stdin (box '()) (box #f))))
-                  (make-jhost "process" pst))))))
+                  (proc-reaper-add! (make-jhost "process" pst)))))))
         (else
           (call-with-values
             ;; Chez forks for this one, so the child inherits this thread's
@@ -2440,7 +2441,7 @@
                 (when (inherit? rin)  (proc-pump (current-input-port) child-stdin #t))
                 (when (inherit? rout) (set-box! latches (cons (proc-pump child-stdout (current-output-port) #f) (unbox latches))))
                 (when (inherit? rerr) (set-box! latches (cons (proc-pump child-stderr (current-error-port) #f) (unbox latches))))
-                (make-jhost "process" pst)))))))))
+                (proc-reaper-add! (make-jhost "process" pst))))))))))
 
 ;; Block until the process exits, caching and returning the decoded status. Any
 ;; INHERIT output pumps are joined first, so all forwarded output has landed by
@@ -2519,6 +2520,257 @@
     (for-each proc-latch-wait (unbox (proc-p-inherit-latches st)))
     code))
 
+;; --- the reaper ----------------------------------------------------------------
+;; The JDK reaps every child whether or not anyone waits; without this a child that
+;; exited or was destroyed stayed a zombie until waitFor. The thread only waitpids
+;; (under the process mutex) and parks the status in proc-reaped, which
+;; proc-status-once hands to the next caller, so it runs no jolt code and is forked
+;; dormant: spawning a child does not make the process multi-threaded.
+;;
+;; It waits on the kernel's word that a child exited, not on a clock: a kqueue
+;; EVFILT_PROC/NOTE_EXIT per child on macOS, a pidfd in an epoll set on Linux. Each
+;; is registered for one pid jolt started, so nothing here can see, let alone
+;; reap, a child the program started some other way, and no signal disposition
+;; changes (a SIGCHLD handler would cut short every sleep and poll in the process).
+;; A server holding long-lived children then costs nothing while they run; a
+;; WNOHANG poll on a clock costs 10 wakeups a second, each a waitpid per child.
+;;
+;; The clock is the fallback, for a child the kernel would not register (it had
+;; already exited, or no fds were left) and a host with neither interface: Linux
+;; before 5.3, an Android whose libc has no pidfd_open (its seccomp filter kills a
+;; process for a syscall it does not list, so the raw syscall is not tried there).
+;; It backs off from 1 ms to 100 ms and only runs while such a child is alive.
+(define proc-reaper-mu (make-mutex))
+(define proc-reaper-cv (make-condition))
+(define proc-reaper-live '())                    ; (Process jhost . exit-queue token)
+(define proc-reaped (make-weak-eq-hashtable))    ; Process jhost -> decoded status
+(define proc-reaper-kicked? #f)
+(define proc-reaper-thread #f)
+(define proc-reaper-step-max 100)                ; ms
+
+;; -- the exit queue: kqueue (macOS), pidfd + epoll (Linux) --
+(define proc-c-kqueue (jolt-foreign-proc-safe "kqueue" '() 'int))
+(define proc-c-kevent (jolt-foreign-proc-safe "kevent" '(int void* int void* int void*) 'int))
+(define proc-c-kevent-wait (jolt-foreign-proc-blocking "kevent" '(int void* int void* int void*) 'int))
+(define proc-c-epoll-create1 (jolt-foreign-proc-safe "epoll_create1" '(int) 'int))
+(define proc-c-epoll-ctl (jolt-foreign-proc-safe "epoll_ctl" '(int int int void*) 'int))
+(define proc-c-epoll-wait (jolt-foreign-proc-blocking "epoll_wait" '(int void* int int) 'int))
+(define proc-c-eventfd (jolt-foreign-proc-safe "eventfd" '(unsigned-32 int) 'int))
+(define proc-c-pidfd-open (jolt-foreign-proc-safe "pidfd_open" '(int unsigned-32) 'int))
+;; syscall(2) is variadic past the number
+(define proc-c-syscall (jolt-foreign-proc-safe (__varargs_after 1) "syscall" '(iptr iptr iptr) 'iptr))
+(define proc-c-fd-write (jolt-foreign-proc-safe "write" '(int void* size_t) 'ssize_t))
+(define proc-c-fd-read (jolt-foreign-proc-safe "read" '(int void* size_t) 'ssize_t))
+(define proc-bionic? (and (jolt-foreign-proc-safe "__system_property_get" '(void* void*) 'int) #t))
+(define proc-xq-kind #f)            ; 'kqueue | 'epoll | 'none once decided
+(define proc-xq-fd -1)              ; the kqueue, or the epoll set
+(define proc-xq-wake -1)            ; Linux: the eventfd a kick writes
+(define proc-xq-buf #f)             ; the waiting thread's event buffer
+(define proc-xq-nev 16)
+(define proc-EVFILT-PROC -5)
+(define proc-EVFILT-USER -10)
+(define proc-EV-ADD #x1)
+(define proc-EV-ONESHOT #x10)
+(define proc-EV-CLEAR #x20)
+(define proc-NOTE-EXIT #x80000000)
+(define proc-NOTE-TRIGGER #x01000000)
+(define proc-KEVENT-SIZE 32)        ; uptr ident @0, i16 filter @8, u16 flags @10, u32 fflags @12, iptr data @16, ptr udata @24
+(define proc-EPOLL-CTL-ADD 1)
+(define proc-EPOLL-CTL-DEL 2)
+(define proc-EPOLLIN 1)
+(define proc-O-CLOEXEC #x80000)     ; EPOLL_CLOEXEC = EFD_CLOEXEC = O_CLOEXEC on Linux
+(define proc-EFD-NONBLOCK #x800)
+(define proc-SYS-pidfd-open 434)    ; the same number on every Linux arch (5.3+)
+;; struct epoll_event is packed on the x86 family only (see io_poller.clj): the
+;; data sits at 4 there and at 8 elsewhere. 16 bytes covers either size.
+(define (proc-epoll-data-off) (if (memq (sa-arch) '(x86-64 i386)) 4 8))
+
+(define (proc-kevent-put! buf i ident filt flags fflags)
+  (let ((o (* i proc-KEVENT-SIZE)))
+    (sa-foreign-set! 'uptr buf o ident)
+    (sa-foreign-set! 'integer-16 buf (+ o 8) filt)
+    (sa-foreign-set! 'unsigned-16 buf (+ o 10) flags)
+    (sa-foreign-set! 'unsigned-32 buf (+ o 12) fflags)
+    (sa-foreign-set! 'iptr buf (+ o 16) 0)
+    (sa-foreign-set! 'uptr buf (+ o 24) 0)))
+;; One change to the kqueue. -> #t when the kernel took it.
+(define (proc-kevent-change! ident filt flags fflags)
+  (let ((ch (sa-foreign-alloc proc-KEVENT-SIZE)))
+    (proc-kevent-put! ch 0 ident filt flags fflags)
+    (let ((r (proc-c-kevent proc-xq-fd ch 1 0 0 0)))
+      (sa-foreign-free ch)
+      (>= r 0))))
+(define (proc-epoll-change! op fd)
+  (let ((ev (sa-foreign-alloc 16)))
+    (sa-foreign-set! 'unsigned-32 ev 0 proc-EPOLLIN)
+    (sa-foreign-set! 'unsigned-32 ev (proc-epoll-data-off) fd)
+    (let ((r (proc-c-epoll-ctl proc-xq-fd op fd ev)))
+      (sa-foreign-free ev)
+      (>= r 0))))
+(define (proc-pidfd-open pid)
+  (cond (proc-c-pidfd-open (proc-c-pidfd-open pid 0))
+        ((and proc-c-syscall (not proc-bionic?)) (proc-c-syscall proc-SYS-pidfd-open pid 0))
+        (else -1)))
+
+;; Decide the queue, once, under proc-reaper-mu. Linux has to prove pidfd works on
+;; this kernel before it is relied on, so it opens one for its own pid.
+(define (proc-xq-init!)
+  (unless proc-xq-kind
+    (set! proc-xq-kind
+      (guard (e (#t 'none))
+        (cond
+          ((and (eq? (sa-os-family) 'macos) proc-c-kqueue proc-c-kevent proc-c-kevent-wait)
+           (let ((kq (proc-c-kqueue)))
+             (cond ((< kq 0) 'none)
+                   (else
+                    (set! proc-xq-fd kq)
+                    (if (proc-kevent-change! 0 proc-EVFILT-USER (bitwise-ior proc-EV-ADD proc-EV-CLEAR) 0)
+                        'kqueue
+                        (begin (proc-c-close kq) (set! proc-xq-fd -1) 'none))))))
+          ((and (eq? (sa-os-family) 'linux) proc-c-epoll-create1 proc-c-epoll-ctl
+                proc-c-epoll-wait proc-c-eventfd proc-c-fd-read proc-c-fd-write proc-c-getpid
+                (let ((fd (proc-pidfd-open (proc-c-getpid))))
+                  (and (>= fd 0) (begin (proc-c-close fd) #t))))
+           (let ((ep (proc-c-epoll-create1 proc-O-CLOEXEC)))
+             (if (< ep 0)
+                 'none
+                 (let ((efd (proc-c-eventfd 0 (bitwise-ior proc-O-CLOEXEC proc-EFD-NONBLOCK))))
+                   (set! proc-xq-fd ep)
+                   (cond ((and (>= efd 0) (proc-epoll-change! proc-EPOLL-CTL-ADD efd))
+                          (set! proc-xq-wake efd)
+                          'epoll)
+                         (else
+                          (when (>= efd 0) (proc-c-close efd))
+                          (proc-c-close ep) (set! proc-xq-fd -1)
+                          'none))))))
+          (else 'none))))
+    (when (memq proc-xq-kind '(kqueue epoll))
+      (set! proc-xq-buf (sa-foreign-alloc (* proc-xq-nev 16 2))))))
+(define (proc-xq?) (memq proc-xq-kind '(kqueue epoll)))
+
+;; Watch PID's exit. -> a token for proc-xq-forget!, or #f when the kernel would
+;; not take it (the child is already gone, or no fd was free): the clock covers it.
+(define (proc-xq-watch! pid)
+  (guard (e (#t #f))
+    (case proc-xq-kind
+      ((kqueue)
+       (and (proc-kevent-change! pid proc-EVFILT-PROC
+                                 (bitwise-ior proc-EV-ADD proc-EV-ONESHOT) proc-NOTE-EXIT)
+            #t))
+      ((epoll)
+       (let ((fd (proc-pidfd-open pid)))
+         (cond ((< fd 0) #f)
+               ((proc-epoll-change! proc-EPOLL-CTL-ADD fd) fd)
+               (else (proc-c-close fd) #f))))
+      (else #f))))
+;; A NOTE_EXIT knote is one-shot and goes when the child does; a pidfd stays
+;; readable after the reap, so it leaves the set, or the wait would spin.
+(define (proc-xq-forget! token)
+  (when (and (eq? proc-xq-kind 'epoll) (fixnum? token))
+    (guard (e (#t #f))
+      (proc-epoll-change! proc-EPOLL-CTL-DEL token)
+      (proc-c-close token))))
+(define (proc-xq-kick!)
+  (guard (e (#t #f))
+    (case proc-xq-kind
+      ((kqueue) (proc-kevent-change! 0 proc-EVFILT-USER 0 proc-NOTE-TRIGGER))
+      ((epoll)
+       (let ((b (sa-foreign-alloc 8)))
+         (sa-foreign-set! 'unsigned-64 b 0 1)
+         (proc-c-fd-write proc-xq-wake b 8)
+         (sa-foreign-free b))))))
+;; Block until a watched child exits, a kick, or MS milliseconds (#f: no limit).
+;; A kick drains here, so it wakes exactly one wait.
+(define (proc-xq-wait! ms)
+  (case proc-xq-kind
+    ((kqueue)
+     (if ms
+         (let ((ts (sa-foreign-alloc 16)))
+           (sa-foreign-set! 'iptr ts 0 (quotient ms 1000))
+           (sa-foreign-set! 'iptr ts 8 (* 1000000 (remainder ms 1000)))
+           (proc-c-kevent-wait proc-xq-fd 0 0 proc-xq-buf proc-xq-nev ts)
+           (sa-foreign-free ts))
+         (proc-c-kevent-wait proc-xq-fd 0 0 proc-xq-buf proc-xq-nev 0)))
+    ((epoll)
+     (proc-c-epoll-wait proc-xq-fd proc-xq-buf proc-xq-nev (or ms -1))
+     (proc-c-fd-read proc-xq-wake proc-xq-buf 8))))
+
+(define (proc-reaper-kick!)
+  (jolt-with-mutex proc-reaper-mu
+    (set! proc-reaper-kicked? #t)
+    (if (proc-xq?) (proc-xq-kick!) (condition-signal proc-reaper-cv))))
+;; The status the reaper took for ST, once: the caller records it and never asks
+;; again. Called under ST's process mutex.
+(define (proc-reaped-take! st)
+  (jolt-with-mutex proc-reaper-mu
+    (let ((c (hashtable-ref proc-reaped st #f)))
+      (when c (hashtable-delete! proc-reaped st))
+      c)))
+;; POSIX children only. A Windows child leaves no zombie, and its handle is
+;; closed by whoever reads its status (proc-status-once).
+(define (proc-reaper-add! p)
+  (when (and proc-waitpid (not (proc-p-win-handle p)))
+    (let ((start? (jolt-with-mutex proc-reaper-mu
+                    (proc-xq-init!)
+                    (let ((token (proc-xq-watch! (proc-p-pid p))))
+                      (set! proc-reaper-live (cons (cons p token) proc-reaper-live))
+                      ;; a child the queue did not take is polled from now on
+                      (unless token
+                        (set! proc-reaper-kicked? #t)
+                        (if (proc-xq?) (proc-xq-kick!) (condition-signal proc-reaper-cv))))
+                    (and (not proc-reaper-thread) (set! proc-reaper-thread #t) #t))))
+      (when start? (fork-thread-dormant proc-reaper-loop))))
+  p)
+;; #t once P needs no more polling: its exit is recorded, or reaped here now.
+(define (proc-reaper-poll! p)
+  (jolt-with-mutex (proc-p-mutex p)
+    (or (and (unbox (proc-p-exit-box p)) #t)
+        (call-with-values (lambda () (proc-waitpid-once (proc-p-pid p) #t))
+          (lambda (rc decoded err)
+            (cond ((and decoded (= rc (proc-p-pid p)))
+                   (jolt-with-mutex proc-reaper-mu (hashtable-set! proc-reaped p decoded))
+                   #t)
+                  ;; running, or interrupted: poll again
+                  ((or (= rc 0) (and (< rc 0) (= err proc-EINTR))) #f)
+                  ;; unwaitable: the next caller finds that out for itself
+                  (else #t)))))))
+;; How long the next wait may last: not at all after a kick, without limit when
+;; every live child is on the exit queue (or there are none), else the clock's step.
+(define (proc-reaper-timeout step)
+  (cond (proc-reaper-kicked? 0)
+        ((null? proc-reaper-live) #f)
+        ((and (proc-xq?) (for-all cdr proc-reaper-live)) #f)
+        (else step)))
+(define (proc-reaper-loop)
+  ;; The signals every jolt thread blocks (see the fork guard in concurrency.ss).
+  ;; A dormant fork skips that guard, and a SIGTERM landing here would take its
+  ;; default action rather than reach the shutdown watcher.
+  (guard (e (#t #f))
+    (when jolt-sigmask-ok?
+      (let ((old (sa-foreign-alloc 128)))
+        (c-pthread-sigmask jolt-sig-block-how (jolt-signal-sigset) old)
+        (sa-foreign-free old))))
+  (let loop ((step 1))
+    (if (proc-xq?)
+        ;; a wait that fails is retried on the clock's longest step, never spun
+        (guard (e (#t (sleep (make-time 'time-duration (* proc-reaper-step-max 1000000) 0))))
+          (proc-xq-wait! (jolt-with-mutex proc-reaper-mu (proc-reaper-timeout step))))
+        (jolt-with-mutex proc-reaper-mu
+          (let ((ms (proc-reaper-timeout step)))
+            (cond ((eqv? ms 0))
+                  (ms (jolt-condition-wait proc-reaper-cv proc-reaper-mu
+                        (make-time 'time-duration (* ms 1000000) 0)))
+                  (else (jolt-condition-wait proc-reaper-cv proc-reaper-mu))))))
+    (let* ((live (jolt-with-mutex proc-reaper-mu proc-reaper-live))
+           (done (filter (lambda (e) (guard (x (#t #t)) (proc-reaper-poll! (car e)))) live))
+           (kicked? (jolt-with-mutex proc-reaper-mu
+                      (unless (null? done)
+                        (for-each (lambda (e) (proc-xq-forget! (cdr e))) done)
+                        (set! proc-reaper-live
+                          (filter (lambda (e) (not (memq e done))) proc-reaper-live)))
+                      (let ((k proc-reaper-kicked?)) (set! proc-reaper-kicked? #f) k))))
+      (loop (if (or kicked? (pair? done)) 1 (min proc-reaper-step-max (* step 2)))))))
+
 ;; Non-blocking liveness poll (reaps and caches on exit). An unwaitable child is
 ;; reported dead AND has its status cached, so a waitFor after it cannot go looking
 ;; for a child that will never be there.
@@ -2551,7 +2803,8 @@
       (proc-kill
        (proc-kill (proc-p-pid st) sig)
        (when (or (= sig proc-SIGTERM) (= sig proc-SIGKILL))
-         (set-box! (proc-p-signalled st) (+ 128 sig))))
+         (set-box! (proc-p-signalled st) (+ 128 sig)))
+       (proc-reaper-kick!))
       (else #f)))
   st)
 
@@ -2672,6 +2925,7 @@
                     ((eq? (sa-os-family) 'linux)
                      (let ((tbl (proc-linux-ppid-map)))
                        (lambda (p) (hashtable-ref tbl p '()))))
+                    (proc-win? (proc-win-children-map))
                     (else (lambda (p) '()))))
         (seen (make-eqv-hashtable)))
     (let walk ((frontier (kids pid)) (acc '()))
@@ -2696,12 +2950,12 @@
       ;; its handle. A pid nothing can be opened for is gone.
       (proc-win-pid-alive? pid)
   (if proc-kill
-      (or (= 0 (proc-kill pid 0))
-          ;; EPERM says the process EXISTS and this one may not signal it —
-          ;; another user's, pid 1 being the everyday case. Only ESRCH means
-          ;; there is nothing there, so reading any failure as dead would
-          ;; report every process but our own as gone.
-          (= (proc-errno) proc-EPERM))
+      ;; EPERM says the process EXISTS and this one may not signal it —
+      ;; another user's, pid 1 being the everyday case. Only ESRCH means
+      ;; there is nothing there, so reading any failure as dead would
+      ;; report every process but our own as gone.
+      (let-values (((rc err) (io-call+errno (proc-kill pid 0))))
+        (or (= 0 rc) (= err proc-EPERM)))
       #t)))
 
 ;; --- liveness locks ------------------------------------------------------------
@@ -2728,7 +2982,7 @@
       (lambda (path)
         (let ((open (proc-win-create-file)))
           (and open
-               (let ((h (win32-with-wstr path
+               (let ((h (win32-with-path-wstr path
                           (lambda (w) (open w proc-win-GENERIC-WRITE 0 0 proc-win-OPEN-ALWAYS
                                             proc-win-FILE-ATTRIBUTE-NORMAL 0)))))
                  (and (proc-win-handle-ok? h) h)))))
@@ -2751,7 +3005,7 @@
         (let ((open (proc-win-create-file)) (err (proc-win-last-error)))
           (if (not (and open err))
               'unknown
-              (let ((h (win32-with-wstr path
+              (let ((h (win32-with-path-wstr path
                          (lambda (w)
                            (open w proc-win-GENERIC-READ
                                  (bitwise-ior proc-win-FILE-SHARE-READ proc-win-FILE-SHARE-WRITE
@@ -2778,6 +3032,410 @@
                          ((= err proc-EAGAIN) 'held)   ; EWOULDBLOCK is EAGAIN on both
                          (else 'unknown))))))))))
 
+;; --- ProcessHandle.parent / ProcessHandle.info ----------------------------------
+;; What the OS says about a pid, read fresh on every call as the JVM's
+;; ProcessHandleImpl does. proc-os-info answers #f when nothing can be read (the
+;; pid is gone, or this OS has no arm), else
+;;   #(ppid uid start-ms cpu-nanos command args)
+;; where any field past ppid may be #f for unknown: another user's process
+;; answers its ppid and start time but not its arguments. start-ms is the JVM's
+;; resolution, milliseconds since the epoch.
+;;
+;; macOS (ProcessHandleImpl_macosx.c): proc_pidinfo PROC_PIDTBSDINFO for ppid,
+;; uid and start (struct proc_bsdinfo, 136 bytes: pbi_ppid u32@16, pbi_uid
+;; u32@20, pbi_start_tvsec u64@120, pbi_start_tvusec u64@128, offsets checked
+;; against <sys/proc_info.h> with cc), PROC_PIDTASKINFO for CPU time
+;; (pti_total_user u64@16, pti_total_system u64@24, in Mach absolute time units,
+;; scaled by mach_timebase_info: 125/3 on Apple silicon), and sysctl
+;; KERN_PROCARGS2 for the executable and argv (int argc, exec path, NUL
+;; padding, argv[0..argc-1]).
+(define proc-PIDTBSDINFO 3)
+(define proc-PIDTASKINFO 4)
+(define proc-pidinfo
+  (and (eq? (sa-os-family) 'macos)
+       (jolt-foreign-proc-safe "proc_pidinfo" '(int int unsigned-64 u8* int) 'int)))
+(define proc-c-sysctl
+  (and (eq? (sa-os-family) 'macos)
+       (jolt-foreign-proc-safe "sysctl" '(u8* unsigned-32 u8* u8* void* size_t) 'int)))
+(define proc-c-mach-timebase
+  (and (eq? (sa-os-family) 'macos)
+       (jolt-foreign-proc-safe "mach_timebase_info" '(u8*) 'int)))
+;; (numer . denom), asked once; 1/1 (Intel's) when it cannot be asked
+(define proc-mach-timebase
+  (let ((tb #f))
+    (lambda ()
+      (or tb
+          (let ((buf (make-bytevector 8 0)))
+            (set! tb (if (and proc-c-mach-timebase (= 0 (proc-c-mach-timebase buf))
+                              (> (bytevector-u32-native-ref buf 4) 0))
+                         (cons (bytevector-u32-native-ref buf 0) (bytevector-u32-native-ref buf 4))
+                         (cons 1 1)))
+            tb)))))
+
+;; the NUL-terminated UTF-8 string at START -> (values string index-after-NUL)
+(define (proc-bv-cstr bv start end)
+  (let scan ((i start))
+    (if (or (>= i end) (= 0 (bytevector-u8-ref bv i)))
+        (let ((out (make-bytevector (- i start))))
+          (bytevector-copy! bv start out 0 (- i start))
+          (values (utf8->string out) (+ i 1)))
+        (scan (+ i 1)))))
+
+;; sysctl on a two- or three-int MIB into BUF -> the byte count, or #f
+(define (proc-sysctl-mib a b c buf)
+  (let ((mib (make-bytevector 12 0)) (len (make-bytevector 8 0)))
+    (bytevector-s32-native-set! mib 0 a)
+    (bytevector-s32-native-set! mib 4 b)
+    (when c (bytevector-s32-native-set! mib 8 c))
+    (bytevector-u64-native-set! len 0 (bytevector-length buf))
+    (and (= 0 (proc-c-sysctl mib (if c 3 2) buf len 0 0))
+         (bytevector-u64-native-ref len 0))))
+
+;; (values command args) from KERN_PROCARGS2, or (values #f #f): the kernel
+;; answers it for this user's processes only. argv[0] is how the program was
+;; invoked, which the JVM drops from arguments().
+(define (proc-darwin-cmdline pid)
+  (guard (e (#t (values #f #f)))
+    (let* ((am (make-bytevector 4 0))
+           (argmax (if (proc-sysctl-mib 1 8 #f am)          ; CTL_KERN, KERN_ARGMAX
+                       (bytevector-s32-native-ref am 0)
+                       (* 1024 1024)))
+           (buf (make-bytevector (max argmax 4096) 0))
+           (n (proc-sysctl-mib 1 49 pid buf)))              ; KERN_PROCARGS2
+      (if (not (and n (> n 4)))
+          (values #f #f)
+          (let ((argc (bytevector-s32-native-ref buf 0)))
+            (let-values (((exe i) (proc-bv-cstr buf 4 n)))
+              (let skip ((i i))
+                (if (and (< i n) (= 0 (bytevector-u8-ref buf i)))
+                    (skip (+ i 1))
+                    (let gather ((k 0) (i i) (acc '()))
+                      (if (or (= k argc) (>= i n))
+                          (let ((argv (reverse acc)))
+                            (values exe (if (pair? argv) (cdr argv) '())))
+                          (let-values (((s j) (proc-bv-cstr buf i n)))
+                            (gather (+ k 1) j (cons s acc)))))))))))))
+
+(define (proc-info-darwin pid)
+  (let* ((b (make-bytevector 136 0))
+         (n (proc-pidinfo pid proc-PIDTBSDINFO 0 b 136)))
+    (and (fixnum? n) (= n 136)
+         (let* ((t (make-bytevector 96 0))
+                (cpu (and (eqv? 96 (proc-pidinfo pid proc-PIDTASKINFO 0 t 96))
+                          (let ((tb (proc-mach-timebase))
+                                (ticks (+ (bytevector-u64-native-ref t 16)
+                                          (bytevector-u64-native-ref t 24))))
+                            (quotient (* ticks (car tb)) (cdr tb))))))
+           (let-values (((cmd args) (proc-darwin-cmdline pid)))
+             (vector (bytevector-u32-native-ref b 16)
+                     (bytevector-u32-native-ref b 20)
+                     (+ (* 1000 (bytevector-u64-native-ref b 120))
+                        (quotient (bytevector-u64-native-ref b 128) 1000))
+                     cpu cmd args))))))
+
+;; Linux (ProcessHandleImpl_linux.c): /proc/<pid>/stat, parsed after the LAST
+;; ')' as proc-linux-ppid-map does: ppid is field 4, utime 14, stime 15 and
+;; starttime 22, in clock ticks (starttime since boot, put on the epoch with
+;; /proc/stat's btime). The real uid is /proc/<pid>/status's Uid: line; the
+;; command is the /proc/<pid>/exe link and the arguments /proc/<pid>/cmdline
+;; (NUL-separated, argv[0] dropped).
+;; ticks per second: sysconf's answer (thread-probe.ss), 100 when it has none
+(define proc-linux-clk-tck
+  (let ((tck #f))
+    (lambda ()
+      (or tck (let ((t (or (linux-sysconf-clk-tck) 100))) (set! tck t) t)))))
+(define (proc-file-line-value path prefix)   ; the rest of the first line with PREFIX, or #f
+  (guard (e (#t #f))
+    (call-with-input-file path
+      (lambda (port)
+        (let ((pl (string-length prefix)))
+          (let loop ()
+            (let ((line (get-line port)))
+              (cond ((eof-object? line) #f)
+                    ((and (>= (string-length line) pl) (string=? (substring line 0 pl) prefix))
+                     (substring line pl (string-length line)))
+                    (else (loop))))))))))
+(define (proc-words s)
+  (filter (lambda (t) (> (string-length t) 0))
+          (str-literal-split (list->string (map (lambda (c) (if (char=? c #\tab) #\space c))
+                                                (string->list s)))
+                             " ")))
+(define proc-linux-btime
+  (let ((bt #f))
+    (lambda ()
+      (or bt
+          (let* ((v (proc-file-line-value "/proc/stat" "btime "))
+                 (n (and v (string->number (car (proc-words v))))))
+            (set! bt n)
+            n)))))
+(define (proc-linux-uid pid)
+  (let ((v (proc-file-line-value (string-append "/proc/" (number->string pid) "/status") "Uid:")))
+    (and v (pair? (proc-words v)) (string->number (car (proc-words v))))))
+(define (proc-linux-cmdline pid)   ; -> (values command args)
+  (let* ((dir (string-append "/proc/" (number->string pid)))
+         (exe (guard (e (#t #f)) (nio-posix-readlink (string-append dir "/exe"))))
+         (bv (guard (e (#t #f))
+               (call-with-port (open-file-input-port (string-append dir "/cmdline"))
+                 get-bytevector-all)))
+         (argv (and (bytevector? bv)
+                    (let loop ((i 0) (acc '()))
+                      (if (>= i (bytevector-length bv))
+                          (reverse acc)
+                          (let-values (((s j) (proc-bv-cstr bv i (bytevector-length bv))))
+                            (loop j (cons s acc))))))))
+    (values exe (and exe argv (if (pair? argv) (cdr argv) '())))))
+(define (proc-info-linux pid)
+  (guard (e (#t #f))
+    (let* ((s (call-with-port (open-input-file (string-append "/proc/" (number->string pid) "/stat"))
+                get-string-all))
+           (rp (let scan ((i (- (string-length s) 1)))
+                 (cond ((< i 0) #f)
+                       ((char=? (string-ref s i) #\)) i)
+                       (else (scan (- i 1))))))
+           ;; the words after the comm: the first is field 3, the state
+           (f (proc-words (substring s (+ rp 1) (string-length s))))
+           (fld (lambda (n) (string->number (list-ref f (- n 3)))))
+           (tck (proc-linux-clk-tck))
+           (bt (proc-linux-btime)))
+      (let-values (((cmd args) (proc-linux-cmdline pid)))
+        (vector (fld 4)
+                (proc-linux-uid pid)
+                (and bt (+ (* 1000 bt) (quotient (* 1000 (fld 22)) tck)))
+                (quotient (* 1000000000 (+ (fld 14) (fld 15))) tck)
+                cmd args)))))
+
+;; Windows (ProcessHandleImpl_windows.c): a pid's times and image come from a
+;; handle opened for PROCESS_QUERY_LIMITED_INFORMATION, which any user's
+;; process grants; the user needs PROCESS_QUERY_INFORMATION's token, so another
+;; user's process answers its times and command but not its user. There is no
+;; parent pid on the handle: it is the th32ParentProcessID of a Toolhelp
+;; snapshot, which Windows does not clear when the parent exits, so a parent
+;; that started after the child is a reused pid and no parent (parent0's check).
+;; The JVM reads no arguments on Windows, so arguments and commandLine are empty.
+(define-win32-proc proc-win-toolhelp-snapshot
+  "kernel32.dll" "CreateToolhelp32Snapshot" (unsigned-32 unsigned-32) void*)
+(define-win32-proc proc-win-process32-first
+  "kernel32.dll" "Process32FirstW" (void* void*) int)
+(define-win32-proc proc-win-process32-next
+  "kernel32.dll" "Process32NextW" (void* void*) int)
+(define-win32-proc proc-win-get-process-times
+  "kernel32.dll" "GetProcessTimes" (void* void* void* void* void*) int)
+(define-win32-proc proc-win-query-image-name
+  "kernel32.dll" "QueryFullProcessImageNameW" (void* unsigned-32 u8* u8*) int)
+(define-win32-proc proc-win-open-process-token
+  "advapi32.dll" "OpenProcessToken" (void* unsigned-32 u8*) int)
+(define-win32-proc proc-win-get-token-information
+  "advapi32.dll" "GetTokenInformation" (void* int void* unsigned-32 u8*) int)
+(define proc-win-TH32CS-SNAPPROCESS 2)
+(define proc-win-TOKEN-QUERY 8)
+(define proc-win-TokenUser 1)
+(define proc-win-PROCESS-QUERY-INFORMATION #x0400)
+;; FILETIME is 100ns ticks since 1601-01-01; the epoch is 11644473600 s later
+(define proc-win-epoch-ticks 116444736000000000)
+
+;; PROCESSENTRY32W: DWORD dwSize, cntUsage, th32ProcessID; ULONG_PTR
+;; th32DefaultHeapID; DWORD th32ModuleID, cntThreads, th32ParentProcessID;
+;; LONG pcPriClassBase; DWORD dwFlags; WCHAR szExeFile[260] -- 568 bytes on
+;; x64 and arm64 (the heap id aligned to 16), 556 on x86.
+(define proc-win-pe-heap-off (if (eqv? proc-win-ptr-size 8) 16 12))
+(define proc-win-pe-ppid-off (+ proc-win-pe-heap-off proc-win-ptr-size 8))
+(define proc-win-pe-size
+  (let ((n (+ proc-win-pe-ppid-off 12 520)))
+    (* proc-win-ptr-size (quotient (+ n proc-win-ptr-size -1) proc-win-ptr-size))))
+
+;; every (pid . ppid) the system lists, or '() when nothing can be listed
+(define (proc-win-process-list)
+  (let ((snap (proc-win-toolhelp-snapshot)) (first (proc-win-process32-first))
+        (next (proc-win-process32-next)))
+    (if (not (and snap first next))
+        '()
+        (let ((h (snap proc-win-TH32CS-SNAPPROCESS 0)))
+          (if (not (proc-win-handle-ok? h))
+              '()
+              (let ((pe (sa-foreign-alloc proc-win-pe-size)))
+                (dynamic-wind
+                  (lambda () #f)
+                  (lambda ()
+                    (sa-foreign-set! 'unsigned-32 pe 0 proc-win-pe-size)
+                    (let loop ((ok (first h pe)) (acc '()))
+                      (if (= ok 0)
+                          acc
+                          (loop (next h pe)
+                                (cons (cons (sa-foreign-ref 'unsigned-32 pe 8)
+                                            (sa-foreign-ref 'unsigned-32 pe proc-win-pe-ppid-off))
+                                      acc)))))
+                  (lambda () (sa-foreign-free pe) ((proc-win-close-handle) h)))))))))
+
+;; GetProcessTimes on an open handle -> (values start-ms cpu-nanos), each #f
+;; when unknown
+(define (proc-win-times h)
+  (let ((gt (proc-win-get-process-times)) (ft (sa-foreign-alloc 32)))
+    (dynamic-wind
+      (lambda () #f)
+      (lambda ()
+        (if (and gt (not (= 0 (gt h ft (+ ft 8) (+ ft 16) (+ ft 24)))))
+            (let ((created (sa-foreign-ref 'unsigned-64 ft 0)))
+              (values (and (> created proc-win-epoch-ticks)
+                           (quotient (- created proc-win-epoch-ticks) 10000))
+                      (* 100 (+ (sa-foreign-ref 'unsigned-64 ft 16)
+                                (sa-foreign-ref 'unsigned-64 ft 24)))))
+            (values #f #f)))
+      (lambda () (sa-foreign-free ft)))))
+
+;; a pid's start in ms, or #f when it cannot be opened
+(define (proc-win-start-ms pid)
+  (proc-win-with-pid-handle pid proc-win-PROCESS-QUERY-LIMITED-INFORMATION
+    (lambda (hs) (let-values (((start cpu) (proc-win-times (car hs)))) start))))
+
+(define (proc-win-image-name h)
+  (let ((q (proc-win-query-image-name)) (buf (make-bytevector 2048 0)) (len (make-bytevector 4 0)))
+    (bytevector-u32-set! len 0 1024 (endianness little))
+    (and q (not (= 0 (q h 0 buf len)))
+         (win32-wide-bv->string buf (bytevector-u32-ref len 0 (endianness little))))))
+
+;; DOMAIN\name of the process's token user, as procToUser builds it. The
+;; TOKEN_USER goes in foreign memory: its first field points at the SID inside
+;; that same buffer, which a bytevector could move away from.
+(define (proc-win-user pid)
+  (let ((opt (proc-win-open-process-token)) (gti (proc-win-get-token-information))
+        (look (win32-lookup-account-sid-w)))
+    (and opt gti look
+         (proc-win-with-pid-handle pid proc-win-PROCESS-QUERY-INFORMATION
+           (lambda (hs)
+             (let ((tokp (make-bytevector 8 0)))
+               (and (not (= 0 (opt (car hs) proc-win-TOKEN-QUERY tokp)))
+                    (let ((tok (proc-win-bv-ptr tokp)) (tu (sa-foreign-alloc 512)))
+                      (dynamic-wind
+                        (lambda () #f)
+                        (lambda ()
+                          (and (not (= 0 (gti tok proc-win-TokenUser tu 512 (make-bytevector 4 0))))
+                               (proc-win-sid-name look (sa-foreign-ref 'uptr tu 0))))
+                        (lambda () (sa-foreign-free tu) ((proc-win-close-handle) tok)))))))))))
+(define (proc-win-bv-ptr bv)
+  (if (= proc-win-ptr-size 8)
+      (bytevector-u64-ref bv 0 (endianness little))
+      (bytevector-u32-ref bv 0 (endianness little))))
+(define (proc-win-sid-name look sid)
+  (let ((name (make-bytevector 1024 0)) (nlen (make-bytevector 4 0))
+        (dom (make-bytevector 1024 0)) (dlen (make-bytevector 4 0))
+        (use (make-bytevector 4 0)))
+    (bytevector-u32-set! nlen 0 512 (endianness little))
+    (bytevector-u32-set! dlen 0 512 (endianness little))
+    (and (not (= 0 (look 0 sid name nlen dom dlen use)))
+         (let ((d (win32-wide-bv->string dom 512)) (u (win32-wide-bv->string name 512)))
+           (if (string=? d "") u (string-append d "\\" u))))))
+
+;; #(ppid user start-ms cpu-nanos command args) for a running pid, ppid and args
+;; #f (parent reads the snapshot itself); #f when the pid cannot be opened or
+;; has exited, as a reaped pid answers on the other hosts
+(define (proc-info-windows pid)
+  (let ((w (proc-win-wait-single)))
+    (and w
+         (proc-win-with-pid-handle pid
+           (bitwise-ior proc-win-PROCESS-QUERY-LIMITED-INFORMATION proc-win-SYNCHRONIZE-ACCESS)
+           (lambda (hs)
+             (let ((h (car hs)))
+               (and (not (= (w h 0) proc-win-WAIT-OBJECT-0))
+                    (let-values (((start cpu) (proc-win-times h)))
+                      (vector #f (proc-win-user pid) start cpu (proc-win-image-name h) #f)))))))))
+
+;; the parent pid from a snapshot, or #f: the entry's ppid, unless that process
+;; started after this one (a reused pid)
+(define (proc-win-ppid pid)
+  (let ((e (assv pid (proc-win-process-list))))
+    (and e (> (cdr e) 0)
+         (let ((ps (proc-win-start-ms (cdr e))) (cs (proc-win-start-ms pid)))
+           (and (not (and ps cs (> ps cs))) (cdr e))))))
+
+;; children by parent from one snapshot, dropping a child that started before
+;; its listed parent (that parent's pid was reused)
+(define (proc-win-children-map)
+  (let ((tbl (make-eqv-hashtable)) (starts (make-eqv-hashtable)))
+    (define (start p)
+      (let ((v (hashtable-ref starts p 'none)))
+        (if (eq? v 'none)
+            (let ((s (proc-win-start-ms p))) (hashtable-set! starts p s) s)
+            v)))
+    (for-each
+      (lambda (e)
+        (let ((pid (car e)) (pp (cdr e)))
+          (when (and (> pp 0) (not (= pid pp)))
+            (hashtable-set! tbl pp (cons pid (hashtable-ref tbl pp '()))))))
+      (proc-win-process-list))
+    (lambda (p)
+      (let ((ps (start p)))
+        (filter (lambda (c) (let ((cs (start c))) (not (and ps cs (< cs ps)))))
+                (hashtable-ref tbl p '()))))))
+(define (proc-os-info pid)
+  (and (> pid 0)
+       (cond (proc-pidinfo (proc-info-darwin pid))
+             ((eq? (sa-os-family) 'linux) (proc-info-linux pid))
+             (proc-win? (proc-info-windows pid))
+             (else #f))))
+
+;; ProcessHandle.parent: empty when the ppid is unknown or 0, or names nothing
+;; alive (the JVM's get(ppid)). A pid that is gone has no ppid to read.
+(define (proc-handle-parent pid)
+  (let ((pp (if proc-win?
+                (and (> pid 0) (proc-win-ppid pid))
+                (let ((r (proc-os-info pid))) (and r (vector-ref r 0))))))
+    (if (and (fixnum? pp) (> pp 0) (proc-pid-alive? pp))
+        (jt-optional #t (make-proc-handle pp))
+        jt-optional-empty)))
+
+;; ProcessHandle.Info: a snapshot taken when info() is called, as on the JVM.
+;; State: #(user command args start-ms cpu-nanos), each #f when unknown.
+(define (make-proc-info pid)
+  (let ((r (proc-os-info pid)))
+    (make-jhost "process-handle-info"
+      (if r
+          ;; a uid on POSIX, already the account name on Windows
+          (vector (let ((uid (vector-ref r 1)))
+                    (cond ((string? uid) uid)
+                          (uid (or (nio-uid->name uid) (number->string uid)))
+                          (else #f)))
+                  (vector-ref r 4) (vector-ref r 5) (vector-ref r 2) (vector-ref r 3))
+          (vector #f #f #f #f #f)))))
+(define (proc-info-field self i) (vector-ref (jhost-state self) i))
+(define (proc-opt x) (if x (jt-optional #t x) jt-optional-empty))
+(define (proc-info-start self)
+  (let ((ms (proc-info-field self 3)))
+    (and ms (> ms 0) (mk-instant ms))))
+(define (proc-info-cpu self)
+  (let ((ns (proc-info-field self 4)))
+    (and ns (host-static-call "java.time.Duration" "ofNanos" ns))))
+;; commandLine: the command and arguments joined with spaces when both are
+;; known (ProcessHandleImpl.Info.commandLine)
+(define (proc-info-cmdline self)
+  (let ((c (proc-info-field self 1)) (a (proc-info-field self 2)))
+    (and c a (string-append c " " (proc-join " " a)))))
+
+(register-host-methods! "process-handle-info"
+  (list (cons "user"             (lambda (self) (proc-opt (proc-info-field self 0))))
+        (cons "command"          (lambda (self) (proc-opt (proc-info-field self 1))))
+        (cons "arguments"        (lambda (self)
+                                   (let ((a (proc-info-field self 2)))
+                                     (if a
+                                         (jt-optional #t (make-jolt-array (list->vector a) na-string-kind))
+                                         jt-optional-empty))))
+        (cons "commandLine"      (lambda (self) (proc-opt (proc-info-cmdline self))))
+        (cons "startInstant"     (lambda (self) (proc-opt (proc-info-start self))))
+        (cons "totalCpuDuration" (lambda (self) (proc-opt (proc-info-cpu self))))
+        ;; ProcessHandleImpl.Info.toString: the fields it knows, bracketed
+        (cons "toString"
+          (lambda (self)
+            (let ((u (proc-info-field self 0)) (c (proc-info-field self 1))
+                  (a (proc-info-field self 2)) (i (proc-info-start self)) (d (proc-info-cpu self)))
+              (string-append "["
+                (proc-join ", "
+                  (filter values
+                    (list (and u (string-append "user: Optional[" u "]"))
+                          (and c (string-append "cmd: " c))
+                          (and a (pair? a) (string-append "args: [" (proc-join ", " a) "]"))
+                          (and i (string-append "startTime: Optional[" (jolt-str-render-one i) "]"))
+                          (and d (string-append "totalTime: Optional[" (jolt-str-render-one d) "]")))))
+                "]"))))))
+
 (define (proc-handle-destroy! pid sig)
   (cond (proc-win? (proc-win-pid-terminate! pid))
         (proc-kill (proc-kill pid sig) #t)
@@ -2797,7 +3455,9 @@
         ;; ProcessHandleImpl.toString is the pid and nothing else
         (cons "toString" (lambda (self) (number->string (jhost-state self))))
         (cons "descendants" (lambda (self)
-          (apply jolt-vector (map make-proc-handle (proc-descendants (jhost-state self))))))))
+          (apply jolt-vector (map make-proc-handle (proc-descendants (jhost-state self))))))
+        (cons "parent" (lambda (self) (proc-handle-parent (jhost-state self))))
+        (cons "info"   (lambda (self) (make-proc-info (jhost-state self))))))
 
 ;; ...and the CLASS. Everything above has answered since #600, and
 ;; Process.toHandle builds one, but java.lang.ProcessHandle had a tag row
@@ -2934,10 +3594,11 @@
         ;; is what the collector has reserved from the OS (the JVM's totalMemory)
         ;; and bytes-allocated is what is live inside it, so free is the
         ;; difference. criterium reads all four for its report, and without them a
-        ;; benchmark namespace crashes rather than running.
-        (cons "totalMemory" (lambda (self) (->num (sa-total-memory-bytes))))
-        (cons "freeMemory"
-          (lambda (self) (->num (max 0 (- (sa-total-memory-bytes) (sa-bytes-allocated))))))
+        ;; benchmark namespace crashes rather than running. Both leave out the
+        ;; runtime's own memory, as maxMemory's ceiling does (rt.ss
+        ;; jolt-heap-total-bytes) and as the JVM's leave out code and metaspace.
+        (cons "totalMemory" (lambda (self) (->num (jolt-heap-total-bytes))))
+        (cons "freeMemory" (lambda (self) (->num (jolt-heap-free-bytes))))
         ;; maxMemory is -Xmx on the JVM. jolt has a ceiling of its own now
         ;; (rt.ss jolt-install-gc-policy!, 25% of RAM by default, the same
         ;; share MaxRAMPercentage uses), so report that. Long/MAX_VALUE is still

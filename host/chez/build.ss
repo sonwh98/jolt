@@ -19,6 +19,7 @@
 
 (load "host/chez/emit-image.ss")
 (load "host/chez/dce.ss")
+(load "host/chez/host-dce.ss")
 ;; The build's own subprocesses that need no shell: PATH lookups and fixed-argv
 ;; tools (jolt-which, jolt-run-capture), and the compile workers.
 (load "host/chez/spawn.ss")
@@ -796,7 +797,8 @@
 ;; --- runtime manifest (mirrors host/chez/cli.ss's load order) ---------------
 ;; A line is either literal Scheme text to inline, or a tag whose emission the build
 ;; controls: 'prelude (the clojure.core blob, replaced by the shaken core under
-;; tree-shake), 'image + 'compile-eval (the compiler, dropped for a no-eval app).
+;; tree-shake), 'image + 'interp + 'compile-eval (the compiler & Tier-0 interpreter,
+;; dropped for a no-eval app).
 ;; Tagging keeps the splice/drop decisions off fragile substring matching.
 (define bld-runtime-manifest
   (list
@@ -813,6 +815,7 @@
     "(set-chez-ns! \"user\")"
     "(load \"host/chez/host-contract.ss\")"
     'image
+    'interp
     'compile-eval
     "(load \"host/chez/cli-core.ss\")"
     "(load \"host/chez/png.ss\")"
@@ -825,6 +828,7 @@
 (define bld-tagged-loads
   '((prelude . "(load \"host/chez/seed/prelude.ss\")")
     (image . "(load \"host/chez/seed/image.ss\")")
+    (interp . "(load \"host/chez/interp.ss\")")
     (compile-eval . "(load \"host/chez/compile-eval.ss\")")))
 
 ;; A single-line top-level `(load "PATH")` -> PATH, else #f. Only STRING-LITERAL
@@ -892,9 +896,12 @@
 ;; compiler (it can eval anything), else those whose triggers — a class, a static
 ;; member, a method name (lazy-shims-index.ss) — appear as a string literal in the
 ;; program's emitted code, which is how the back end spells every class and member
-;; reference. The runtime's own code reaches no lazy class by name
-;; (tools/lazy-shims-gen.ss rule "eager-name"), so the program's code is the whole
-;; question.
+;; reference, and a var's name, which is how it spells a var reference. The
+;; runtime's own code reaches no lazy class by name (tools/lazy-shims-gen.ss rule
+;; "eager-name"), so the program's code is the whole question. A file kept here
+;; loads at its place in the boot, not on first use, so a var it re-roots
+;; (nio-watch.ss's __close) has its final root before any direct-linked site
+;; hoists it.
 (define (bld-lazy-shims-for-app app-strs keep-all?)
   (if keep-all?
       (lambda (path) #t)
@@ -906,7 +913,14 @@
                 (exists (lambda (n) (hashtable-ref lits n #f))
                         (append (lazy-shim-row-field row 'classes)
                                 (map cadr (lazy-shim-row-field row 'statics))
-                                (lazy-shim-row-field row 'methods)))))))))
+                                (lazy-shim-row-field row 'methods)
+                                ;; a var reference is emitted as its ns and name literals
+                                (map bld-var-key-name (lazy-shim-row-field row 'vars))))))))))
+(define (bld-var-key-name k)
+  (let loop ((i 0))
+    (cond ((= i (string-length k)) k)
+          ((char=? (string-ref k i) #\/) (substring k (+ i 1) (string-length k)))
+          (else (loop (+ i 1))))))
 ;; Every string literal in Scheme source text S, into table H. Enough of the
 ;; reader for emitted code: "…" with \ escapes, #\c characters skipped, ; comments.
 (define (bld-string-literals! s h)
@@ -992,9 +1006,12 @@
 ;; hello's boot peak from 43MB to 47MB, and jolt held a 12MB chunk with one
 ;; segment in use. At 256KB a block is ~1.2MB and fits a standard chunk: the
 ;; same app peaks at 41MB whatever the layout, for 0.3MB more binary (1.5%
-;; on jolt itself) and under 2% on startup.
+;; on jolt itself) and under 2% on startup. Each app unit is segmented the same
+;; way, between its declarations and init chunks (bld-emit-app-unit!). The app
+;; half keeps inspector information, so its blocks are bigger for the same
+;; source: 3.1-3.8MB for a 1.3MB closed-world app unit on tpb32b.
 (define bld-segment-source-bytes (* 256 1024))
-(define bld-segment-out #f)        ; the port bld-emit-runtime is segmenting
+(define bld-segment-out #f)        ; the port being segmented (runtime or an app unit)
 (define bld-segment-pending 0)     ; source bytes emitted since the last break
 (define (bld-segment-count! out n)
   (when (eq? out bld-segment-out)
@@ -1079,10 +1096,140 @@
        (put-string out line) (put-string out "\n")
        (bld-segment-count! out (+ (string-length line) 1))))))
 
+;; --- lazy units of the seed (#2196) -------------------------------------------
+;; The jolt binary leaves two parts of the seed out of its boot and loads each
+;; the first time it is reached (ns.ss register-lazy-ns-unit!):
+;;
+;;   compiler-back  the image's back half: the passes and the emitter, which only
+;;                  a compile runs (compile-eval.ss)
+;;   prelude-tools  the prelude's clojure.pprint, clojure.repl and clojure.main,
+;;                  which a JVM does not load before they are required either
+;;
+;; BLD-SEED-SPLIT-DIR, when set, is where each unit's forms go, as NAME.scm;
+;; build-jolt.ss compiles them to the embedded fasls "lazy:NAME". #f, the default,
+;; inlines the whole seed: an app build, the dev and gate boots.
+(define bld-seed-split-dir #f)
+(define (bld-seed-unit-scm name) (string-append bld-seed-split-dir "/" name ".scm"))
+;; Under the back's prefixes, the namespaces evaluation calls into all the same,
+;; each with its sub-namespaces: Tier-0's constant folding, numeric annotation
+;; and munging (interp.ss t0-const-fold-fn, t0-numeric-annotate-fn,
+;; t0-munge-name-fn), and the success-type checker every compiled form goes
+;; through, whose errors fail the form (compile-eval.ss jolt-check-run!).
+(define bld-image-front-keep
+  '("jolt.passes.fold" "jolt.passes.numeric" "jolt.backend-scheme.names"
+    "jolt.passes.types"))
+(define (bld-ns-under? prefix nm)
+  (let ((pn (string-length prefix)) (n (string-length nm)))
+    (or (string=? prefix nm)
+        (and (> n pn) (string=? (substring nm 0 pn) prefix)
+             (char=? (string-ref nm pn) #\.)))))
+(define (bld-image-back-ns? nm)
+  (and (not (exists (lambda (k) (bld-ns-under? k nm)) bld-image-front-keep))
+       (or (bld-ns-under? "jolt.passes" nm) (bld-ns-under? "jolt.backend-scheme" nm))))
+(define bld-prelude-tools-namespaces '("clojure.pprint" "clojure.repl" "clojure.main"))
+(define (bld-prelude-tools-ns? nm) (and (member nm bld-prelude-tools-namespaces) #t))
+(define (bld-image-text-index hay needle)
+  (let ((hn (string-length hay)) (nn (string-length needle)))
+    (let loop ((i 0))
+      (cond ((> (+ i nn) hn) #f)
+            ((and (char=? (string-ref hay i) (string-ref needle 0))
+                  (string=? (substring hay i (+ i nn)) needle))
+             i)
+            (else (loop (+ i 1)))))))
+;; The text of TEXT from START up to the first STOP character.
+(define (bld-text-until text start stop)
+  (let loop ((j start))
+    (if (or (>= j (string-length text)) (char=? (string-ref text j) stop))
+        (substring text start j)
+        (loop (+ j 1)))))
+;; Image: the namespace a top-level form opens, or #f. Each namespace's forms
+;; start with the (create-ns 'NAME) its ns form lowered to.
+(define bld-image-create-ns-mark
+  "(var-deref \"clojure.core\" \"create-ns\") (jolt-symbol #f \"")
+(define (bld-image-form-ns text)
+  (let ((i (bld-image-text-index text bld-image-create-ns-mark)))
+    (and i (bld-text-until text (+ i (string-length bld-image-create-ns-mark)) #\"))))
+;; Prelude: the namespace of the first thing a top-level form defines, or #f for
+;; a form that defines nothing. The prelude opens no namespaces; each definition
+;; names its own.
+(define bld-prelude-def-marks
+  '(("def-var-with-meta! \"" . #\") ("def-var! \"" . #\") ("declare-var! \"" . #\")
+    ("def-var-linked! \"" . #\") ("(define jv$" . #\/) ("\"jfn$" . #\/)))
+(define (bld-prelude-form-ns text)
+  (let loop ((ms bld-prelude-def-marks) (best #f) (best-ns #f))
+    (if (null? ms)
+        best-ns
+        (let ((i (bld-image-text-index text (caar ms))))
+          (if (and i (or (not best) (< i best)))
+              (loop (cdr ms) i (bld-text-until text (+ i (string-length (caar ms))) (cdar ms)))
+              (loop (cdr ms) best best-ns))))))
+;; Does TEXT name namespace NM: a direct-linked global, or NM as a string
+;; argument (a var by name, a doc attach)?
+(define (bld-text-names-ns? text nm)
+  (or (bld-image-text-index text (string-append "jv$" nm "/"))
+      (bld-image-text-index text (string-append "\"" nm "\" \""))
+      (bld-image-text-index text (string-append "\"" nm "\")"))))
+;; Inline LINE's seed file to OUT, except the forms of the unit NAME: those go to
+;; NAME.scm, and a registration of the unit is baked in after the rest. FORM-NS
+;; gives a form's namespace (#f: the previous form's); UNIT-NS? says whether a
+;; namespace is the unit's. ADOPT?: a form outside the unit that names one of its
+;; namespaces without defining anything (the prelude's doc attaches) moves into
+;; the unit, to run when it loads; without ADOPT? such a form stops the build.
+;; Either way no form left in the boot names the unit: its vars do not exist
+;; until the unit loads, and a reference made before that would see none.
+(define (bld-emit-seed-split! line out name form-ns unit-ns? adopt?)
+  (let ((path (bld-load-path line))
+        (unit (open-output-file (bld-seed-unit-scm name) 'replace))
+        (st (bld-make-form-state))
+        (cur #f) (form '()) (unit-nses '()) (eager '()) (adopted '()))
+    (for-each
+      (lambda (l)
+        (set! form (cons l form))
+        (when (bld-scan-line! st l)
+          (let* ((text (apply string-append (map (lambda (x) (string-append x "\n")) (reverse form))))
+                 (nm (form-ns text)))
+            (set! form '())
+            (when nm (set! cur nm))
+            (if (and cur (unit-ns? cur))
+                (begin
+                  (unless (member cur unit-nses) (set! unit-nses (cons cur unit-nses)))
+                  (put-string unit text))
+                (set! eager (cons (cons text nm) eager))))))
+      (bld-file-lines path))
+    (unless (and (null? form) (bld-form-state-clean? st))
+      (error 'jolt-build "lost track of top-level forms splitting" path))
+    (when (null? unit-nses)
+      (error 'jolt-build (string-append "no forms of the lazy unit " name " in") path))
+    (for-each
+      (lambda (e)
+        (let* ((text (car e))
+               (named (filter (lambda (nm) (bld-text-names-ns? text nm)) unit-nses)))
+          (cond
+            ((null? named)
+             (put-string out text)
+             (bld-segment-count! out (string-length text))
+             (bld-segment-break! out))
+            ((and adopt? (not (cdr e)))
+             (set! adopted (cons text adopted)))
+            (else
+             (error 'jolt-build
+                    (string-append "a form left in the boot names " (car named)
+                                   ", which the binary loads only with the lazy unit "
+                                   name "; move what it uses out of that namespace or"
+                                   " the form into the unit"))))))
+      (reverse eager))
+    (for-each (lambda (text) (put-string unit text)) (reverse adopted))
+    (close-port unit)
+    (put-string out (string-append "(register-lazy-ns-unit! " (ei-str-lit name) " '("))
+    (for-each (lambda (nm) (put-string out (ei-str-lit nm)) (put-string out " "))
+              (reverse unit-nses))
+    (put-string out "))\n")
+    (bld-segment-break! out)))
+
 ;; Inline the runtime manifest, dispatching on the manifest tags. core-strs (the
 ;; shaken clojure.core defs, or #f) replaces the 'prelude blob; drop-compiler? (a
-;; closed AOT app that never compiles from source) omits 'image + 'compile-eval —
-;; the analyzer/back end are dead weight in the binary (~0.8MB).
+;; closed AOT app that never compiles from source) omits 'image + 'interp +
+;; 'compile-eval — the analyzer/back end/interpreter are dead weight in the binary.
 (define (bld-emit-runtime out drop-compiler? core-strs)
   (set! bld-segment-out out)
   (set! bld-segment-pending 0)
@@ -1102,14 +1249,23 @@
                                  core-strs)
                        #t)
                      (begin
-                       (bld-inline-line (cdr (assq 'prelude bld-tagged-loads)) out 0)
+                       (if bld-seed-split-dir
+                           (bld-emit-seed-split! (cdr (assq 'prelude bld-tagged-loads)) out
+                                                 "prelude-tools" bld-prelude-form-ns
+                                                 bld-prelude-tools-ns? #t)
+                           (bld-inline-line (cdr (assq 'prelude bld-tagged-loads)) out 0))
                        #t)))
-                ((memq entry '(image compile-eval))
-                 (if drop-compiler?
-                     #f
-                     (begin
-                       (bld-inline-line (cdr (assq entry bld-tagged-loads)) out 0)
-                       #t)))
+                ((memq entry '(image interp compile-eval))
+                 (cond
+                   (drop-compiler? #f)
+                   ((and (eq? entry 'image) bld-seed-split-dir)
+                    (bld-emit-seed-split! (cdr (assq entry bld-tagged-loads)) out
+                                          "compiler-back" bld-image-form-ns
+                                          bld-image-back-ns? #f)
+                    #t)
+                   (else
+                    (bld-inline-line (cdr (assq entry bld-tagged-loads)) out 0)
+                    #t)))
                 (else
                  (bld-inline-line entry out 0)
                  #t))))
@@ -1420,6 +1576,20 @@
 ;; jv$ name is unique to its var, so the occurrence is unambiguous; exactly one
 ;; is required, and a miss fails the build rather than silently leaving a define
 ;; that would become an illegal internal definition.
+;;
+;; The same pass drops each linked def's setter, (lambda (v) (set! nm v)), for
+;; #f: nm is a top-level binding of the interaction environment here, so
+;; var-root-set! (rt.ss) writes a new root through set-top-level-value! on the
+;; symbol def-var-linked! records anyway. The closure was one more lambda per
+;; app def, run only if something writes the root: chequer's 3761 defs carried
+;; 190KB of binary and 0.8MB of static heap for alter-var-root and friends.
+(define (bld-drop-linked-setter str n)
+  (let* ((pat (string-append " (lambda (v) (set! " n " v)) "))
+         (at (bld-find-substring str pat 0)))
+    (if at
+        (string-append (substring str 0 at) " #f "
+                       (substring str (fx+ at (string-length pat)) (string-length str)))
+        str)))
 (define (bld-defer-app-strs app-strs)
   (let loop ((rest app-strs) (decls '()) (bodies '()))
     (if (null? rest)
@@ -1439,10 +1609,12 @@
                               (error 'bld-defer-app-strs "no (define …) text for" nm))
                             (when (bld-find-substring str pat (fx+ at 1))
                               (error 'bld-defer-app-strs "ambiguous (define …) text for" nm))
-                            (string-append (substring str 0 at)
-                                           "(set! " n " "
-                                           (substring str (fx+ at (string-length pat))
-                                                      (string-length str)))))
+                            (bld-drop-linked-setter
+                              (string-append (substring str 0 at)
+                                             "(set! " n " "
+                                             (substring str (fx+ at (string-length pat))
+                                                        (string-length str)))
+                              n)))
                         s names)
                       bodies)))))) 
 
@@ -1493,9 +1665,29 @@
                (after (let drop ((r rest) (i 0))
                         (if (or (null? r) (fx= i bld-app-init-chunk)) r (drop (cdr r) (fx+ i 1))))))
           (put-string out (string-append "(define (" nm ")\n"))
-          (for-each (lambda (s) (put-string out s) (put-string out "\n")) chunk)
+          (for-each (lambda (s)
+                      (put-string out s) (put-string out "\n")
+                      (bld-segment-count! out (+ (string-length s) 1)))
+                    chunk)
           (put-string out ")\n")
+          (bld-segment-break! out)
           (loop after (fx+ k 1) (cons nm names))))))
+
+;; One app unit's forms: DECLS, then BODIES in init chunks. Segmented like the
+;; runtime (see "boot image segments"): without breaks vfasl-convert-file folds
+;; the unit into one entry, and a closed-world app is one unit, so its whole
+;; image needed one contiguous buffer at boot (14.6MB on a 32-bit target, #2079).
+(define (bld-emit-app-unit! out tag decls bodies)
+  (set! bld-segment-out out)
+  (set! bld-segment-pending 0)
+  (for-each (lambda (s)
+              (put-string out s) (put-string out "\n")
+              (bld-segment-count! out (+ (string-length s) 1))
+              (bld-segment-break! out))
+            decls)
+  (let ((names (bld-emit-app-chunks out tag bodies)))
+    (set! bld-segment-out #f)
+    names))
 
 (define (bld-ns-prelude ns-name src)
   (let ((acc (list (string-append "(set-chez-ns! " (ei-str-lit ns-name) ")")))
@@ -2904,6 +3096,9 @@
                     (and drop-compiler? (not bld-nt?))))))
 
 (define (build-binary entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)
+  (parameterize ((jolt-check-in-build #t))
+    (build-binary* entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)))
+(define (build-binary* entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)
   (ei-profile-init!)
   (bld-check-includes! includes)
   (let ((out-path (bld-output-path out-path library?)))
@@ -3267,8 +3462,7 @@
                           (when split?
                             (put-string gout (string-append ";; app unit: " (caar gs) "\n")))
                           (let-values (((decls bodies) (bld-defer-app-strs (cdar gs))))
-                            (for-each (lambda (s) (put-string gout s) (put-string gout "\n")) decls)
-                            (let ((ns-names (bld-emit-app-chunks gout (bld-unit-tag (caar gs)) bodies)))
+                            (let ((ns-names (bld-emit-app-unit! gout (bld-unit-tag (caar gs)) decls bodies)))
                               (when split?
                                 (close-port gout)
                                 ;; a shaken app is one group holding every namespace
@@ -3284,6 +3478,18 @@
           (bld-emit-launcher! out entry-ns mode natives ext-roots library?)
           (close-port out))
         (ei-mark! "write flat.ss")
+        ;; A closed world whose core shook cleanly and which never compiles at
+        ;; run time keeps only the host Scheme its program reaches (host-dce.ss).
+        ;; The runtime half is per-app already when its core is shaken, so the
+        ;; uncached unit is the one rewritten. JOLT_NO_HOST_SHAKE=1 turns it off,
+        ;; for telling a host-shake drop from any other build problem.
+        (when (and split? core-strs drop-compiler? (not library?)
+                   (not (bld-profile-gen?)) (not (getenv "JOLT_NO_HOST_SHAKE")))
+          (let ((r (hdce-shake! rt-ss (cons flat-ss (append group-files (list post-ss))))))
+            (display (string-append "jolt build: host shake kept "
+                                    (number->string (car r)) " of "
+                                    (number->string (cadr r)) " runtime forms\n")))
+          (ei-mark! "host shake"))
         (bld-link! entry-ns out-path mode natives library? drop-compiler? builddir units boot boot-h main-c)
         ;; 5. what the linker kept is only known from the output: a {:lib}
         ;; native has to supply the symbols the app binds
@@ -3647,7 +3853,14 @@
 ;; leave each pruning around the other's files.
 (define (bld-runtime-cache-dir)
   (or (getenv "JOLT_RUNTIME_CACHE_DIR")
-      (string-append (or (getenv "HOME") ".") "/.jolt/runtime-cache")))
+      (string-append (bld-cache-home) "/.jolt/runtime-cache")))
+;; loader.ss's jolt-cache-home, which every jolt that builds has loaded. A gate
+;; that loads build.ss on its own has no runtime to ask, and reads HOME or ".".
+;; The probe is a guard on the reference, as fibers.ss's are: top-level-bound?
+;; is blocklisted outside the target-owned files (portability-check.sh).
+(define (bld-cache-home)
+  (guard (e (#t (let ((h (getenv "HOME"))) (if (and h (fx>? (string-length h) 0)) h "."))))
+    (jolt-cache-home)))
 (define (bld-runtime-cache-enabled?)
   (let ((e (getenv "JOLT_RUNTIME_CACHE")))
     (if (and (string? e) (fx>? (string-length e) 0))
@@ -4037,7 +4250,7 @@
 ;; moves it; JOLT_BUILD_JOBS caps the children (1 = compile in process).
 (define (bld-build-cache-dir)
   (or (getenv "JOLT_BUILD_CACHE_DIR")
-      (string-append (or (getenv "HOME") ".") "/.jolt/build-cache")))
+      (string-append (bld-cache-home) "/.jolt/build-cache")))
 (define (bld-env-off? name)
   (let ((e (getenv name)))
     (and (string? e)
@@ -4347,7 +4560,7 @@
         (bld-relink-stub builddir native-link out-path)
         (jolt-spill-embedded! "stub/launcher" out-path))
     ;; link: stub bytes ++ boot ++ frame, then make it executable.
-    (jolt-append-payload! out-path (read-file-bytes boot))
+    (jolt-append-payload-file! out-path boot)
     (jolt-chmod-755 out-path)
     (ei-mark! "stub + payload link")
     (display (string-append "jolt build: wrote " out-path "\n"))

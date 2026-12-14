@@ -466,6 +466,9 @@
     ;; ── jolt's own refusals of patterns the JVM compiles (known-divergences.edn) ──
     ("\\N{NULL}" "\\N{name} is unsupported on jolt (no Unicode character name table) near index 1\n\\N{NULL}\n ^")
     ("\\X" "\\X (extended grapheme cluster) is unsupported on jolt near index 1\n\\X\n ^")
+    ;; \G compiles since #2041 (an anchor at the end of the previous match); in a
+    ;; class it is the JVM's own error
+    ("\\G" #f) ("a\\G\\d" #f)
     ("\\p{InGreek}" "\\p{InGreek} is unsupported on jolt (no Unicode block table for it) near index 10\n\\p{InGreek}\n          ^")
     ("\\p{IsLatin}" "\\p{IsLatin} is unsupported on jolt (no Unicode script or property table for it) near index 10\n\\p{IsLatin}\n          ^")
     ))

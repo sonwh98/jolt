@@ -24,6 +24,7 @@
 (define rdr-kw-jolt-tagged (keyword "jolt" "tagged"))
 (define rdr-kw-value (keyword #f "value"))
 (define rdr-kw-tag   (keyword #f "tag"))
+(define rdr-kw-param-tags (keyword #f "param-tags"))
 (define rdr-kw-form  (keyword #f "form"))
 
 ;; A unique sentinel meaning "no form here" (EOF, or a close delimiter that the
@@ -161,9 +162,14 @@
   ;; point, exponent marker, sign and slash are handled by the alphanumeric
   ;; test itself — none of them is alphanumeric except e/E, which is only a
   ;; marker when the token has no hex or radix prefix.
+  ;; The x is found past any underscores after the 0, so 0_x52 puts its
+  ;; underscore against the marker and is refused like 0x_52.
   (let* ((hex? (and (>= blen 2) (char=? (string-ref body 0) #\0)
-                    (let ((c (string-ref body 1)))
-                      (or (char=? c #\x) (char=? c #\X)))))
+                    (let skip ((k 1))
+                      (cond ((>= k blen) #f)
+                            ((char=? (string-ref body k) #\_) (skip (+ k 1)))
+                            ((let ((c (string-ref body k))) (or (char=? c #\x) (char=? c #\X))) k)
+                            (else #f)))))
          (ri (and (not hex?)
                   (let loop ((i 0))
                     (cond ((>= i blen) #f)
@@ -172,7 +178,7 @@
                            i)
                           (else (loop (+ i 1)))))))
          (acc '()))
-    (when hex? (set! acc (cons 1 acc)))
+    (when hex? (set! acc (cons hex? acc)))
     (when (and ri (> ri 0)) (set! acc (cons ri acc)))
     ;; A trailing N (bigint) or M (bigdecimal) is a suffix, not a digit.
     (when (> blen 0)
@@ -314,7 +320,14 @@
                (raw-len (string-length raw))
                (has-bigint (and (> raw-len 0) (char=? (string-ref raw (- raw-len 1)) #\N)))
                (digits (if has-bigint (substring raw 0 (- raw-len 1)) raw))
-               (h (string->number digits 16)))
+               ;; hex digits and nothing else: Chez's string->number would
+               ;; take 1F. as a double and a sign or slash as well (0x1F. is
+               ;; an invalid number on the JVM)
+               (h (and (fx>? (string-length digits) 0)
+                       (let loop ((k 0))
+                         (or (fx=? k (string-length digits))
+                             (and (rdr-hexdigit (string-ref digits k)) (loop (fx+ k 1)))))
+                       (string->number digits 16))))
           (and h (* sign h))))
       ;; radix NrDDD (Clojure 2r1010 / 16rFF / 36rZ): N in decimal, DDD in base N
        ((let ((ri (or (rdr-string-index-char body #\r) (rdr-string-index-char body #\R))))
@@ -322,9 +335,19 @@
         => (lambda (ri)
              (let* ((raw (substring body (+ ri 1) blen))
                     (raw-len (string-length raw))
-                    (has-bigint (and (> raw-len 0) (char=? (string-ref raw (- raw-len 1)) #\N)))
-                    (digits (if has-bigint (substring raw 0 (- raw-len 1)) raw))
-                    (radix (string->number (substring body 0 ri))))
+                    ;; the base is [1-9][0-9]? as in the JVM's intPat, so 010r10
+                    ;; and 1e1r1 are invalid numbers, not base 8 and 10.0
+                    (radix (and (<= ri 2)
+                                (not (char=? (string-ref body 0) #\0))
+                                (rdr-all-digits? body 0 ri)
+                                (string->number (substring body 0 ri))))
+                    ;; A trailing N is jolt's no-op bigint suffix (2r1010N, a
+                    ;; superset: the JVM raises) only where N is not a digit. From
+                    ;; base 24 up it is digit 23, and the JVM reads 36rN as 23 and
+                    ;; 36r1N as 59, so it stays part of the number there.
+                    (has-bigint (and (> raw-len 0) (char=? (string-ref raw (- raw-len 1)) #\N)
+                                     (integer? radix) (< radix 24)))
+                    (digits (if has-bigint (substring raw 0 (- raw-len 1)) raw)))
                (and radix (integer? radix) (>= radix 2) (<= radix 36)
                     (let ((v (rdr-parse-radix digits radix)))
                       (and v (* sign v)))))))
@@ -340,7 +363,9 @@
       ;; a leading zero on a plain multi-digit integer is invalid (the octal
       ;; branch above accepted real octals; 08/09 match the JVM's trailing
       ;; "invalid number" alternative)
-      ((and (>= blen 2) (char=? (string-ref body 0) #\0) (rdr-all-digits? body 1 blen))
+      ;; 08N as well: intPat's 0[0-9]+ alternative takes the N suffix too
+      ((and (>= blen 2) (char=? (string-ref body 0) #\0)
+            (rdr-all-digits? body 1 (if (char=? (string-ref body (- blen 1)) #\N) (- blen 1) blen)))
        #f)
       ;; bigint suffix N — must be an exact integer (reject floats like 1e2N)
       ((and (> blen 1) (char=? (string-ref body (- blen 1)) #\N))
@@ -455,30 +480,28 @@
 ;; backslash already consumed; read a Clojure character literal.
 (define (rdr-read-char s i end start)
   (when (>= i end) (rdr-eof-error s i "EOF while reading character"))
+  ;; CharacterReader reads a whole token after the backslash: its first
+  ;; character whatever it is, then up to whitespace or a terminating macro. A
+  ;; one-character token is that character and a longer one must be a name, so
+  ;; \12 and \a-b are refused whole rather than read as \1 2 and \a -b.
   (let ((c0 (string-ref s i)))
-    (if (char-alphabetic? c0)
-        ;; named / unicode / single-letter: collect the alnum run
-        (let loop ((j (+ i 1)))
-          (if (and (< j end)
-                   (let ((c (string-ref s j)))
-                     (or (char-alphabetic? c) (char-numeric? c))))
-              (loop (+ j 1))
-              (let ((name (substring s i j)))
-                ;; The character name is a token too, so in edn it may not run
-                ;; into an @ ` or ~ — \a@ is a constituent error there, not the
-                ;; character \a with the rest of the input dropped. (A literal
-                ;; \@ is still fine: the reference checks the name's FIRST
-                ;; character only when a form starts there, never after \.)
-                (when (and (< j end) (rdr-nonconstituent? (string-ref s j)) (rdr-edn-mode))
-                  (rdr-error-class s j "java.lang.RuntimeException"
-                                   (keyword "read" "invalid-constituent")
-                                   (string-append "Invalid constituent character: "
-                                                  (string (string-ref s j)))))
-                (if (= (string-length name) 1)
-                    (values c0 j)
-                    (values (rdr-named-char name s start) j)))))
-        ;; any other single char (\(  \\  \;  \space-as-symbol handled above)
-        (values c0 (+ i 1)))))
+    (let loop ((j (+ i 1)))
+      (if (and (< j end) (not (rdr-terminator? (string-ref s j))))
+          (loop (+ j 1))
+          (begin
+            ;; The character name is a token too, so in edn it may not run
+            ;; into an @ ` or ~ — \a@ is a constituent error there, not the
+            ;; character \a with the rest of the input dropped. (A literal
+            ;; \@ is still fine: the reference checks the name's FIRST
+            ;; character only when a form starts there, never after \.)
+            (when (and (< j end) (rdr-nonconstituent? (string-ref s j)) (rdr-edn-mode))
+              (rdr-error-class s j "java.lang.RuntimeException"
+                               (keyword "read" "invalid-constituent")
+                               (string-append "Invalid constituent character: "
+                                              (string (string-ref s j)))))
+            (if (= j (+ i 1))
+                (values c0 j)
+                (values (rdr-named-char (substring s i j) s start) j)))))))
 
 ;; The digits of a \u / \o character name after its letter, in BASE; a
 ;; non-digit is the JVM's IllegalArgumentException, named by that character.
@@ -543,6 +566,28 @@
 (define (rdr-read-token-lead s i end) (rdr-read-token* s i end #t))
 
 (define (rdr-read-token* s i end numeric?)
+  (if (and numeric? (rdr-number-lead? s i end))
+      (rdr-read-number-token s i end)
+      (rdr-read-token-run s i end numeric?)))
+
+;; readNumber's own loop: a number ends at whitespace or at any macro character,
+;; where a symbol ends only at a terminating one. LispReader's macros add % # and
+;; ', so 1# reads as 1 and then a dispatch, and [1%] as [1 %]. EdnReader's table
+;; has # and neither of the others.
+(define (rdr-number-stop? c)
+  (or (char=? c #\#)
+      (and (or (char=? c #\%) (char=? c #\')) (not (rdr-edn-mode)))))
+(define (rdr-read-number-token s i end)
+  (let loop ((j i))
+    (if (and (< j end)
+             (let ((c (string-ref s j)))
+               (not (or (rdr-terminator? c) (rdr-number-stop? c)))))
+        (loop (+ j 1))
+        (if (and (< j end) (rdr-nonconstituent? (string-ref s j)) (rdr-edn-mode))
+            (rdr-token-nonconstituent s i j end #t)
+            (values (substring s i j) j)))))
+
+(define (rdr-read-token-run s i end numeric?)
   (let loop ((j i))
     (if (and (< j end) (not (rdr-terminator? (string-ref s j))))
         (loop (+ j 1))
@@ -625,6 +670,16 @@
                       (and (>= k 2) (char=? (string-ref t (- k 1)) #\/)
                            (char=? (string-ref t (- k 2)) #\:)))
                      (else (char=? (string-ref t (- k 1)) #\:))))))))
+;; symbolPat's name part is [\D&&[^/]][^/]*, so with a namespace in front a
+;; keyword's name after the last slash may not start with a digit: :a/1 is an
+;; invalid token, and :ns// keeps its name "/" and passes. A symbol is spared
+;; by 1.12's array class syntax, which reads String/1 and a/1 alike.
+(define (rdr-digit-name? t)
+  (let loop ((k (- (string-length t) 1)))
+    (cond ((< k 1) #f)
+          ((char=? (string-ref t k) #\/)
+           (and (< (+ k 1) (string-length t)) (rdr-digit? (string-ref t (+ k 1)))))
+          (else (loop (- k 1))))))
 (define (rdr-token->value tok s i)
   (let ((n (rdr-try-number tok)))
     (cond
@@ -763,8 +818,16 @@
     ;; tolerate a symbol). ^"Type" keeps the string.
     ((symbol-t? m) (jolt-hash-map rdr-kw-tag m))
     ((string? m) (jolt-hash-map rdr-kw-tag m))
-    ((pmap? m) m)
-    (else (jolt-hash-map rdr-kw-tag m))))
+    ;; ^[long String] -> {:param-tags [long String]} (Clojure 1.12)
+    ;; EdnReader has no vector branch: ^[...] there is the read error below.
+    ((and (pvec? m) (not (rdr-edn-mode))) (jolt-hash-map rdr-kw-param-tags m))
+    ((and (pmap? m) (not (rdr-set-form? m)) (not (rdr-tagged-form? m))) m)
+    ((rdr-scan-mode) (jolt-hash-map rdr-kw-tag m))
+    (else (rdr-error-here* "java.lang.IllegalArgumentException"
+                           (keyword "read" "invalid-metadata")
+                           (if (rdr-edn-mode)
+                               "Metadata must be Symbol,Keyword,String or Map"
+                               "Metadata must be Symbol,Keyword,String,Vector or Map")))))
 
 (define (rdr-merge-meta old new)
   (if (pmap? old)
@@ -810,7 +873,7 @@
 ;; ("mylib/where.clj"), as on the JVM, whatever the root's spelling ("./src",
 ;; an absolute path, a jar), so the :file a def carries is the same wherever the
 ;; project sits. The path stays the reader's file: what identifies the file being
-;; walked (rt.ss var-def-ordinal-key) is where it is. The loader installs the
+;; walked (rt.ss var-def-ordinals) is where it is. The loader installs the
 ;; mapping (loader.ss ldr-source-name); without a loader the name is the path.
 (define rdr-file-name-of (lambda (f) f))
 (define (set-rdr-file-name-of! proc) (set! rdr-file-name-of proc))
@@ -1048,9 +1111,10 @@
 (define (rdr-anon-gensym)
   (jolt-symbol #f (string-append "p__"
                                  (number->string
-                                  (jolt-with-mutex rdr-name-counter-mutex
-                                    (set! rdr-anon-counter (+ rdr-anon-counter 1))
-                                    rdr-anon-counter))
+                                  (or (jolt-name-frame-next! 1)
+                                      (jolt-with-mutex rdr-name-counter-mutex
+                                        (set! rdr-anon-counter (+ rdr-anon-counter 1))
+                                        rdr-anon-counter)))
                                  "#")))
 ;; % ->1, %& ->'rest, %N ->N, any other %-token ->'bad, a non-% name ->#f. The
 ;; reference's ArgReader matches %(?:(&)|([1-9][0-9]*))? and raises on anything
@@ -1066,7 +1130,17 @@
            (string->number (substring nm 1 n)))
           (else 'bad))))
 (define (rdr-anon-set? f) (and (pmap? f) (eq? (jolt-get f rdr-kw-jolt-type) rdr-kw-jolt-set)))
+;; ArgReader registers a % when it reads one, wherever that is, so the scan
+;; walks what the reader keeps beside the form as well: the metadata of a
+;; collection or symbol (^{:k %} []) and the form inside a preserved #?.
+;; Discarded #_ forms are scanned by rdr-read-anon-fn.
+(define (rdr-anon-scan-meta f max-box rest-box)
+  (let ((m (jolt-meta f)))
+    (when (pmap? m)
+      (pmap-fold-fwd m (lambda (k v acc) (rdr-anon-scan v max-box rest-box) acc) #f))))
 (define (rdr-anon-scan f max-box rest-box)
+  (when (or (symbol-t? f) (pvec? f) (cseq? f) (pmap? f))
+    (rdr-anon-scan-meta f max-box rest-box))
   (cond
     ((symbol-t? f)
      (let ((idx (and (not (symbol-t-ns f)) (rdr-pct-index (symbol-t-name f)))))
@@ -1078,7 +1152,9 @@
     ((rdr-anon-set? f)
      (for-each (lambda (x) (rdr-anon-scan x max-box rest-box)) (seq->list (jolt-get f rdr-kw-value))))
     ((pmap? f)
-     (for-each (lambda (x) (rdr-anon-scan x max-box rest-box)) (or (rdr-map-order-ref f) '())))))
+     (for-each (lambda (x) (rdr-anon-scan x max-box rest-box)) (or (rdr-map-order-ref f) '())))
+    ((jolt-reader-conditional-record? f)
+     (rdr-anon-scan (jolt-reader-conditional-record-form f) max-box rest-box))))
 ;; rdr-anon-replace REBUILDS every collection it walks, and a rebuilt collection
 ;; is a fresh object — so all reader metadata on a nested literal was dropped.
 ;; #() therefore stripped ^meta from every vector/map/set in its body at any
@@ -1090,8 +1166,8 @@
 ;; to data for a value position; here the body is still code to be analyzed. A
 ;; pmap copy loses its rdr-map-order side-table entry (source key order for
 ;; left-to-right literal eval), so carry that too, the way the ^meta reader does.
-(define (rdr-anon-keep-meta src dst)
-  (let ((m (jolt-meta src)))
+(define (rdr-anon-keep-meta src dst slots rest-sym)
+  (let ((m (rdr-anon-replace-meta (jolt-meta src) slots rest-sym)))
     (if (jolt-nil? m)
         dst
         (let ((c (jolt-with-meta dst m)))
@@ -1099,25 +1175,47 @@
             (when order (rdr-map-order-set! c order)))
           c))))
 
+;; The metadata with its values replaced; the same map when none held a %.
+(define (rdr-anon-replace-meta m slots rest-sym)
+  (if (pmap? m)
+      (pmap-fold-fwd m (lambda (k v acc)
+                         (let ((v2 (rdr-anon-replace v slots rest-sym)))
+                           (if (eq? v2 v) acc (jolt-assoc1 acc k v2))))
+                     m)
+      m))
 (define (rdr-anon-replace f slots rest-sym)
   (cond
     ((symbol-t? f)
      (let ((idx (and (not (symbol-t-ns f)) (rdr-pct-index (symbol-t-name f)))))
-       (cond ((eq? idx 'rest) rest-sym) (idx (vector-ref slots (- idx 1))) (else f))))
+       (cond ((eq? idx 'rest) rest-sym)
+             (idx (vector-ref slots (- idx 1)))
+             (else
+              (let* ((m (symbol-t-meta f)) (m2 (rdr-anon-replace-meta m slots rest-sym)))
+                (if (eq? m m2) f (symbol-t-with-meta f m2)))))))
     ((pvec? f)
-     (rdr-anon-keep-meta f (apply jolt-vector (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list f)))))
+     (rdr-anon-keep-meta f (apply jolt-vector (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list f))) slots rest-sym))
     ((or (cseq? f) (empty-list-t? f))
-     (rdr-anon-keep-meta f (apply jolt-list (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list f)))))
+     (rdr-anon-keep-meta f (apply jolt-list (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list f))) slots rest-sym))
     ((rdr-anon-set? f)
-     (rdr-anon-keep-meta f (rdr-make-set (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list (jolt-get f rdr-kw-value))))))
+     (rdr-anon-keep-meta f (rdr-make-set (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list (jolt-get f rdr-kw-value)))) slots rest-sym))
     ((pmap? f)
      (let ((kv (rdr-map-order-ref f)))
-       (if kv (rdr-anon-keep-meta f (rdr-make-map (map (lambda (x) (rdr-anon-replace x slots rest-sym)) kv))) f)))
+       (if kv (rdr-anon-keep-meta f (rdr-make-map (map (lambda (x) (rdr-anon-replace x slots rest-sym)) kv)) slots rest-sym) f)))
+    ((jolt-reader-conditional-record? f)
+     (make-jolt-reader-conditional-record
+      (rdr-anon-replace (jolt-reader-conditional-record-form f) slots rest-sym)
+      (jolt-reader-conditional-record-splicing? f)))
     (else f)))
+;; The forms #_ discards inside the #() body being read, newest first, or #f
+;; outside one. A discarded % still counts, as on the JVM: #(vector %1 #_%&)
+;; takes any number of args.
+(define rdr-anon-discards (make-thread-parameter #f))
 (define (rdr-read-anon-fn s i end)       ; i at the '(' after '#'
-  (let-values (((form j) (rdr-read-form s i end)))
+  (let*-values (((discards) (box '()))
+                ((form j) (parameterize ((rdr-anon-discards discards)) (rdr-read-form s i end))))
     (let ((max-box (box 0)) (rest-box (box #f)))
       (rdr-anon-scan form max-box rest-box)
+      (for-each (lambda (d) (rdr-anon-scan d max-box rest-box)) (unbox discards))
       (when (eq? (unbox rest-box) 'bad)
         (rdr-error-class s i "java.lang.IllegalStateException" (keyword "read" "invalid-syntax")
                          "arg literal must be %, %& or %integer"))
@@ -1275,6 +1373,61 @@
    (else
     (jolt-list (jolt-symbol #f "quote") v)))) ; symbol or other — quote it
 
+;; The JVM's CtorReader builds a record literal at READ time, so a quoted one, one
+;; inside quoted data, a macro's argument and a syntax-quoted one are all the
+;; record itself. Do the same whenever the record type is loaded when the literal
+;; is read, which is the JVM's own precondition: the literal is then a record
+;; value, and the analyzer compiles a record value as a constant (a quoted one,
+;; literals.clj emit-quoted-record). Anything else keeps the constructor-call
+;; form below, which is right for an unquoted literal: the build's scan reads
+;; before any namespace is loaded, a deftype has no map->T to rebuild a constant
+;; from, and a field holding a literal of a type not loaded yet cannot be built.
+;; Answers (list record) or #f.
+(define (rdr-bound-fn ns name)
+  (let ((c (var-cell-lookup ns name)))
+    (and c (let ((v (var-cell-root c))) (and (procedure? v) v)))))
+(define (rdr-holds-ctor-call? v)
+  (cond ((rdr-ctor-call? v) #t)
+        ((pvec? v) (exists rdr-holds-ctor-call? (vector->list (pvec-v v))))
+        ((pmap? v) (pmap-fold v (lambda (k x a) (or a (rdr-holds-ctor-call? k)
+                                                      (rdr-holds-ctor-call? x)))
+                              #f))
+        ((cseq? v) (exists rdr-holds-ctor-call? (seq->list v)))
+        (else #f)))
+;; A deftype has only the positional form, #ns.T[...], built through its ->T:
+;; the JVM's CtorReader calls the class's constructor for a vector and the static
+;; create(IPersistentMap) for a map, which only a record has.
+(define (rdr-record-literal-value ns simple form)
+  (and (not (rdr-scan-mode)) (not (rdr-edn-mode))
+       (or (pmap? form) (pvec? form))
+       (not (rdr-holds-ctor-call? form))
+       (let ((ctor (rdr-bound-fn ns (string-append "->" simple))))
+         (cond ((rdr-bound-fn ns (string-append "map->" simple))
+                => (lambda (mapf)
+                     (if (pmap? form)
+                         (list (mapf (rdr-form->data form)))
+                         (and ctor (list (apply ctor (map rdr-form->data (vector->list (pvec-v form)))))))))
+               ((and ctor (pvec? form)
+                     (hashtable-ref chez-deftype-tag-set (string-append ns "." simple) #f))
+                (list (apply ctor (map rdr-form->data (vector->list (pvec-v form))))))
+               ;; No record or deftype by that name, but a host class: CtorReader
+               ;; calls any class's constructor, so #java.util.Date[0] is a Date.
+               ((and (not ctor) (pvec? form) (host-class-known? (string-append ns "." simple)))
+                (list (apply host-new (string-append ns "." simple)
+                             (map rdr-form->data (vector->list (pvec-v form))))))
+               (else #f)))))
+
+;; A record literal's keys are keywords: CtorReader refuses any other key
+;; before it builds anything, where map->T would take "a" as an extra key.
+(define (rdr-record-check-keys form)
+  (let loop ((kv (or (rdr-map-order-ref form) '())))
+    (when (pair? kv)
+      (unless (keyword? (car kv))
+        (jolt-throw (jolt-host-throwable "java.lang.RuntimeException"
+                     (string-append "Unreadable defrecord form: key must be of type clojure.lang.Keyword, got "
+                                    (jolt-str-piece (car kv))))))
+      (when (pair? (cdr kv)) (loop (cddr kv))))))
+
 ;; #a.b.C{..} -> (a.b/map->C {:keys (datafy vals)...})
 ;; #a.b.C[..] -> (a.b/->C  (datafy val)...).  The factory call compiles like any
 ;; invoke; defrecord interns map->C/->C in the type's ns.
@@ -1287,8 +1440,11 @@
   (let* ((tok (or (jch-registered-name tok) tok))
          (di (rdr-string-rindex-char tok #\.))
          (ns (substring tok 0 di))
-         (simple (substring tok (+ di 1) (string-length tok))))
+         (simple (substring tok (+ di 1) (string-length tok)))
+         (value (begin (when (and (pmap? form) (not (rdr-scan-mode))) (rdr-record-check-keys form))
+                       (rdr-record-literal-value ns simple form))))
     (cond
+      (value (car value))
       ((pmap? form)
        (rdr-mark-ctor-form
         (jolt-list (jolt-symbol ns (string-append "map->" simple))
@@ -1379,8 +1535,19 @@
              (rdr-error s i2 (string-append "Namespaced map must specify a valid namespace: "
                                             (if (string=? nstok "") "nil" nstok))))
            (let ((mapns (if auto?
-                            (if (string=? nstok "") (chez-current-ns)
-                                (let ((a (chez-resolve-alias (chez-current-ns) nstok)))
+                            (if (string=? nstok "")
+                                (let ((r (rdr-resolver)))
+                                  (if r
+                                      ;; LispReader reads currentNS().name, so a
+                                      ;; resolver answering nil is an NPE there
+                                      (or (rdr-resolver-current-ns r)
+                                          (rdr-error-class s i2 "java.lang.NullPointerException"
+                                                           (keyword "read" "invalid-syntax")
+                                                           "Cannot read field \"name\" because the return value of \"clojure.lang.LispReader$Resolver.currentNS()\" is null"))
+                                      (chez-current-ns)))
+                                (let ((a (let ((r (rdr-resolver)))
+                                           (if r (rdr-resolver-alias r nstok)
+                                               (chez-resolve-alias (chez-current-ns) nstok)))))
                                   (cond (a a)
                                         ;; The build's require/class-provider scans
                                         ;; read every top-level form before the ns
@@ -1408,6 +1575,43 @@
     (set! rdr-read-eval-cell (jolt-var "clojure.core" "*read-eval*")))
   (let ((v (jolt-var-get rdr-read-eval-cell)))
     (and v (not (jolt-nil? v)))))
+
+;; *suppress-read*: LispReader's CtorReader answers a TaggedLiteral for every
+;; #sym form while it is set, a record literal included, so a tool that reads
+;; source without loading it (clj-reload, jolt.reload) is not refused a
+;; #my.Rec{…} it never meant to construct.
+(define rdr-suppress-read-cell #f)
+(define (rdr-suppress-read?)
+  (unless rdr-suppress-read-cell
+    (set! rdr-suppress-read-cell (jolt-var "clojure.core" "*suppress-read*")))
+  (let ((v (jolt-var-get rdr-suppress-read-cell)))
+    (and v (not (jolt-nil? v)) (not (eq? v #f)))))
+
+;; *reader-resolver*: a clojure.lang.LispReader$Resolver reify. While one is
+;; bound, auto-resolved keywords and #:: maps ask it for the namespace instead
+;; of the current ns and its aliases, as LispReader does — currentNS for ::k
+;; and #::{}, resolveAlias for ::a/k and #::a{}, nil from resolveAlias being an
+;; unknown alias. Never consulted in edn mode, which has no :: at all.
+;; Syntax-quote does not consult it (the JVM's resolveVar/resolveClass arms).
+(define rdr-resolver-cell #f)
+(define (rdr-resolver)
+  (and (not (rdr-edn-mode))
+       (begin
+         (unless rdr-resolver-cell
+           (set! rdr-resolver-cell (jolt-var "clojure.core" "*reader-resolver*")))
+         (let ((v (jolt-var-get rdr-resolver-cell)))
+           (and v (not (jolt-nil? v)) v)))))
+(define (rdr-resolver-call r method . args)
+  (let ((m (reify-method-ref r method)))
+    (unless m
+      (rdr-error-here* "java.lang.RuntimeException" (keyword "read" "invalid-syntax")
+                       (string-append "*reader-resolver* does not implement " method)))
+    (apply jolt-invoke m r args)))
+;; the namespace NAME the resolver answered, #f for nil
+(define (rdr-resolver-ns v) (and (symbol-t? v) (symbol-t-name v)))
+(define (rdr-resolver-current-ns r) (rdr-resolver-ns (rdr-resolver-call r "currentNS")))
+(define (rdr-resolver-alias r alias)
+  (rdr-resolver-ns (rdr-resolver-call r "resolveAlias" (jolt-symbol #f alias))))
 
 ;; --- user reader macros -----------------------------------------------------
 ;; Clojure's dispatch table is closed: after a `#`, the reader claims a fixed set
@@ -1609,6 +1813,8 @@
           ;; :readers/:default pipeline; an unreadable one throws)
           (let ((cb (rdr-discard-cb)))
             (when cb (jolt-invoke cb d)))
+          (let ((ds (rdr-anon-discards)))
+            (when ds (set-box! ds (cons d (unbox ds)))))
           (rdr-read-form s j end)))
        ((char=? c #\!)                    ; #! shebang line comment — skip to EOL
         ;; a clojure-reader extension only; the edn gate above rejects it there
@@ -1683,9 +1889,12 @@
            ;; at read time and the JVM's CtorReader refuses it under
            ;; *read-eval* false, as #= is refused above. Without this, a read
            ;; that promised not to run the source called a loaded ns/map->T.
-           (when (and (rdr-record-tag? tok) (not (rdr-edn-mode)) (not (rdr-read-eval?)))
+           (when (and (rdr-record-tag? tok) (not (rdr-edn-mode)) (not (rdr-read-eval?))
+                      (not (rdr-suppress-read?)))
              (rdr-error s i "Record construction syntax can only be used when *read-eval* == true"))
-           (if (rdr-record-tag? tok)       ; #ns.Type{..}/[..] record literal
+           (if (and (rdr-record-tag? tok) (not (rdr-edn-mode)) (not (rdr-suppress-read?)))
+               ;; #ns.Type{..}/[..] source record literal. EDN passes dotted
+               ;; tags to its data readers just like any other tag.
                (values (rdr-record-ctor-form tok form) k)
                (values (rdr-make-tagged (keyword #f (string-append "#" tok)) form) k))))))))
 
@@ -1722,6 +1931,7 @@
           (when (or (= len 0)
                     (char=? (string-ref tok 0) #\:)
                     (rdr-colon-invalid? (string-append (if auto? "::" ":") tok))
+                    (rdr-digit-name? tok)
                     (and (> len 1) (char=? (string-ref tok 0) #\/))
                     (and (> len 1) (char=? (string-ref tok (- len 1)) #\/)
                          (not (and (> len 2) (char=? (string-ref tok (- len 2)) #\/)))))
@@ -1730,13 +1940,19 @@
             (rdr-invalid-token s start (string-append "::" tok))))
         (let-values (((ns name) (rdr-sym-parts tok)))
           (if auto?
-              (let* ((cur (chez-current-ns))
+              (let* ((r (rdr-resolver))
                      (rns (if (string? ns)
-                              (let ((a (chez-resolve-alias cur ns)))
+                              (let ((a (if r (rdr-resolver-alias r ns)
+                                           (chez-resolve-alias (chez-current-ns) ns))))
                                 (cond (a a)
                                       ((rdr-scan-mode) ns)
                                       (else (rdr-invalid-token s start (string-append "::" tok)))))
-                              cur)))
+                              ;; a resolver answering nil for currentNS leaves
+                              ;; ::k unresolvable, as LispReader has it
+                              (if r
+                                  (or (rdr-resolver-current-ns r)
+                                      (rdr-invalid-token s start (string-append "::" tok)))
+                                  (chez-current-ns)))))
                 (values (keyword rns name) j))
               (values (keyword ns name) j)))))))
 
@@ -1931,18 +2147,30 @@
 (define (rdr-inst-throw s)
   (jolt-throw (jolt-host-throwable "java.lang.RuntimeException"
                                    (string-append "Unrecognized date/time syntax: " s))))
+;; An offset (Z or ±hh:mm) starts at I. clojure.instant's regex lets one follow
+;; ANY prefix, so "2020Z", "2020-01-01-05:00" and even "2020-05:00" (2020 at
+;; -05:00, not May) read; the ':' is what tells "-05:00" from a "-05" field.
+(define (rdr-inst-offset-at? s i)
+  (let ((len (string-length s)))
+    (and (< i len)
+         (let ((c (string-ref s i)))
+           (or (char=? c #\Z)
+               (and (or (char=? c #\+) (char=? c #\-))
+                    (rdr-2dig s (+ i 1))
+                    (< (+ i 3) len) (char=? (string-ref s (+ i 3)) #\:)))))))
 (define (rdr-validate-inst! s)
   ;; progressive RFC-3339 like clojure.instant: yyyy[-MM[-dd[Thh[:mm[:ss[.f]]]]]]
-  ;; with an optional Z/±hh:mm offset; each present field must be in range
-  ;; (months 1-12, day valid for the month incl. leap years, hour < 24, min < 60).
+  ;; with an optional Z/±hh:mm offset after any of them; each present field must
+  ;; be in range (months 1-12, day valid for the month incl. leap years, hour <
+  ;; 24, min < 60).
   (let* ((len (string-length s))
          (y (and (>= len 4) (rdr-all-digits? s 0 4) (string->number (substring s 0 4)))))
     (unless y (rdr-inst-throw s))
-    (when (>= len 5)
+    (when (and (>= len 5) (not (rdr-inst-offset-at? s 4)))
       (unless (char=? (string-ref s 4) #\-) (rdr-inst-throw s))
       (let ((mo (rdr-2dig s 5)))
         (unless (and mo (>= mo 1) (<= mo 12)) (rdr-inst-throw s))
-        (when (>= len 8)
+        (when (and (>= len 8) (not (rdr-inst-offset-at? s 7)))
           (unless (char=? (string-ref s 7) #\-) (rdr-inst-throw s))
           (let ((d (rdr-2dig s 8)))
             (unless (and d (>= d 1)
@@ -1951,7 +2179,7 @@
                                                '#(31 28 31 30 31 30 31 31 30 31 30 31))
                                            (- mo 1))))
               (rdr-inst-throw s))
-            (when (>= len 11)
+            (when (and (>= len 11) (not (rdr-inst-offset-at? s 10)))
               (unless (char=? (string-ref s 10) #\T) (rdr-inst-throw s))
               (let ((h (rdr-2dig s 11)))
                 (unless (and h (<= h 23)) (rdr-inst-throw s))
@@ -1981,6 +2209,13 @@
 ;; a tagged FORM (lenient — clojure.edn raises instead).
 (define (rdr-construct-tag tag inner)
   (cond
+    ;; *suppress-read*: LispReader's CtorReader answers a TaggedLiteral for
+    ;; every #tag without consulting a reader, #inst and #uuid included. The
+    ;; regex and bigdec tags are the reader's own internal forms, not #tags.
+    ((and (not (rdr-edn-mode)) (rdr-suppress-read?)
+          (let ((nm (keyword-t-name tag)))
+            (and (fx>? (string-length nm) 0) (char=? (string-ref nm 0) #\#))))
+     (jolt-tagged-literal (rdr-tag->symbol tag) inner))
     ((eq? tag (keyword #f "#inst"))
      (when (string? inner) (rdr-validate-inst! inner))
      (jolt-inst-from-string inner))
@@ -2013,9 +2248,10 @@
 (define (rdr-sq-gensym base)
   (jolt-symbol #f (string-append base "__"
                                  (number->string
-                                  (jolt-with-mutex rdr-name-counter-mutex
-                                    (set! rdr-sq-gensym-counter (fx+ rdr-sq-gensym-counter 1))
-                                    rdr-sq-gensym-counter))
+                                  (or (jolt-name-frame-next! 2)
+                                      (jolt-with-mutex rdr-name-counter-mutex
+                                        (set! rdr-sq-gensym-counter (fx+ rdr-sq-gensym-counter 1))
+                                        rdr-sq-gensym-counter)))
                                  "__auto__")))  ; the reference's x__N__auto__
 
 ;; special forms / interop heads stay bare in backquote, like the JVM reader
@@ -2031,6 +2267,11 @@
     "fn*" "let*" "loop*" "recur" "throw" "try" "set!" "var" "new" "."
     "&" "catch" "finally" "case*" "letfn*" "monitor-enter" "monitor-exit"
     "reify*" "deftype*"))
+;; ...as a set, since every bare symbol of every template is looked up in it
+(define jsq-special-set
+  (let ((h (make-hashtable string-hash string=?)))
+    (for-each (lambda (n) (hashtable-set! h n #t)) jsq-specials)
+    h))
 
 ;; The one syntax-quote symbol resolver, shared by both paths. `cns` is the
 ;; namespace to resolve against (the compile ns / the current ns); `gensym-fn`
@@ -2042,10 +2283,50 @@
 ;; unless the name is :refer-clojure-excluded or ns-unmapped; else qualify to cns.
 (define (jsq-class-symbol cell)
   ;; A var holding a Class object is jolt's model of an import — syntax-quote
-  ;; renders it as the class's FQN (ns=nil), like the JVM.
+  ;; renders it as the class's FQN (ns=nil), like the JVM. A deftype/defrecord
+  ;; name is the var of that name holding the type's constructor token, which
+  ;; renders as its class name (munged, as (class x) reports it): the JVM maps
+  ;; the name to the class itself.
   (and (var-cell? cell)
        (let ((v (var-cell-root cell)))
-         (and (jclass? v) (jolt-symbol #f (vector-ref (jhost-state v) 0))))))
+         (cond ((jclass? v) (jolt-symbol #f (jclass-jvm-name v)))
+               ((and (procedure? v) (deftype-ctor-tag v))
+                => (lambda (tag)
+                     (let ((i (rdr-string-rindex-char tag #\.)))
+                       (and i
+                            (string=? (substring tag (fx+ i 1) (string-length tag))
+                                      (var-cell-name cell))
+                            (let ((c (jolt-class-for tag)))
+                              (and (jclass? c) (jolt-symbol #f (jclass-jvm-name c))))))))
+               (else #f)))))
+
+;; The symbol `Base. reads as: Base's class FQN plus the dot when Base names a
+;; class (jsq-class-symbol, a deftype included), else SYM unchanged.
+(define (jsq-ctor-symbol cns sym base)
+  (if (or (fx=? (string-length base) 0)
+          (char=? (string-ref base (fx- (string-length base) 1)) #\#)
+          (rdr-string-index-char base #\.))
+      sym
+      (let ((c (jsq-class-name cns base)))
+        (if c (jolt-symbol #f (string-append c ".")) sym))))
+
+;; clojure.core's own var for NM, as the implicit fallback sees it from another
+;; namespace. jolt maps hundreds of JDK classes in clojure.core for its own code,
+;; but a namespace on the JVM imports only java.lang, so a class there counts
+;; only when it is java.lang.NM: `File and `Locale/x stay unresolved, as on the
+;; JVM, where `String still names java.lang.String.
+(define (jsq-core-cell nm)
+  (let ((cell (var-cell-lookup "clojure.core" nm)))
+    (and cell
+         (let ((v (var-cell-root cell)))
+           (or (not (jclass? v))
+               (string=? (jclass-jvm-name v) (string-append "java.lang." nm))))
+         cell)))
+;; LispReader's resolveSymbol returns a symbol whose name holds a '.' past its
+;; first character as written, namespace and all: foo.bar is taken for a class
+;; and s/String. is left alone rather than having its alias expanded.
+(define (jsq-dotted-name? nm)
+  (let ((d (rdr-string-index-char nm #\.))) (and d (fx>? d 0))))
 
 (define (jsq-resolve-symbol cns sym gsmap gensym-fn)
   (let ((sns (symbol-t-ns sym)) (nm (symbol-t-name sym)))
@@ -2056,9 +2337,18 @@
            (or (hashtable-ref gsmap nm #f)
                (let ((g (gensym-fn (substring nm 0 (fx- (string-length nm) 1)))))
                  (hashtable-set! gsmap nm g) g)))
-          ((member nm jsq-specials) sym)
-          ((hc-interop-head? nm) sym)         ; interop (.method / Class. / .-field)
-          ((hc-fq-class-name? nm) sym)        ; a fully-qualified class token
+          ((hashtable-ref jsq-special-set nm #f) sym)
+          ((fx=? (string-length nm) 0) (jolt-symbol cns nm))
+          ;; Class. names its class's constructor: LispReader resolves the name
+          ;; before the dot and keeps only that symbol's NAME, so a class (an
+          ;; import, java.lang, a deftype) becomes its FQN and anything else --
+          ;; a var, an unresolved name, the "." of ".." -- stays as written.
+          ((char=? (string-ref nm (fx- (string-length nm) 1)) #\.)
+           (jsq-ctor-symbol cns sym (substring nm 0 (fx- (string-length nm) 1))))
+          ;; a .-leading name (.method, .-field, and the .. macro) is quoted
+          ;; as written, never qualified
+          ((char=? (string-ref nm 0) #\.) sym)
+          ((jsq-dotted-name? nm) sym)         ; foo.bar, a class token as written
           ((var-cell-lookup cns nm)                              ; the ns's own var
            => (lambda (cell) (or (jsq-class-symbol cell) (jolt-symbol cns nm))))
           ((chez-resolve-refer cns nm)                             ; a :refer'd name
@@ -2067,14 +2357,32 @@
                   (or (jsq-class-symbol cell)
                       (jolt-symbol (car ref) (cdr ref))))))
           ((and (not (chez-core-excluded? cns nm))                 ; else clojure.core,
-                (not (eq? (hashtable-ref ns-refer-table (cons cns nm) #f) 'unmapped))
-                (var-cell-lookup "clojure.core" nm))               ; unless excluded/unmapped
+                (not (chez-refer-unmapped? cns nm))
+                (jsq-core-cell nm))                                ; unless excluded/unmapped
            => (lambda (cell) (or (jsq-class-symbol cell) (jolt-symbol "clojure.core" nm))))
           (else (jolt-symbol cns nm)))                             ; else the ns itself
-        ;; qualified: resolve an :as alias in cns to the target ns, else leave as
-        ;; written (a real ns or an interop class token).
-        (let ((target (chez-resolve-alias cns sns)))
-          (if target (jolt-symbol target nm) sym)))))
+        ;; qualified: a namespace part naming a class qualifies to the class's
+        ;; FQN -- ahead of an alias of the same name, as in LispReader -- an :as
+        ;; alias to its target ns, and anything else stays as written.
+        (cond ((jsq-class-name cns sns) => (lambda (fqn) (jolt-symbol fqn nm)))
+              ((jsq-dotted-name? nm) sym)
+              ((chez-resolve-alias cns sns) => (lambda (target) (jolt-symbol target nm)))
+              (else sym)))))
+
+;; The FQN of the class a simple name maps to in CNS (an import, a java.lang
+;; class, a deftype/defrecord), else #f: the class mappings jsq-resolve-symbol
+;; consults for a bare name, in its order, without its other arms.
+(define (jsq-class-name cns name)
+  (and (fx>? (string-length name) 0)
+       (not (rdr-string-index-char name #\.))
+       (let ((sym (cond ((var-cell-lookup cns name) => jsq-class-symbol)
+                        ((chez-resolve-refer cns name)
+                         => (lambda (ref) (jsq-class-symbol (var-cell-lookup (car ref) (cdr ref)))))
+                        ((and (not (chez-core-excluded? cns name))
+                              (not (chez-refer-unmapped? cns name)))
+                         (let ((cell (jsq-core-cell name))) (and cell (jsq-class-symbol cell))))
+                        (else #f))))
+         (and sym (symbol-t-name sym)))))
 
 (define (rdr-sq-head-is? x nm)
   (and (cseq? x)
@@ -2084,14 +2392,28 @@
                 (or (jolt-nil? ns) (null? ns) (not ns)
                     (and (string? ns) (string=? ns "clojure.core"))))))))
 
+;; What syntaxQuote passes through bare: keywords, numbers, characters and
+;; strings. nil, true and false are quoted, as LispReader quotes them.
 (define (rdr-sq-literal? x)
-  (or (jolt-nil? x) (boolean? x) (number? x) (string? x) (keyword? x) (char? x)))
+  (or (number? x) (string? x) (keyword? x) (char? x)))
 
 ;; data path: resolve against the current ns, via the shared resolver.
 (define (rdr-sq-symbol sym gsmap)
   (jsq-resolve-symbol (chez-current-ns) sym gsmap rdr-sq-gensym))
 
+;; Metadata of its own wraps the lowered form in with-meta, its map lowered as a
+;; template, exactly as the compile path's hc-sq-lower does (see there for why a
+;; position alone gets none): `(^:once fn* []) keeps the ^:once, as on the JVM.
 (define (rdr-sq-lower form gsmap)
+  (let* ((out (rdr-sq-lower-bare form gsmap))
+         (m (if (or (symbol-t? form) (cseq? form) (pvec? form) (pmap? form)) (jolt-meta form) jolt-nil))
+         (m (if (jolt-nil? m) m (jolt-dissoc m rdr-kw-file))))
+    (if (or (jolt-nil? m)
+            (zero? (jolt-count (jolt-dissoc m rdr-kw-line rdr-kw-column))))
+        out
+        (jolt-list (jolt-symbol "clojure.core" "with-meta") out (rdr-sq-lower m gsmap)))))
+
+(define (rdr-sq-lower-bare form gsmap)
   (cond
     ((rdr-sq-head-is? form "unquote")
      (seq-first (seq-more form)))
@@ -2102,6 +2424,7 @@
     ((symbol-t? form)
      (jolt-list (jolt-symbol #f "quote")
                 (rdr-sq-symbol form gsmap)))
+    ((rdr-ctor-call? form) form)         ; a record literal: a value, as on the JVM
     ;; `() is (clojure.core/list) => (), NOT (clojure.core/list ()) => (()).
     ((empty-list-t? form)
      (jolt-list (jolt-symbol "clojure.core" "list")))

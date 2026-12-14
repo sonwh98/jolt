@@ -390,8 +390,8 @@
                  (if (in-stream-ops self)
                      (->num (in-stream-ops-read self (in-stream-ops self) rest))
                  (let* ((buf (in-stream-read-buf self rest))
-                        (off (if (>= (length rest) 3) (jnum->exact (cadr rest)) 0))
-                        (len (if (>= (length rest) 3) (jnum->exact (caddr rest)) (ja-len buf)))
+                        (off (if (>= (length rest) 3) (jolt-box-int (cadr rest)) 0))
+                        (len (if (>= (length rest) 3) (jolt-box-int (caddr rest)) (ja-len buf)))
                         (v (and (jolt-array? buf) (jolt-array-vec buf))))
                    (cond
                      ((<= len 0) (->num 0))
@@ -418,7 +418,7 @@
    (cons "readAllBytes" (lambda (self) (let ((bv (get-bytevector-all (in-stream-live-port self))))
                                          (na-byte-array (if (eof-object? bv) (make-bytevector 0) bv)))))
    (cons "skip" (lambda (self n)
-                  (let ((port (in-stream-live-port self)) (n (jnum->exact n)))
+                  (let ((port (in-stream-live-port self)) (n (jolt-box-long n)))
                     (or (in-stream-skip-on-channel! self port n)
                         (in-stream-skip-by-seek! self port n)
                         (->num (in-stream-skip-by-reading! port n))))))
@@ -453,14 +453,14 @@
    (cons "readNBytes"
          (lambda (self . args)
            (if (= 1 (length args))
-               (let ((len (jnum->exact (car args))))
+               (let ((len (jolt-box-int (car args))))
                  (when (< len 0) (throw-jvm (quote IllegalArgumentException) "len < 0"))
                  (let ((bv (get-bytevector-n (in-stream-live-port self) len)))
                    (na-byte-array (if (eof-object? bv) (make-bytevector 0) bv))))
                ;; (b off len) -> the count actually read, 0 at EOF (never -1)
                (let* ((buf (car args))
-                      (off (jnum->exact (cadr args)))
-                      (len (jnum->exact (caddr args))))
+                      (off (jolt-box-int (cadr args)))
+                      (len (jolt-box-int (caddr args))))
                  (when (or (< off 0) (< len 0) (> (+ off len) (ja-len buf)))
                    (throw-jvm (quote IndexOutOfBoundsException) "readNBytes range"))
                  (if (<= len 0) (->num 0)
@@ -487,7 +487,7 @@
    (cons "mark" (lambda (self . args)
                   (cond ((in-stream-replay self)
                          => (lambda (replay)
-                              (replay 'mark (if (pair? args) (jnum->exact (car args)) 0))))
+                              (replay 'mark (if (pair? args) (jolt-box-int (car args)) 0))))
                         ((in-stream-markable? self)
                          (vector-set! (jhost-state self) 2 (port-position (in-stream-port self)))))
                   jolt-nil))
@@ -538,13 +538,14 @@
          (lambda (self x . rest)
            (let ((port (out-stream-live-port self)))
              (cond
-               ((number? x) (put-u8 port (bitwise-and (jnum->exact x) #xff)))
+               ((number? x) (put-u8 port (bitwise-and (jolt-box-int x) #xff)))
                ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))
                 (let ((bv (na-bytearray->bv x)))
                   (if (pair? rest)
-                      (put-bytevector port bv (jnum->exact (car rest)) (jnum->exact (cadr rest)))
+                      (put-bytevector port bv (jolt-box-int (car rest)) (jolt-box-int (cadr rest)))
                       (put-bytevector port bv))))
                ((bytevector? x) (put-bytevector port x))
+               ((jolt-nil? x) (throw-null-array "b"))
                (else (throw-jvm (quote IllegalArgumentException) "OutputStream/write: unsupported argument")))
              ;; a pipe's whole point is that the reader sees the write; Chez
              ;; buffers a custom output port, so a producer streaming into a
@@ -574,11 +575,26 @@
                    jolt-nil))
    (cons "connect" (lambda (self other) (pipe-connect! self other) jolt-nil))
    (cons "toByteArray" (lambda (self) (na-byte-array (bytevector-copy (baos-bytes self)))))
+   ;; ByteArrayOutputStream.writeTo: the buffered bytes, as one write(b, 0, n)
+   ;; to OUT, and a nil OUT is the JDK's NullPointerException. Its writeBytes is
+   ;; below, after DataOutputStream's writeBytes(String) shares the name.
+   (cons "writeTo" (lambda (self out)
+                     (when (jolt-nil? out) (throw-jvm 'NullPointerException jolt-nil))
+                     (let ((bv (baos-bytes self)))
+                       (record-method-dispatch out "write"
+                         (list->cseq (list (na-byte-array (bytevector-copy bv)) (->num 0)
+                                           (->num (bytevector-length bv))))))
+                     jolt-nil))
    (cons "size" (lambda (self)
                   ;; a DataOutputStream counts what it was given; a
                   ;; ByteArrayOutputStream holds it
                   (cond ((out-stream-data-count self) => (lambda (c) (->num (unbox c))))
-                        (else (->num (bytevector-length (baos-bytes self)))))))
+                        (else
+                         ;; Extracting resets the bytevector port position. Its
+                         ;; current position counts writes since that snapshot.
+                         (let ((st (jhost-state self)))
+                           (->num (+ (bytevector-length (vector-ref st 2))
+                                     (port-position (vector-ref st 0)))))))))
    (cons "reset" (lambda (self) (baos-bytes self) (vector-set! (jhost-state self) 2 (make-bytevector 0)) jolt-nil))
    (cons "toString" (lambda (self . cs) (decode-bytevector (baos-bytes self)
                                           (if (pair? cs) (list (jolt-str-render-one (car cs))) '()))))))
@@ -921,7 +937,7 @@
          (lambda (self . rest)
            (if (null? rest)
                (let ((c (char-reader-get-char self))) (if (eof-object? c) -1 (->num (char->integer c))))
-               (let* ((buf (car rest))
+               (let* ((buf (if (jolt-nil? (car rest)) (throw-null-array "cbuf") (car rest)))
                       (off (if (>= (length rest) 3) (jnum->exact (cadr rest)) 0))
                       (len (if (>= (length rest) 3) (jnum->exact (caddr rest)) (ja-len buf))))
                  (char-reader-read-block! self buf off len))))))
@@ -1217,11 +1233,11 @@
                    (let loop ((acc '()))
                      (let ((l (ra-read-line self)))
                        (if l (loop (cons l acc)) (list->cseq (reverse acc)))))))
-   (cons "skip" (lambda (self n) (->num (ra-skip self (jnum->exact n)))))
+   (cons "skip" (lambda (self n) (->num (ra-skip self (jolt-box-long n)))))
    (cons "ready" (lambda (self) (ra-ready? self)))
    (cons "markSupported" (lambda (self) #t))
    (cons "mark" (lambda (self limit)
-                  (let ((limit (jnum->exact limit)) (st (jhost-state self)))
+                  (let ((limit (jolt-box-int limit)) (st (jhost-state self)))
                     (when (< limit 0) (throw-jvm (quote IllegalArgumentException) "Read-ahead limit < 0"))
                     (ra-open! self)
                     (vector-set! st 6 limit)
@@ -1288,7 +1304,7 @@
    (cons "readNBytes"
          (lambda (self . args)
            (if (= 1 (length args))
-               (let ((len (jnum->exact (car args))))
+               (let ((len (jolt-box-int (car args))))
                  (when (< len 0) (throw-jvm (quote IllegalArgumentException) "len < 0"))
                  (let* ((buf (na-byte-array len))
                         (n (user-read-fully! self buf 0 len)))
@@ -1296,13 +1312,13 @@
                        (let ((out (make-bytevector n)))
                          (ja-bytes->bv! buf 0 out 0 n)
                          (na-bv->bytearray out)))))
-               (let ((buf (car args)) (off (jnum->exact (cadr args))) (len (jnum->exact (caddr args))))
+               (let ((buf (car args)) (off (jolt-box-int (cadr args))) (len (jolt-box-int (caddr args))))
                  (when (or (< off 0) (< len 0) (> (+ off len) (ja-len buf)))
                    (throw-jvm (quote IndexOutOfBoundsException) "readNBytes range"))
                  (->num (user-read-fully! self buf off len))))))
    (cons "skip"
          (lambda (self n)
-           (let ((wanted (max 0 (jnum->exact n)))
+           (let ((wanted (max 0 (jolt-box-long n)))
                  (scratch (na-byte-array 2048)))
              (let loop ((done 0))
                (if (fx>=? done wanted) (->num done)
@@ -1620,6 +1636,7 @@
 (define (path-of x) (project-relative (file-path-of x)))
 (define (src-bytevector x)   ; a byte[] or Chez bytevector -> bytevector
   (cond ((bytevector? x) x)
+        ((jolt-nil? x) (throw-null-array "buf"))
         ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)) (na-bytearray->bv x))
         (else (throw-jvm (quote ClassCastException) "expected a byte array"))))
 
@@ -2197,6 +2214,15 @@
 (reg-ctor! '("DataOutputStream" "java.io.DataOutputStream") make-data-out-stream)
 (register-host-methods! "out-stream"
   (data-output-members data-out-emit! data-out-emit1! data-out-stream?))
+;; writeBytes is DataOutputStream's writeBytes(String) on a data stream and
+;; ByteArrayOutputStream's writeBytes(byte[]) -- write(b, 0, b.length) -- on any
+;; other; a nil array is the JDK's NullPointerException.
+(wrap-host-method! "out-stream" "writeBytes"
+  (lambda (old)
+    (lambda (self x)
+      (cond ((data-out-stream? self) (old self x))
+            ((jolt-nil? x) (throw-null-array "b"))
+            (else (record-method-dispatch self "write" (list->cseq (list x))) jolt-nil)))))
 (wrap-host-method! "out-stream" "write"
   (lambda (old)
     (lambda (self x . rest)
@@ -2244,8 +2270,7 @@
         (else (throw-jvm 'IllegalArgumentException
                          (string-append "Illegal mode \"" (jolt-str-render-one mode)
                                         "\" must be one of \"r\", \"rw\", \"rws\", or \"rwd\"")))))
-(define (raf-null-array!)
-  (throw-jvm 'NullPointerException "Cannot read the array length because \"b\" is null"))
+(define (raf-null-array!) (throw-null-array "b"))
 ;; (buf) or (buf off len) -> buf, off, len; a range outside the array is the
 ;; JDK's IndexOutOfBoundsException, which carries no message
 (define (raf-buffer-args who args)
@@ -2372,6 +2397,9 @@
 ;; is the thing that runs.
 (define (ps-target self) (vector-ref (jhost-state self) 0))
 (define (ps-autoflush? self) (vector-ref (jhost-state self) 1))
+;; the charset the ctor named, or #f for UTF-8 (System.out and System.err have none)
+(define (ps-charset self)
+  (let ((st (jhost-state self))) (and (> (vector-length st) 2) (vector-ref st 2))))
 (define (print-stream? x) (and (jhost? x) (string=? (jhost-tag x) "print-stream")))
 (define (ps-emit self str)
   (let ((t (ps-target self)))
@@ -2381,7 +2409,7 @@
         (display str (port-writer-port t))
         ;; through write(byte[],int,int), the overload the JVM's PrintStream
         ;; hands its encoded text to
-        (let ((bv (string->utf8 str)))
+        (let ((bv (let ((cs (ps-charset self))) (if cs (charset-encode-bv str cs) (string->utf8 str)))))
           (record-method-dispatch t "write"
             (list->cseq (list (na-byte-array bv) (->num 0) (->num (bytevector-length bv)))))))
     jolt-nil))
@@ -2430,12 +2458,17 @@
                           (and (jhost? t) (host-method-ref (jhost-tag t) "checkError")
                                (jolt-truthy? (record-method-dispatch t "checkError" jolt-nil))))))
    (cons "toString" host-object-tostring)))
-;; (PrintStream. out) / (PrintStream. out autoFlush). The charset arity is
-;; accepted and ignored: jolt renders UTF-8.
+;; (PrintStream. out) / (PrintStream. out autoFlush) / (PrintStream. out autoFlush
+;; charset), the charset a Charset or its name; text is encoded through it, with
+;; "?" for a character it cannot hold, as the JVM's PrintStream writes.
 (reg-ctor! '("PrintStream" "java.io.PrintStream")
   (lambda (out . rest)
     (make-jhost "print-stream"
-                (vector out (and (pair? rest) (jolt-truthy? (car rest)))))))
+                (vector out (and (pair? rest) (jolt-truthy? (car rest)))
+                        (and (pair? rest) (pair? (cdr rest))
+                             (let ((name (charset-arg-name (cadr rest))))
+                               (io-check-encoding! name)
+                               name))))))
 
 ;; --- System/in, System/out, System/err ---------------------------------------
 ;; The three streams the JVM hands every program. jolt had out and err as bare
@@ -2719,13 +2752,14 @@
 ;; OpenJDK 25.0.1: `| cat` and `</dev/null` give nil, `2>/dev/null` a Console).
 ;; A CLI asks it "is a person on the other end?", and libraries (pretty) read nil
 ;; as "not a tty, no ANSI", which still holds whenever either stream is
-;; redirected. Windows keeps nil: there is no isatty binding there yet.
+;; redirected. Windows asks GetConsoleMode of the standard handles instead
+;; (jolt-std-fd-console?, rt.ss), so a console there gets a Console too (#1967).
 ;;
 ;; One Console per process, as System.console() answers the same object. It
 ;; reads the terminal through the one port on fd 0 (stdin-line-from-port above),
 ;; so a readLine and a read-line share a cursor rather than buffering apart, and
 ;; writes through the process's stdout, which a (binding [*out* ...]) leaves alone.
-(define (console-fd-tty? fd) (and jolt-c-isatty (= 1 (jolt-c-isatty fd))))
+(define (console-fd-tty? fd) (jolt-std-fd-console? fd))
 (define console-memo #f)
 (define (system-console)
   (if (and (console-fd-tty? 0) (console-fd-tty? 1))
@@ -2766,15 +2800,43 @@
 ;; THUNK leaves, and a shutdown hook puts them back if a signal ends the process
 ;; mid-read, which is why the JDK installs one too: otherwise ^C at a password
 ;; prompt leaves the shell not echoing what is typed.
+;; Windows has no termios: the JDK clears ENABLE_ECHO_INPUT (4) in the stdin
+;; handle's console mode with SetConsoleMode, and so does this. Answers
+;; (set! . saved-mode) for console-without-echo, or #f when stdin is no console
+;; (GetConsoleMode fails) or kernel32 cannot be reached.
+(define (console-win-mode-access)
+  (guard (e (#t #f))
+    (sa-load-shared-object "kernel32.dll")
+    (let* ((get-std (sa-foreign-procedure-runtime "GetStdHandle" '(int) 'void* #f))
+           (get-mode (sa-foreign-procedure-runtime "GetConsoleMode" '(void* u8*) 'int #f))
+           (set-mode (sa-foreign-procedure-runtime "SetConsoleMode" '(void* unsigned-32) 'int #f))
+           (h (get-std -10))
+           (bv (make-bytevector 4 0)))
+      (and (not (= 0 (get-mode h bv)))
+           (cons (lambda (mode) (set-mode h mode))
+                 (bytevector-u32-native-ref bv 0))))))
+;; (on-quiet!) turns echo off and answers the thunk that puts it back, or #f
+;; when echo cannot be changed here.
+(define (console-echo-control)
+  (if (eq? (sa-os-family) 'windows)
+      (let ((acc (console-win-mode-access)))
+        (and acc
+             (let ((set-mode (car acc)) (saved (cdr acc)))
+               (cons (lambda () (set-mode (bitwise-and saved (bitwise-not 4))))
+                     (lambda () (set-mode saved) jolt-nil)))))
+      (let ((saved (make-bytevector 256 0)))
+        (and console-tcgetattr console-tcsetattr (= 0 (console-tcgetattr 0 saved))
+             (let ((quiet (bytevector-copy saved)))
+               (console-lflag-set! quiet (bitwise-and (console-lflag-ref quiet) (bitwise-not 8)))
+               (cons (lambda () (console-tcsetattr 0 0 quiet))
+                     (lambda () (console-tcsetattr 0 0 saved) jolt-nil)))))))
 (define (console-without-echo thunk)
-  (let ((saved (make-bytevector 256 0)))
-    (if (not (and console-tcgetattr console-tcsetattr (= 0 (console-tcgetattr 0 saved))))
+  (let ((ctl (console-echo-control)))
+    (if (not ctl)
         (thunk)
-        (let ((quiet (bytevector-copy saved))
-              (restore (lambda () (console-tcsetattr 0 0 saved) jolt-nil)))
-          (console-lflag-set! quiet (bitwise-and (console-lflag-ref quiet) (bitwise-not 8)))
+        (let ((quiet! (car ctl)) (restore (cdr ctl)))
           (dynamic-wind
-            (lambda () (jolt-add-runtime-shutdown-hook restore) (console-tcsetattr 0 0 quiet))
+            (lambda () (jolt-add-runtime-shutdown-hook restore) (quiet!))
             thunk
             (lambda () (restore) (jolt-remove-shutdown-hook! restore)))))))
 
@@ -2819,16 +2881,39 @@
       (lambda (port extract)
         (stream-classed! (make-jhost "out-stream" (vector port extract (make-bytevector 0)))
                          "java.io.ByteArrayOutputStream")))))
+;; getEncoding: the charset an InputStreamReader, OutputStreamWriter, FileReader
+;; or FileWriter was built with, by the JDK's historical name for it (UTF8,
+;; ISO8859_1, ...), and nil once the stream is closed. The other readers and
+;; writers share these jhost tags and have no such method, so only the streams
+;; recorded here answer it.
+(define stream-encodings (make-weak-eq-hashtable))
+(define stream-encodings-mu (make-mutex))
+(define (stream-with-encoding! x name)
+  (jolt-with-mutex stream-encodings-mu
+    (hashtable-set! stream-encodings x (let ((hit (charset-lookup name))) (if hit (car hit) name))))
+  x)
+(define charset-historical-names
+  '(("US-ASCII" . "ASCII") ("ISO-8859-1" . "ISO8859_1") ("UTF-8" . "UTF8")
+    ("UTF-16BE" . "UnicodeBigUnmarked") ("UTF-16LE" . "UnicodeLittleUnmarked")))
+(define (stream-get-encoding self)
+  (let ((name (jolt-with-mutex stream-encodings-mu (hashtable-ref stream-encodings self #f))))
+    (cond ((not name) (no-method-throw "getEncoding" self))
+          ((port-closed? (vector-ref (jhost-state self) 0)) jolt-nil)
+          (else (let ((h (assoc name charset-historical-names))) (if h (cdr h) name))))))
+(register-host-methods! "char-reader" (list (cons "getEncoding" stream-get-encoding)))
+(register-host-methods! "char-writer" (list (cons "getEncoding" stream-get-encoding)))
 (reg-ctor! '("FileReader" "java.io.FileReader")
   (lambda (src . rest)   ; (FileReader. f) | (FileReader. f charset)
     (let ((cs (if (and (pair? rest) (ctor-charset? (car rest))) (charset-arg-name (car rest)) "UTF-8")))
       (open-file-guarded src
         (lambda (p)
           (let ((bp (open-file-input-port p (file-options) (buffer-mode block))))
-            (stream-classed!
-              (make-char-reader (guard (e (#t (close-port bp) (raise e)))
-                                  (charset-input-port bp cs p)))
-              "java.io.FileReader")))))))
+            (stream-with-encoding!
+              (stream-classed!
+                (make-char-reader (guard (e (#t (close-port bp) (raise e)))
+                                    (charset-input-port bp cs p)))
+                "java.io.FileReader")
+              cs)))))))
 ;; (FileWriter. f), (FileWriter. f append), (FileWriter. f charset) and
 ;; (FileWriter. f charset append). The append flag was read as "the first extra
 ;; argument", so a Charset there opened the file for APPEND.
@@ -2843,7 +2928,7 @@
           (let ((bp (open-file-output-port p
                       (if append? (file-options no-fail no-truncate append) (file-options no-fail))
                       (buffer-mode block))))
-            (make-charset-writer bp cs #f #t "java.io.FileWriter")))))))
+            (stream-with-encoding! (make-charset-writer bp cs #f #t "java.io.FileWriter") cs)))))))
 ;; InputStreamReader / OutputStreamWriter decode / encode the wrapped byte stream
 ;; (UTF-8 default; an explicit charset is honored only as UTF-8 here).
 ;;
@@ -2963,16 +3048,17 @@
                  "InputStreamReader wraps an InputStream, not a Reader (it is already decoded)"))
     ;; (InputStreamReader. in decoder) decodes as the CharsetDecoder is set to:
     ;; REPORT, its default, refuses malformed input, where a charset replaces it.
-    (let ((decoder (and (pair? rest) (charset-decoder-jhost? (car rest)) (car rest))))
-      (stream-classed!
-        (make-char-reader (charset-input-port (in-stream-source-port in)
-                                              (cond (decoder (charset-name (decoder-charset decoder)))
-                                                    ((and (pair? rest) (ctor-charset? (car rest)))
-                                                     (charset-arg-name (car rest)))
-                                                    (else "UTF-8"))
-                                              "InputStreamReader"
-                                              (and decoder (decoder-reports-malformed? decoder))))
-        "java.io.InputStreamReader"))))
+    (let* ((decoder (and (pair? rest) (charset-decoder-jhost? (car rest)) (car rest)))
+           (cs (cond (decoder (charset-name (decoder-charset decoder)))
+                     ((and (pair? rest) (ctor-charset? (car rest)))
+                      (charset-arg-name (car rest)))
+                     (else "UTF-8"))))
+      (stream-with-encoding!
+        (stream-classed!
+          (make-char-reader (charset-input-port (in-stream-source-port in) cs "InputStreamReader"
+                                                (and decoder (decoder-reports-malformed? decoder))))
+          "java.io.InputStreamReader")
+        cs))))
 ;; A byte port that hands each encoded block to the stream's OWN write method,
 ;; whatever kind of stream it is — a port-backed out-stream, a PrintStream, or a
 ;; proxy over one. Dispatching rather than writing to the stream's port directly
@@ -2999,13 +3085,15 @@
                  "OutputStreamWriter wraps an OutputStream, not a Writer (it already takes characters)"))
     ;; (OutputStreamWriter. out encoder): a CharsetEncoder reports what its
     ;; charset cannot hold, where a charset writes "?".
-    (let ((encoder (and (pair? rest) (charset-encoder-jhost? (car rest)) (car rest))))
-      (make-reporting-charset-writer (out-stream-sink-port out)
-                                     (cond (encoder (charset-name (vector-ref (jhost-state encoder) 0)))
-                                           ((and (pair? rest) (ctor-charset? (car rest)))
-                                            (charset-arg-name (car rest)))
-                                           (else "UTF-8"))
-                                     out #f (and encoder #t) "java.io.OutputStreamWriter"))))
+    (let* ((encoder (and (pair? rest) (charset-encoder-jhost? (car rest)) (car rest)))
+           (cs (cond (encoder (charset-name (vector-ref (jhost-state encoder) 0)))
+                     ((and (pair? rest) (ctor-charset? (car rest)))
+                      (charset-arg-name (car rest)))
+                     (else "UTF-8"))))
+      (stream-with-encoding!
+        (make-reporting-charset-writer (out-stream-sink-port out) cs out #f (and encoder #t)
+                                       "java.io.OutputStreamWriter")
+        cs))))
 ;; BufferedOutputStream is its own stream, as on the JVM: (class x) is
 ;; BufferedOutputStream, and bytes written to it reach the wrapped stream through
 ;; that stream's own write when it flushes, closes or fills its 8192-byte buffer.

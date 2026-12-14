@@ -204,13 +204,27 @@
     (assoc m k (assoc-in (get m k) ks v))
     (assoc m k v)))
 
-(defn update-in [m ks f & args]
-  (let [up (fn up [m ks f args]
-             (let [[k & ks] ks]
-               (if ks
-                 (assoc m k (up (get m k) ks f args))
-                 (assoc m k (apply f (get m k) args)))))]
-    (up m ks f args)))
+(defn update-in {:arglists '([m ks f & args])}
+  ([m [k & ks] f]
+   (if ks
+     (assoc m k (update-in (get m k) ks f))
+     (assoc m k (f (get m k)))))
+  ([m [k & ks] f a]
+   (if ks
+     (assoc m k (update-in (get m k) ks f a))
+     (assoc m k (f (get m k) a))))
+  ([m [k & ks] f a b]
+   (if ks
+     (assoc m k (update-in (get m k) ks f a b))
+     (assoc m k (f (get m k) a b))))
+  ([m [k & ks] f a b c]
+   (if ks
+     (assoc m k (update-in (get m k) ks f a b c))
+     (assoc m k (f (get m k) a b c))))
+  ([m [k & ks] f a b c & args]
+   (if ks
+     (assoc m k (apply update-in (get m k) ks f a b c args))
+     (assoc m k (apply f (get m k) a b c args)))))
 
 ;; jolt keywords have no intern table (any keyword "exists"), so find-keyword
 ;; always finds — babashka makes the same call.
@@ -328,13 +342,13 @@
         (recur (inc i) (next xs))))
     ret))
 
-;; Wrapping (unchecked) coercions: truncate to the width and sign-fold like the
-;; JVM primitive conversions ((unchecked-byte 200) is -56); unchecked-char wraps
-;; into char range. unchecked-long/int/float are host natives (converters.ss).
+;; Wrapping (unchecked) coercions: narrow through int as Number.byteValue does (a
+;; double clamps at 32 bits first; a char is no Number, so num raises) and sign-fold
+;; ((unchecked-byte 200) is -56). unchecked-long/int/float are host natives.
 (defn unchecked-byte [x]
-  (let [b (bit-and (unchecked-long x) 0xff)] (if (< b 128) b (- b 256))))
+  (let [b (bit-and (unchecked-int (if (char? x) (num x) x)) 0xff)] (if (< b 128) b (- b 256))))
 (defn unchecked-short [x]
-  (let [s (bit-and (unchecked-long x) 0xffff)] (if (< s 32768) s (- s 65536))))
+  (let [s (bit-and (unchecked-int (if (char? x) (num x) x)) 0xffff)] (if (< s 32768) s (- s 65536))))
 (defn unchecked-char [x] (char (bit-and (unchecked-long x) 0xffff)))
 ;; unchecked-float rounds to single precision (flsingle) in converters.ss.
 (defn unchecked-double [x] (double x))
@@ -367,8 +381,6 @@
 ;; ((deref undelivered) is nil rather than a hang).
 (defn promise [] (atom nil))
 (defn deliver [p v] (reset! p v) p)
-
-(defn bean [x] (if (map? x) x {}))
 
 (defn uri? [x] false)
 

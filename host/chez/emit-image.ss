@@ -212,6 +212,10 @@
 ;; through emit-def-cached, which is unaffected by this flag.
 (let ((ssr (var-deref "jolt.backend-scheme" "set-source-reg!")))
   (when (procedure? ssr) (ssr #f)))
+;; And deferred fn compiles (compile-eval.ss): the mint's output is compiled as a
+;; file, where the mark would only be text the seed did not have before.
+(let ((sdf (var-deref "jolt.backend-scheme" "set-defer-fns!")))
+  (when (procedure? sdf) (sdf #f)))
 ;; The per-compilation inference/pass context run-passes threads (jolt.passes.types/
 ;; new-unit) instead of module-global state. Created LAZILY: the first re-mint off an
 ;; older seed has no new-unit var yet, but the mint never optimizes so it never
@@ -511,6 +515,11 @@
       (loop (cdr forms) (fx+ ord 1)))))
 
 (define (ei-for-each-form ns-name src proc)
+  ;; Register the namespace before walking its forms: pass 1 of a seed remint
+  ;; runs on the previous seed where a newly-added compiler namespace does not
+  ;; exist yet, and analyzer/hints.clj calls find-var on local-binding inits
+  ;; (such as when-let / if-let) which raises "No such namespace" otherwise.
+  (intern-ns! ns-name)
   (set-chez-ns! ns-name)               ; ::kw resolves against this ns
   (let ((hook (ei-emit-form-hook)))
     ;; The same thread binding the loader and a built binary use, so a flag set!
@@ -645,6 +654,9 @@
                (analyzed (or cached
                              (ei-timed "emit: analyze (uncached)"
                                (lambda () (jolt-ce-analyze ctx form)))))
+               ;; the build's success-type check and its warnings: every app
+               ;; form passes here on every build (compile-eval.ss)
+               (_ (jolt-check-build-node! analyzed))
                (ir (ei-timed "emit: run-passes"
                      (lambda () (jolt-ce-run-passes analyzed ctx (ei-unit)))))
                (str (if (eq? kind 'macro)
@@ -654,7 +666,7 @@
                         (ei-timed "emit: emit-top" (lambda () (jolt-ce-emit-top ir)))))
                (fqn (if (eq? kind 'macro) (string-append ns "/" nm) (dce-def-fqn ir)))
                (refs (ei-timed "emit: dce-refs" (lambda () (dce-app-refs ir str)))))
-          (set! acc (cons (if fqn (dce-rec #f fqn refs str (dce-def-init-runs? ir)) (dce-rec #t #f refs str)) acc)))))
+          (set! acc (cons (if fqn (dce-rec #f fqn refs str (dce-def-init-runs? ir)) (dce-rec-kept-in refs str ns)) acc)))))
     (reverse acc)))
 
 ;; Scheme string literal for a ns/name — uses the runtime's own writer
@@ -681,6 +693,7 @@
         (cons "jolt.analyzer.ffi" "jolt-core/jolt/analyzer/ffi.clj")
         (cons "jolt.analyzer.interop" "jolt-core/jolt/analyzer/interop.clj")
         (cons "jolt.analyzer.native" "jolt-core/jolt/analyzer/native.clj")
+        (cons "jolt.analyzer.load-eval" "jolt-core/jolt/analyzer/load_eval.clj")
         (cons "jolt.analyzer" "jolt-core/jolt/analyzer.clj")
         (cons "jolt.passes.facts" "jolt-core/jolt/passes/facts.clj")
         (cons "jolt.passes.fold" "jolt-core/jolt/passes/fold.clj")
@@ -688,6 +701,7 @@
         (cons "jolt.passes.transducers" "jolt-core/jolt/passes/transducers.clj")
         (cons "jolt.passes.inline" "jolt-core/jolt/passes/inline.clj")
         (cons "jolt.passes.loop-maps" "jolt-core/jolt/passes/loop_maps.clj")
+        (cons "jolt.passes.edit-chains" "jolt-core/jolt/passes/edit_chains.clj")
         (cons "jolt.passes.types.lattice" "jolt-core/jolt/passes/types/lattice.clj")
         (cons "jolt.passes.types.check" "jolt-core/jolt/passes/types/check.clj")
         (cons "jolt.passes.types.records" "jolt-core/jolt/passes/types/records.clj")
@@ -705,6 +719,9 @@
         (cons "jolt.backend-scheme.interop" "jolt-core/jolt/backend_scheme/interop.clj")
         (cons "jolt.backend-scheme.lambda" "jolt-core/jolt/backend_scheme/lambda.clj")
         (cons "jolt.backend-scheme.fused" "jolt-core/jolt/backend_scheme/fused.clj")
+        (cons "jolt.backend-scheme.slots" "jolt-core/jolt/backend_scheme/slots.clj")
+        (cons "jolt.backend-scheme.specialize" "jolt-core/jolt/backend_scheme/specialize.clj")
+        (cons "jolt.backend-scheme.sentinel" "jolt-core/jolt/backend_scheme/sentinel.clj")
         (cons "jolt.backend-scheme" "jolt-core/jolt/backend_scheme.clj")))
 
 ;; The clojure.core tiers + stdlib namespaces, in load order.

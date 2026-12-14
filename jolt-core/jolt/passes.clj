@@ -17,8 +17,10 @@
             [jolt.passes.fold :refer [const-fold]]
             [jolt.passes.numeric :as numeric]
             [jolt.passes.inline :refer [inline-node flatten-lets scalar-replace direct-call-edges
-                                        begin-growth-budget! end-growth-budget! guarded-candidate?]]
+                                        begin-growth-budget! end-growth-budget! guarded-candidate?
+                                        number-psites]]
             [jolt.passes.loop-maps :refer [lower-fixed-map-loops]]
+            [jolt.passes.edit-chains :refer [fuse-edit-chains]]
             [jolt.passes.types :refer [run-inference reinfer-def
                                        set-record-shapes! set-protocol-methods!
                                        param-seeds-for param-num-seeds-for
@@ -82,8 +84,8 @@
 ;; Stamp each identity-carrying literal in a def that is about to be stashed for
 ;; splicing. The def's own emission takes the stamped node too, so a call that
 ;; runs the fn and one that runs a spliced copy see the same object.
-(defn- stamp-site-consts [ctx node]
-  (stamp-site-consts* node (str (:ns node) "/" (:name node) "#" (site-const-salt ctx) ":")
+(defn- stamp-site-consts [node salt]
+  (stamp-site-consts* node (str (:ns node) "/" (:name node) "#" salt ":")
                       (atom 0)))
 
 (defn- stash-of [node]
@@ -175,14 +177,16 @@
                node)]
     (cond
       (not (= :def (:op node))) node
-      (and (inline-enabled? ctx) (inline-eligible? ctx node)) (stamp-site-consts ctx node)
+      (and (inline-enabled? ctx) (inline-eligible? ctx node))
+      (stamp-site-consts node (site-const-salt ctx node))
       ;; Guarded (open-world) splicing stashes only a body small enough to
       ;; splice, so the spine keeps no IR it will never copy, and gives the def
       ;; the token its var is stamped with as it runs (rt.ss jolt-inline-mark!):
       ;; the guard of every copy compares against that stamp.
       (and (guarded-inline? ctx) (inline-eligible? ctx node) (guarded-candidate? node))
-      (assoc (stamp-site-consts ctx node)
-             :inline-token (str (:ns node) "/" (:name node) (site-const-salt ctx)))
+      (let [salt (site-const-salt ctx node)]
+        (assoc (stamp-site-consts node salt)
+               :inline-token (str (:ns node) "/" (:name node) salt)))
       :else node)))
 
 ;; stash an inline-eligible defn so later call sites can splice it (closed-world
@@ -218,7 +222,8 @@
     ;; a final const-fold after inference propagates any predicate folded to a
     ;; constant, collapsing the `if` it gates to the taken branch; then inject
     ;; any whole-program :double param hints for the numeric pass.
-    (pt :nhints (fn [] (inject-wp-nhints unit (const-fold ir2))))))
+    ;; Edit chains are fused last: an inferred struct base needs no guard.
+    (pt :edit-chains (fn [] (fuse-edit-chains (inject-wp-nhints unit (const-fold ir2)))))))
 
 ;; Full inline + inference (optimize + direct-link).
 (defn- optimize-inline [node ctx unit]
@@ -315,6 +320,10 @@
                (guarded-inline? ctx) (pt :inline (fn [] (optimize-guarded node ctx unit)))
                ;; Dev/normal: const-fold + numeric only
                :else (pt :fold (fn [] (const-fold node))))
-          result (pt :numeric (fn [] (numeric/annotate ir)))]
+          result (pt :numeric (fn [] (numeric/annotate ir)))
+          ;; the open-world spine numbers protocol sites for the runtime
+          ;; specializer (#1861, jolt.passes.inline number-psites); last, so
+          ;; a site a splice copied in is numbered where it landed
+          result (if (guarded-inline? ctx) (number-psites result ctx) result)]
       (when ir-validate? (report-ir! "passes" result))
       result))))

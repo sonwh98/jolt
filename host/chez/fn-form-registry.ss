@@ -76,20 +76,114 @@
          (mk (if (or (null? rest) (null? (cdr rest))) #f (cadr rest)))
          (cls (if (or (null? rest) (null? (cdr rest)) (null? (cddr rest))) #f (caddr rest))))
     (jolt-with-mutex fn-form-tbl-mu
-      (hashtable-set! fn-form-tbl name
-                      (vector form ns free-names
-                              (if (or (not lv) (jolt-nil? lv)) free-names lv)
-                              mk
-                              #f
-                              cls))))
+      ;; ns: one string per namespace, not one per literal (rt.ss
+      ;; jolt-shared-string)
+      (let ((reg (vector form (if (string? ns) (jolt-shared-string ns) ns) free-names
+                         (if (or (not lv) (jolt-nil? lv)) free-names lv)
+                         mk
+                         #f
+                         cls)))
+        (hashtable-set! fn-form-epoch-tbl reg (jolt-resolve-epoch-in (vector-ref reg 1)))
+        ;; one probe of fn-form-tbl for fn-name-note!'s question and the write:
+        ;; this runs once per literal of every namespace loaded. A new name's
+        ;; cell holds #f until the set-cdr!, which an unlocked lookup takes as
+        ;; unregistered, as it did before the insert.
+        (let ((cell (hashtable-cell fn-form-tbl name #f)))
+          (when (or (cdr cell) (hashtable-contains? fn-class-only-tbl name))
+            (hashtable-set! fn-name-reused name #t))
+          (fn-flags-note! name)
+          (set-cdr! cell reg)))))
   jolt-nil)
+;; registration vector -> jolt-resolve-epoch-in its ns (rt.ss) when it was registered: a
+;; recompile from the source is the load's own compile only while that epoch
+;; has not moved (specialize.ss spec-owner-reg).
+(define fn-form-epoch-tbl (make-weak-eq-hashtable))
+(define (fn-form-resolves-as-loaded? reg)
+  (let ((e (jolt-with-mutex fn-form-tbl-mu (hashtable-ref fn-form-epoch-tbl reg #f))))
+    (and e (fx= e (jolt-resolve-epoch-in (vector-ref reg 1))))))
+;; The reader positions of a top-level literal's list forms, which its
+;; registered text reads back without: name -> (file . table), the table the
+;; back end's "line:column ..." (fnsrc.clj fnsrc-pos-table) as UTF-8 bytes until
+;; first asked for, a vector of (line . column) after. Only the runtime
+;; specializer asks (compile-eval.ss), to recompile a literal with the lines a
+;; backtrace reports.
+(define fn-pos-tbl (make-hashtable string-hash string=?))
+(define (image-register-fn-pos! name file table)
+  (jolt-with-mutex fn-form-tbl-mu (hashtable-set! fn-pos-tbl name (cons file table)))
+  jolt-nil)
+(define (fn-pos-parse s)
+  (let ((p (open-input-string s)))
+    (let loop ((acc '()))
+      (let ((tok (let read-tok ((cs '()))
+                   (let ((c (read-char p)))
+                     (cond ((eof-object? c) (if (null? cs) #f (list->string (reverse cs))))
+                           ((char=? c #\space) (if (null? cs) (read-tok '()) (list->string (reverse cs))))
+                           (else (read-tok (cons c cs))))))))
+        (if (not tok)
+            (list->vector (reverse acc))
+            (let* ((k (let find ((i 0)) (if (char=? (string-ref tok i) #\:) i (find (fx+ i 1)))))
+                   (l (string->number (substring tok 0 k)))
+                   (c (string->number (substring tok (fx+ k 1) (string-length tok)))))
+              (loop (cons (cons l c) acc))))))))
+;; (file . #((line . column) ...)) or #f
+(define (fn-pos-lookup name)
+  (let ((e (hashtable-ref fn-pos-tbl name #f)))
+    (and e
+         (begin
+           (when (bytevector? (cdr e))
+             (jolt-with-mutex fn-form-tbl-mu
+               (when (bytevector? (cdr e))
+                 (set-cdr! e (guard (x (#t #f)) (fn-pos-parse (utf8->string (cdr e))))))))
+           (and (vector? (cdr e)) e)))))
+
 ;; A literal whose form could not be registered (a macro spliced a live value
 ;; into it) still has its class -- kept apart, so the image writer never meets a
 ;; registration with no form.
 (define fn-class-only-tbl (make-hashtable string-hash string=?))
 (define (image-register-fn-class! name cls)
-  (jolt-with-mutex fn-form-tbl-mu (hashtable-set! fn-class-only-tbl name cls))
+  (jolt-with-mutex fn-form-tbl-mu
+    (fn-name-note! name)
+    (hashtable-set! fn-class-only-tbl name cls))
   jolt-nil)
+
+;; Names registered more than once. A literal inside a def takes the same name
+;; each time the def is evaluated, and a namespace loaded from the AOT cache
+;; never advanced this process's literal counter, so a later literal in it can
+;; take a cached one's name. The closures made under the earlier registration
+;; carry the same code name as the later ones, so a name seen twice no longer
+;; says which source a procedure came from: the runtime specializer
+;; (specialize.ss spec-owner-reg) leaves such a literal alone. Under
+;; fn-form-tbl-mu.
+(define fn-name-reused (make-hashtable string-hash string=?))
+(define (fn-name-note! name)
+  (when (or (hashtable-contains? fn-form-tbl name) (hashtable-contains? fn-class-only-tbl name))
+    (hashtable-set! fn-name-reused name #t)))
+(define (fn-name-reused? name)
+  (jolt-with-mutex fn-form-tbl-mu (hashtable-contains? fn-name-reused name)))
+
+;; The compile flags in force where a literal was compiled, which a recompile of
+;; its source (specialize.ss) must compile under too: the loader binds
+;; *unchecked-math* and *assert* per file, and a registration runs as its form
+;; loads, inside that binding. Kept only when either differs from its default,
+;; so a plain registration costs two derefs. name -> (unchecked-math . assert).
+(define fn-flags-tbl (make-hashtable string-hash string=?))
+(define fn-flag-cells #f)
+(define (fn-flag-cells!)
+  (or fn-flag-cells
+      (let ((u (var-cell-lookup "clojure.core" "*unchecked-math*"))
+            (a (var-cell-lookup "clojure.core" "*assert*")))
+        (and u a (begin (set! fn-flag-cells (cons u a)) fn-flag-cells)))))
+(define fn-flags-default '(#f . #t))
+(define (fn-flags-note! name)
+  (let ((cs (fn-flag-cells!)))
+    (when cs
+      (let ((um (jolt-truthy? (var-cell-deref (car cs))))
+            (as (jolt-truthy? (var-cell-deref (cdr cs)))))
+        (cond ((or um (not as)) (hashtable-set! fn-flags-tbl name (cons um as)))
+              ;; nearly every registration, into a table nearly always empty
+              ((fx>? (hashtable-size fn-flags-tbl) 0) (hashtable-delete! fn-flags-tbl name)))))))
+(define (fn-flags-of name)
+  (jolt-with-mutex fn-form-tbl-mu (hashtable-ref fn-flags-tbl name fn-flags-default)))
 ;; The class a registered literal's closures report, from the name its code
 ;; object carries (the literal's unique letrec name), or #f.
 (define (fn-literal-class-of-name nm)
@@ -136,7 +230,8 @@
     "clojure.core$drop$fn__6009" "clojure.core$drop$fn__6009$fn__6010"
     "clojure.core$take_while$fn__6001" "clojure.core$take_while$fn__6001$fn__6002"
     "clojure.core$drop_while$fn__6024" "clojure.core$drop_while$fn__6024$fn__6025"
-    "clojure.core$comp$fn__5895" "clojure.core$cat$fn__8893"))
+    "clojure.core$comp$fn__5895" "clojure.core$cat$fn__8893"
+    "clojure.core$fnil$fn__5118" "clojure.core$fnil$fn__5122" "clojure.core$fnil$fn__5126"))
 
 ;; Attach a site's maker to its registration. Called from inside the form's own
 ;; cache-cell scope, after image-register-fn-form! has created the entry at the

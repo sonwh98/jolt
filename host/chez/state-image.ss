@@ -51,6 +51,10 @@
 ;; throwable is written as a copy without it. Formats 8 and older carry the v1
 ;; layout, which restores through image-legacy-ex-info? below.
 ;;
+;; Version 17: a throwable is jolt-ex-info-record-v3, whose cause is mutable
+;; (Throwable.initCause); formats 16 and older carry v2 (or v1), which restore
+;; through image-legacy-ex-info? as well, the first five fields being the same.
+;;
 ;; Version 10 (also): an async channel is async-chan-v4, which counts the
 ;; threads waiting on it; async-chan-v3 restores through image-legacy-coll?.
 ;;
@@ -82,8 +86,14 @@
 ;; held a (key . value) pair per slot under one bitmap. Formats 15 and older
 ;; carry v1 tries, which restore through image-legacy-pmap? below. A rekeyed
 ;; map now names its mode ('hash-map / 'array-map where 15 wrote 'map).
-(define jolt-image-format-version 16)
-(define jolt-image-read-versions '(2 3 4 5 6 7 8 9 10 11 12 13 14 15 16))
+;; Version 18: a UUID is chez-juuid-v2 (msb lsb str) where formats 17 and older
+;; carried chez-juuid-v1 (s); v1 restores through image-legacy-coll? below.
+;; Version 19: a defrecord/deftype of more than eight fields keeps them inline,
+;; in a record type of its width (chez-jrecw<N>-v1, records.ss), where 18 and
+;; older kept them in chez-jrecsp-v3's value vector; those restore through
+;; image-legacy-jrec?. An older runtime has no wide type to give these records.
+(define jolt-image-format-version 19)
+(define jolt-image-read-versions '(2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19))
 
 ;; A map the walk rebuilds, from (key . value) entries in iteration order, in the
 ;; mode the original had: a literal's rules would turn a small hash map into an
@@ -514,22 +524,30 @@
 ;; family generation is chez-jrec… (chez-jrdesc… differs at the 8th char, and
 ;; the descriptor type is unchanged anyway) — and rebuilt into the current
 ;; family from its own rtd's accessors, hasheq starting unset.
+;; The spill type of formats 15..18 (chez-jrecsp-v3: a type wider than eight
+;; fields kept them in a value vector) is legacy too, though its parent is the
+;; current base and so it answers jrec?: no type of this build has that layout,
+;; it arrives as a type the fasl materialized from the image.
 (define (image-legacy-jrec? x)
-  (and (record? x) (not (jrec? x))
+  (and (record? x)
        (let ((uid (record-type-uid (record-rtd x))))
          (and (symbol? uid)
-              (let ((n (symbol->string uid)))
-                (and (fx>=? (string-length n) 9)
-                     (string=? (substring n 0 9) "chez-jrec")))))))
+              (if (jrec? x)
+                  (eq? uid 'chez-jrecsp-v3)
+                  (let ((n (symbol->string uid)))
+                    (and (fx>=? (string-length n) 9)
+                         (string=? (substring n 0 9) "chez-jrec"))))))))
 (define (legacy-ref-val x)
   ((record-accessor (record-rtd x) 0) x))
-;; A throwable from a format <= 8 image: the v1 layout (class-name message cause
-;; data error-offset), with no capture field. Its uid is retired, so the fasl
-;; materializes the old rtd and the instance answers #f to jolt-ex-info-record?.
+;; A throwable from a format <= 16 image: the v1 layout (class-name message cause
+;; data error-offset, format <= 8) or v2 (the same and a capture). Their uids
+;; are retired, so the fasl materializes the old rtd and the instance answers #f
+;; to jolt-ex-info-record?.
 (define (image-legacy-ex-info? x)
   (and (record? x)
        (record-rtd x)
-       (eq? (record-type-uid (record-rtd x)) 'jolt-ex-info-record-v1)))
+       (memq (record-type-uid (record-rtd x)) '(jolt-ex-info-record-v1 jolt-ex-info-record-v2))
+       #t))
 ;; A map from an image written before the meta slot (format <= 7). Two
 ;; generations: chez-pmap-v5 (root cnt hasheq) is the current layout minus the
 ;; slot; chez-pmap-v4 (root cnt order hasheq all-kw, format <= 6) has a trie
@@ -625,7 +643,7 @@
   (and (record? x)
        (memq (record-type-uid (record-rtd x))
              '(chez-pvec-v3 chez-pset-v2 chez-cseq-v6 chez-cseq-v7 jolt-lazyseq-v2 jolt-lazyseq-v3 empty-list-v2
-               async-chan-v3))
+               async-chan-v3 async-buffer-v1 jolt-regex-v2 jolt-regex-v3 chez-juuid-v1))
        #t))
 (define (legacy-cell head tail kind cvec ci crest meta)
   (if cvec
@@ -638,6 +656,8 @@
          (f (lambda (i) ((record-accessor rtd i) x))))
     (case (record-type-uid rtd)
       ((chez-pvec-v3) (mk-pvec (f 0) (f 1) (f 2) (f 3) (f 4)))
+      ((jolt-regex-v2 jolt-regex-v3) (make-regex-t (f 0) #f #f #f))
+      ((chez-juuid-v1) (jolt-uuid-from-string (f 0)))
       ;; the backing map may itself be a legacy pmap
       ((chez-pset-v2) (make-pset (let ((m (f 0))) (if (image-legacy-pmap? m) (legacy-pmap->pmap m) m))))
       ;; head tail forced? kind cvec ci crest [lock [meta]]: the chunk fields make
@@ -654,6 +674,8 @@
       ;; no waiter count: nothing waits in an image, so it starts at 0 (and
       ;; takew with it). mu and cv are image-sync placeholders the record walk
       ;; replaces with live ones.
+      ;; A v1 buffer stored only its capacity and kind.
+      ((async-buffer-v1) (make-async-buffer (f 0) (f 1)))
       ((async-chan-v3) (make-async-chan (f 0) (f 1) (f 2) (f 3) (f 4) (f 5) (f 6) 0 (f 8) (f 9) (f 10) 0))
       (else (error 'legacy-coll->coll "not a legacy collection record" x)))))
 
@@ -753,12 +775,12 @@
     (jolt-hash-map (jolt-keyword "direction")
                    (jolt-keyword (if (zstream-inflate? x) "inflate" "deflate")))))
 
-;; backend_scheme.clj's munge-name, exposed so the write side munges registered
-;; free names with EXACTLY the mapping the emitter used. Deref'd at dump time,
-;; when the compiler core is loaded; the stateimage gate pins agreement between
-;; this seam and the backend.
+;; The emitter's munge-name (jolt.backend-scheme.names, which backend_scheme.clj
+;; aliases), exposed so the write side munges registered free names with EXACTLY
+;; the mapping the emitter used. Deref'd at dump time; the stateimage gate pins
+;; agreement between this seam and the backend.
 (def-var! "jolt.host" "munge-name"
-  (lambda (s) (jolt-invoke1 (var-deref "jolt.backend-scheme" "munge-name") s)))
+  (lambda (s) (jolt-invoke1 (var-deref "jolt.backend-scheme.names" "munge-name") s)))
 
 (define (image-munge s) (jolt-invoke1 (var-deref "jolt.host" "munge-name") s))
 
@@ -793,6 +815,13 @@
 ;; name, not jfn$-prefixed, or no registration (core-tier closures, bare
 ;; unregistered lambdas, no-inspector builds).
 (define (image-fnsrc-probe x)
+  (guard (e (#t #f))
+    (or (image-fnsrc-hook x) (image-fnsrc-probe/registry x))))
+;; A procedure some other tier made answers its own (name . registration), or #f
+;; (interp.ss: a Tier-0 closure has no code name, but carries its literal's row
+;; and its captured values, given as constant lives).
+(define image-fnsrc-hook (lambda (x) #f))
+(define (image-fnsrc-probe/registry x)
   (guard (e (#t #f))
     (let* ((info (sa-procedure-info x))
            (nm (and info (car info))))
@@ -845,9 +874,13 @@
   (if (not (or (procedure? x) (proc-name-of x)))
       jolt-nil
       (image-embed-plan* x)))
+;; Consulted before the registry: a procedure some other tier made (interp.ss
+;; Tier-0 closures) answers its own plan, or #f to fall through.
+(define image-embed-plan-hook (lambda (x) #f))
 (define (image-embed-plan* x)
   (let ((v (image-proc-verdict x)))
     (cond
+      ((and (eq? v 'refuse) (image-embed-plan-hook x)) => (lambda (plan) plan))
       ((eq? v 'refuse) jolt-nil)
       ((eq? v 'fn-ref)
        (let ((p (proc-name-of x)))
@@ -960,7 +993,11 @@
              (info (refuse-on-fail (lambda () (sa-procedure-info x))))
              ;; No inspector information at all is fatal only when there is no
              ;; layout to read positions through.
-             (tbl (begin (unless (or info layout) (refuse 'image-no))
+             (tbl (begin (unless (or info layout
+                                     ;; every value given, none to look up
+                                     (and (not (jolt-nil? lives))
+                                          (for-all (lambda (l) (not (string? l))) (seq->list lives))))
+                           (refuse 'image-no))
                          (let ((h (make-hashtable string-hash string=?)))
                            (when info
                              (for-each (lambda (p) (hashtable-set! h (car p) (cdr p)))
@@ -1587,11 +1624,13 @@
                              ;; alone; the restored pattern recompiles on
                              ;; its next match.
                              ((regex-t? x)
-                              (cond ((not (regex-t-irx-cell x))
+                              (cond ((and (not (regex-t-irx-cell x))
+                                          (not (regex-t-split-cell x))
+                                          (not (regex-t-search-cell x)))
                                      (hashtable-set! memo x x)
                                      (if rebuild? x #t))
                                     (rebuild?
-                                     (let ((nx (make-regex-t (regex-t-source x) #f)))
+                                     (let ((nx (make-regex-t (regex-t-source x) #f #f #f)))
                                        (hashtable-set! memo x nx)
                                        nx))
                                     (else (hashtable-set! memo x #t) #t)))
@@ -1983,7 +2022,8 @@
              ;; skipped, the descriptor type is unchanged, and the ctor protocols
              ;; start hasheq unset and meta nil (the sidecar's lands after). The spill
              ;; type is told apart by its rtd name — field counts collide with a
-             ;; one-field child.
+             ;; one-field child. A format 15..18 spill record has the meta slot,
+             ;; and its meta is there, not in the sidecar, so it carries over.
              (walk-legacy-jrec
               (lambda (x path)
                 (or (hashtable-ref memo x #f)
@@ -1993,20 +2033,28 @@
                            ;; format 5..14 jrec (chez-jrec-v5) has the hasheq
                            ;; cache after ext, and the current layout's meta is
                            ;; taken from the sidecar
+                           (meta jolt-nil)
                            (vals (let loop ((i 0) (acc '()))
                                    (if (fx=? i n) (reverse acc)
-                                       (let ((f (vector-ref fs i)))
+                                       (let* ((f (vector-ref fs i))
+                                              (v (image-record-field-ref f x)))
                                          (loop (fx+ i 1)
-                                               (if (memq (car f) '(hasheq meta))
-                                                   acc
-                                                   (cons (walk (image-record-field-ref f x)
-                                                               (cons (symbol->string (car f)) path))
-                                                         acc))))))))
+                                               (case (car f)
+                                                 ((hasheq) acc)
+                                                 ((meta)
+                                                  (set! meta (walk v (cons "meta" path)))
+                                                  acc)
+                                                 (else
+                                                  (cons (if (image-opaque-field? v)
+                                                            (image-desc-for-restore v)
+                                                            (walk v (cons (symbol->string (car f)) path)))
+                                                        acc)))))))))
                       (let* ((desc (car vals)) (ext (cadr vals)) (fvals (cddr vals))
                              (nx (if (eq? (record-type-name (record-rtd x)) 'jrec*)
                                      (make-jrec desc (car fvals) ext)
                                      (apply (vector-ref jrec-ctor-vec (length fvals))
                                             desc ext 0 jolt-nil fvals))))
+                        (image-carry-meta! nx meta)
                         (hashtable-set! memo x nx)
                         nx)))))
              ;; The legacy arms do not carry meta: a legacy record's meta is in

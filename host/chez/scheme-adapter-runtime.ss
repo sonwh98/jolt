@@ -54,10 +54,22 @@
 ;; sa-gc-install-after-collect! replaces that one with its own.
 (define sa-collect-handler-installed? #f)
 (define sa-gc-collect-guard (lambda (collect!) (collect!)))
+(define sa-gc-cleanup-wakeup #f)
+;; (sa-gc-set-cleanup-wakeup! wakeup): WAKEUP, a thunk, is called after every
+;; collection jolt runs, with the world still stopped (java.lang.ref.Cleaner's
+;; daemon, cleaner.ss, drains its guardian when woken). The collector may still
+;; own the rendezvous mutex there, so WAKEUP must neither acquire a Scheme lock
+;; nor run a user callback.
+(define (sa-gc-collect-and-notify! collect!)
+  (sa-gc-collect-guard collect!)
+  (when sa-gc-cleanup-wakeup (sa-gc-cleanup-wakeup)))
 (define (sa-gc-set-collect-guard! guard)
   (set! sa-gc-collect-guard guard)
   (unless sa-collect-handler-installed?
-    (collect-request-handler (lambda () (sa-gc-collect-guard collect)))))
+    (collect-request-handler (lambda () (sa-gc-collect-and-notify! collect)))))
+(define (sa-gc-set-cleanup-wakeup! wakeup)
+  (set! sa-gc-cleanup-wakeup wakeup)
+  (sa-gc-set-collect-guard! sa-gc-collect-guard))
 
 ;; (sa-gc-collect) -> void
 ;; A full collection hint (every generation) — what the Runtime.gc /
@@ -78,6 +90,52 @@
 ;; handler, retry over a short window and degrade to a no-op, because
 ;; System.gc must hint, never throw. Any other collector error still raises.
 (define sa-full-collect-requested? #f)
+;; (sa-call-deferring-collections budget thunk) -> THUNK's values
+;; Run THUNK with no collection until BUDGET more bytes are allocated, or the
+;; cap the policy gave (sa-gc-defer-cap!), whichever comes first; past either,
+;; collections run as ever. For a burst of allocation made while the program is
+;; paused in the middle of its own work, a lazy unit's load (ns.ss): every
+;; collection inside it finds the program's current objects live and moves them
+;; a generation older, where they outlive the moment they die in. The cell a
+;; lazy seq walk was on then roots every cell realized after it until that
+;; generation is collected (the gcpolicy gate: a walk whose first tier-up loaded
+;; the compiler's back half held 65MB after each young collection, not 8MB).
+;; Deferred, the burst and the program's objects are still in generation 0 at
+;; the next collection, and whatever died by then is freed there. Nests.
+;; Degradation: run THUNK.
+(define sa-collect-defer-limit #f)
+(define sa-collect-defer-cap #f)
+(define (sa-gc-defer-cap! bytes) (set! sa-collect-defer-cap bytes))
+(define (sa-collect-deferred?)
+  (let ((lim sa-collect-defer-limit))
+    (and lim (< (bytes-allocated) lim))))
+(define (sa-call-deferring-collections budget thunk)
+  (let* ((saved sa-collect-defer-limit)
+         (cap sa-collect-defer-cap)
+         (lim (+ (bytes-allocated) budget))
+         (lim (if cap (min lim cap) lim))
+         (lim (if saved (max saved lim) lim)))
+    (dynamic-wind
+      (lambda () (set! sa-collect-defer-limit lim))
+      thunk
+      (lambda () (set! sa-collect-defer-limit saved)))))
+
+;; (sa-collect-full!) -> unspecified
+;; Every full collection: all generations, with each survivor moved only one
+;; generation older, so the oldest is collected and what died anywhere is freed.
+;; Chez's (collect max) moves every survivor into the oldest generation instead,
+;; and that includes whatever the program is in the middle of: the cell a lazy
+;; seq walk is on. Young collections never take the oldest generation, so that
+;; cell, dead a moment later, roots every cell realized after it through the
+;; write barrier until the next full collection -- which the heap growth it
+;; causes triggers, mid-walk again, so it never ends: a walk that met one
+;; System/gc held 58MB after each young collection instead of 1MB, until it
+;; finished (the gcpolicy gate, nepotism). Survivors one generation up are in
+;; generation 1 at most from the young generations, which every young collection
+;; takes (sa-collect-young!). Called with the world stopped or from one thread.
+(define (sa-collect-full!)
+  (let ((g (collect-maximum-generation))) (collect g 1 g)))
+
 (define (sa-gc-collect)
   (let loop ((tries (if sa-collect-handler-installed? 0 100)))
     (let ((r (guard (e (#t (if (and (message-condition? e)
@@ -85,7 +143,7 @@
                                               "cannot collect when multiple threads are active"))
                                'busy
                                (raise e))))
-               (sa-gc-collect-guard (lambda () (collect (collect-maximum-generation))))
+               (sa-gc-collect-and-notify! sa-collect-full!)
                'ok)))
       (case r
         ;; no collect-request-handler ran, so undo the pins of arrays this one
@@ -122,6 +180,15 @@
 ;; sa-bytes-allocated from it.
 (define (sa-total-memory-bytes)
   (current-memory-bytes))
+
+;; (sa-static-memory-bytes) -> exact integer
+;; The boot image's share of sa-bytes-allocated: what Chez's static generation
+;; holds, the compiled runtime and stdlib that no collection moves or frees. The
+;; heap ceiling leaves it out, as -Xmx leaves out code and metaspace (rt.ss
+;; jolt-install-gc-policy!). Contract: bytes the program's data can never use.
+;; Degradation: 0 -- the ceiling then counts the image, as it did before.
+(define (sa-static-memory-bytes)
+  (bytes-allocated 'static))
 
 ;; (sa-gc-reserve-ratio! r) -> void
 ;; How much free memory the collector keeps from the OS after a collection, as a
@@ -173,6 +240,37 @@
     (bytevector-fill! bv 0)
     bv))
 
+;; (sa-immobile-cstring s) -> bytevector | #f
+;; S as Chez's `string` argument type passes it (UTF-8 and a NUL), but in an
+;; immobile bytevector, so C can hold the address while the collector runs: in
+;; a collect-safe call, or across a callback into jolt. #f stays #f (NULL). The
+;; caller keeps the bytevector live until C returns, since C's copy of the
+;; address doesn't count as a reference. Contract: a bytevector holding S's
+;; UTF-8 octets then 0, whose address does not change while it is live.
+;; Degradation: an ordinary bytevector, where no collection can run during a
+;; foreign call.
+;; An ASCII string (most paths) is copied byte by byte into the result: going
+;; through string->utf8 cost a second allocation and ~2x the time, which put a
+;; stat call 12% over a plain binding's.
+(define (sa-immobile-cstring s)
+  (if (string? s)
+      (let* ((n (string-length s))
+             (out (make-immobile-bytevector (fx+ n 1))))
+        ;; unchecked: 0 <= i < n = (string-length s) < (bytevector-length out)
+        (let loop ((i 0))
+          (cond ((#3%fx= i n) (#3%bytevector-u8-set! out n 0) out)
+                ((#3%fx< (#3%char->integer (#3%string-ref s i)) 128)
+                 (#3%bytevector-u8-set! out i (#3%char->integer (#3%string-ref s i)))
+                 (loop (#3%fx+ i 1)))
+                (else
+                 (let* ((bv (string->utf8 s))
+                        (m (bytevector-length bv))
+                        (out (make-immobile-bytevector (fx+ m 1))))
+                   (bytevector-copy! bv 0 out 0 m)
+                   (bytevector-u8-set! out m 0)
+                   out)))))
+      s))
+
 ;; (sa-max-memory-bytes) -> exact integer
 ;; Peak heap bytes: the most the collector has held from the OS since the last
 ;; sa-reset-max-memory-bytes! (or since boot) -- the high-water mark behind
@@ -208,12 +306,6 @@
 (define (sa-epoch-ms)
   (let ((t (current-time 'time-utc)))
     (+ (* (time-second t) 1000) (quotient (time-nanosecond t) 1000000))))
-
-;; (sa-process-id) -> exact integer
-;; The operating-system id of this process. Contract: differs between two
-;; processes alive at the same time -- with sa-epoch-ms, the salt that keeps ids
-;; one process compiled from colliding with another's. Degradation: none.
-(define (sa-process-id) (get-process-id))
 
 ;; ---- records: open-coded predicates, accessors, mutators, constructors -------
 ;;
@@ -708,37 +800,62 @@
 ;; Byte order of the host. Contract: the byte order. Degradation: none — the
 ;; runtime always knows its own byte order, so a tag that does not name one is
 ;; answered by native-endianness rather than by #f.
-;; (sa-flonum->bits x) / (sa-bits->flonum b): binary64 pattern as an unsigned
-;; 64-bit integer and back, through an 8-byte buffer of the call's own (a
-;; shared one would race between threads).
-(define (sa-flonum->bits x)
-  (let ((bv (make-bytevector 8)))
-    (bytevector-ieee-double-set! bv 0 x (endianness little))
-    (bytevector-u64-ref bv 0 (endianness little))))
-(define (sa-bits->flonum b)
-  (let ((bv (make-bytevector 8)))
-    (bytevector-u64-set! bv 0 b (endianness little))
-    (bytevector-ieee-double-ref bv 0 (endianness little))))
-;; The high word is read straight out of the flonum, without a buffer, which is
-;; most of a bit cast's cost (fdlibm's cbrt makes four). The payload's offset
-;; from the tagged pointer is found once at load by probing 2.5 for its own
-;; bytes. Every probe has to stay inside the object: one below the payload reads
-;; the bytes in front of it, and one above reads past its end, either of which is
-;; unmapped memory when the flonum sits at the edge of a segment (a probe from
-;; below killed scheme.exe at load on Windows, #1337). On 64-bit Chez the 8-byte
-;; payload is the object's last 8 bytes, 6 past the tagged pointer, so the probe
-;; starts there and only counts down if that misses. The high word is the
-;; payload's upper half in the machine's byte order.
+;; The flonum payload's offset from the tagged pointer is found once at load by
+;; probing 2.5 for its own bytes. Every probe has to stay inside the object: one
+;; below the payload reads the bytes in front of it, and one above reads past
+;; its end, either of which is unmapped memory when the flonum sits at the edge
+;; of a segment (a probe from below killed scheme.exe at load on Windows,
+;; #1337). On 64-bit Chez the 8-byte payload is the object's last 8 bytes, 6
+;; past the tagged pointer, so the probe starts there and only counts down if
+;; that misses.
 (define (sa-flonum-payload-disp x)
   (let loop ((d (if (fx> (fixnum-width) 32) 6 8)))
     (cond ((fx< d 0) (error 'sa-flonum-disp "no flonum payload"))
           ((eqv? (#%$object-ref 'double x d) x) d)
           (else (loop (fx- d 1))))))
 (define sa-flonum-disp (sa-flonum-payload-disp 2.5))
+;; Per-thread 8-byte scratch buffer for bit-cast writes (sa-bits->flonum,
+;; sa-s64->flonum, sa-flonum->f32-bits, sa-f32-bits->flonum). Keyed by
+;; get-thread-id in a thread parameter so a forked child allocates its own
+;; buffer on first use rather than sharing its parent's across OS threads.
+(define sa-bitcast-scratch (make-thread-parameter #f))
+(define (sa-bitcast-scratch-bv)
+  (let ((c (sa-bitcast-scratch)) (tid (get-thread-id)))
+    (if (and c (fx=? (car c) tid))
+        (cdr c)
+        (let ((bv (make-bytevector 8)))
+          (sa-bitcast-scratch (cons tid bv))
+          bv))))
+;; (sa-flonum->bits x) / (sa-bits->flonum b): binary64 pattern as an unsigned
+;; 64-bit integer and back, with no per-call bytevector allocation. Reads pull
+;; the 64-bit payload straight out of the flonum; writes go through this
+;; thread's 8-byte scratch buffer. sa-flonum->s64 / sa-s64->flonum are the
+;; signed 64-bit [-2^63, 2^63) equivalents; sa-flonum->f32-bits /
+;; sa-f32-bits->flonum convert non-NaN flonums to/from unsigned 32-bit binary32.
+(define (sa-flonum->bits x) (#%$object-ref 'unsigned-64 x sa-flonum-disp))
+(define (sa-flonum->s64 x) (#%$object-ref 'integer-64 x sa-flonum-disp))
+(define (sa-bits->flonum b)
+  (let ((bv (sa-bitcast-scratch-bv)))
+    (#3%bytevector-u64-native-set! bv 0 b)
+    (#3%bytevector-ieee-double-native-ref bv 0)))
+(define (sa-s64->flonum s)
+  (let ((bv (sa-bitcast-scratch-bv)))
+    (#3%bytevector-s64-native-set! bv 0 s)
+    (#3%bytevector-ieee-double-native-ref bv 0)))
+(define (sa-flonum->f32-bits x)
+  (let ((bv (sa-bitcast-scratch-bv)))
+    (#3%bytevector-ieee-single-native-set! bv 0 x)
+    (#3%bytevector-u32-native-ref bv 0)))
+(define (sa-f32-bits->flonum b)
+  (let ((bv (sa-bitcast-scratch-bv)))
+    (#3%bytevector-u32-native-set! bv 0 b)
+    (#3%bytevector-ieee-single-native-ref bv 0)))
+;; The high word is the payload's upper half in the machine's byte order
+;; (fdlibm's cbrt reads it); the low word is its other half (number-print.ss
+;; reads both).
 (define sa-flonum-hi-disp
   (if (eq? (native-endianness) (endianness little)) (fx+ sa-flonum-disp 4) sa-flonum-disp))
 (define (sa-flonum-hi32 x) (#%$object-ref 'unsigned-32 x sa-flonum-hi-disp))
-;; and the low word, the payload's other half (number-print.ss reads both)
 (define sa-flonum-lo-disp
   (if (eq? (native-endianness) (endianness little)) sa-flonum-disp (fx+ sa-flonum-disp 4)))
 (define (sa-flonum-lo32 x) (#%$object-ref 'unsigned-32 x sa-flonum-lo-disp))
@@ -769,6 +886,53 @@
                             (and (= hi #x80000000) (not (#%$bigpositive? x))
                                  (eqv? 0 (#%$object-ref 'unsigned-32 x
                                                         (fx+ sa-bignum-data-disp 4))))))))))))
+;; (sa-define-sourced-syntax name transformer): define-syntax, except that
+;; what the expansion's template made carries the source position of the form
+;; it expands. A syntax-rules template has no position of its own (or the
+;; macro definition's, when that file was read annotated), so every call a
+;; numeric fast-path macro expands into had a return point Chez kept no source
+;; for, and a sampled frame stopped at one read at its fn's def line
+;; (jolt-1q1xz). The operands keep their own positions: a piece is left as it
+;; is when its position lies inside the use's span. A rebuilt piece below the
+;; top carries the position for the inspector only, no profile counter: under
+;; compile-profile the use counts once, as any call form does, and not once per
+;; piece of its expansion. Expansion time only: the
+;; code that runs is the same, and the walk is written into each expansion so
+;; nothing it needs has to be bound when the macro is used.
+(define-syntax sa-define-sourced-syntax
+  (syntax-rules ()
+    ((_ name transformer)
+     (define-syntax name
+       (let ((tr transformer))
+         (lambda (x)
+           (let ((out (tr x)) (ann (syntax->annotation x)))
+             (if (not ann)
+                 out
+                 (let* ((src (annotation-source ann))
+                        (sfd (source-object-sfd src))
+                        (bfp (source-object-bfp src))
+                        (efp (source-object-efp src)))
+                   ;; each piece answers itself and its stripped datum, built
+                   ;; bottom up: an operand's is the one its annotation holds
+                   (let-values (((form stripped)
+                                 (let walk ((s out) (opts (annotation-options debug profile)))
+                                   (let ((a (syntax->annotation s)))
+                                     (if (and a
+                                              (let ((o (annotation-source a)))
+                                                (and (eq? (source-object-sfd o) sfd)
+                                                     (fx<= bfp (source-object-bfp o))
+                                                     (fx<= (source-object-efp o) efp))))
+                                         (values s (annotation-stripped a))
+                                         (syntax-case s ()
+                                           ((e (... ...))
+                                            (let loop ((es #'(e (... ...))) (fs '()) (ds '()))
+                                              (if (null? es)
+                                                  (let ((ds (reverse ds)))
+                                                    (values (make-annotation (reverse fs) src ds opts) ds))
+                                                  (let-values (((f d) (walk (car es) (annotation-options debug))))
+                                                    (loop (cdr es) (cons f fs) (cons d ds))))))
+                                           (_ (values s (syntax->datum s)))))))))
+                     form))))))))))
 ;; Built arithmetically, exactly: (1 + m/2^20) * 2^(e-1023) for a normal field,
 ;; m * 2^-1042 for a subnormal one, each power of two from a table.
 (define sa-pow2-base 1100)
@@ -837,6 +1001,20 @@
               (loop (guard (e (#t #f)) (io 'link)) (fx+ n 1) (cons io acc))))
         '())))
 
+;; (sa-continuation-frame-names) -> list of strings
+;; The code names of the current continuation's frames, innermost first, at most
+;; 60; "?" for an unnamed one. A diagnostic for who called something in a
+;; release binary, which has no inspector information (compile-eval.ss
+;; JOLT_DEBUG_COMPILER_BACK=trace). Degradation: '() with no stack walk.
+(define (sa-continuation-frame-names)
+  (call/cc
+    (lambda (k)
+      (let ((acc '()))
+        (sa-stack-walk k 60
+          (lambda (code offset frame)
+            (set! acc (cons (or (guard (e (#t #f)) (#%$code-name code)) "?") acc))))
+        (reverse acc)))))
+
 ;; ---- stack sampling (capability: sample) -----------------------------------
 ;; (sa-stack-walk k cap proc) -> frames walked | #f
 ;; Calls (proc code offset frame) on each frame of continuation k, innermost
@@ -874,6 +1052,15 @@
                           (and (string? path) (fixnum? bfp) (cons path bfp)))))
              (_ #f))))))
 
+;; (sa-frame-inspector frame) -> inspector object | #f
+;; A frame from sa-stack-walk as an inspector object, the kind
+;; sa-continuation-frames lists (messages 'length, 'ref …): the sampler reads a
+;; Tier-0 call-site frame's live site record from it. Contract: the inspector.
+;; Degradation: #f — such a frame then reads as the interpreter's own.
+(define (sa-frame-inspector frame)
+  (guard (e (#t #f))
+    (and (sa-introspect-enabled?) (inspect/object frame))))
+
 ;; (sa-code-name code) -> string | #f: the name a code object from sa-stack-walk
 ;; carries, the variable its lambda was bound under. Contract: the name.
 ;; Degradation: #f.
@@ -883,6 +1070,14 @@
           ((symbol? n) (symbol->string n))
           (else #f))))
 
+;; (sa-procedure-code p) -> code | #f: the code object procedure P runs, the
+;; same object sa-stack-walk hands its PROC for P's frames, so a frame can be
+;; matched to a procedure by identity (source-registry.ss names a runtime
+;; clojure.core fn that way). Contract: eq? to the walk's code for P's frames.
+;; Degradation: #f, which matches no frame.
+(define (sa-procedure-code p)
+  (and (procedure? p) (#%$closure-code p)))
+
 ;; (sa-thread-cpu-nanos) -> exact integer: CPU time the calling thread has used.
 ;; A sampler weighs each sample by it, so time a thread spent blocked counts for
 ;; nothing. Contract: monotonic per thread, nanoseconds. Degradation: 0.
@@ -890,6 +1085,11 @@
   (let ((t (current-time 'time-thread)))
     (+ (* 1000000000 (time-second t)) (time-nanosecond t))))
 
+;; The three procedure-introspection entry points below look at the procedure
+;; a fn value RUNS (rt.ss jolt-procedure-body): a top-level fn def compiled on
+;; its first call is a stand-in until then, and looking inside it compiles it,
+;; so what they answer is what the eagerly compiled def would have answered.
+;; Called, not expanded, so rt.ss loading after this file is no matter.
 ;; (sa-procedure-info x) -> (name . ((free-name . value) ...)) | #f
 ;; A procedure's inspector name and live free-variable captures, in
 ;; registration order — what the image graph needs to serialize closures
@@ -903,7 +1103,7 @@
 ;; see image-fnsrc-layout, which learns it per site from a probe.
 (define (sa-procedure-free-values x)
   (guard (e (#t #f))
-    (let* ((io (inspect/object x))
+    (let* ((io (inspect/object (jolt-procedure-body x)))
            (n  (io 'length)))
       (and n
            (let loop ((i 0) (acc '()))
@@ -919,13 +1119,13 @@
 ;; it an identity for a wrapper kind (continuations.ss jolt-escape-fn?). #f
 ;; for a procedure whose code carries no name.
 (define (sa-procedure-code-name p)
-  (let ((n (#%$code-name (#%$closure-code p))))
+  (let ((n (#%$code-name (#%$closure-code (jolt-procedure-body p)))))
     (and (string? n) n)))
 
 (define (sa-procedure-info x)
   (guard (e (#t #f))
     (if (sa-introspect-enabled?)
-        (let* ((io (inspect/object x))
+        (let* ((io (inspect/object (jolt-procedure-body x)))
                (code (io 'code))
                (nm0 (and code (code 'name)))
                (nm (cond ((string? nm0) nm0)
@@ -972,10 +1172,41 @@
 ;; slot. `error-convention` is __errno on POSIX and __get_last_error on Windows.
 ;; A target adapter must provide the equivalent atomic call-boundary capture;
 ;; reading errno/GetLastError in a later host call is racy and is not equivalent.
+;;
+;; Portable bytecode hands the captured value back through the thread's U
+;; register (c/ffi.c stores it there and s/pb.ss reads it out) and leaves it
+;; there. The bignum routines in c/number.c use U as a scratch bignum and only
+;; replace it when it holds 0 or a bignum that is too short, so a nonzero errno
+;; left in U made the next bignum operation on that thread read a fixnum as a
+;; bignum and fail with "invalid memory reference". On a pb machine the
+;; procedure clears U on the way out, before anything else runs on the thread.
+;; Native backends keep the value in a register, so there the foreign procedure
+;; is returned as it is. The machine is this process's, read once at load: a
+;; cross-built image runs on the target it was built for.
+(define sa-native-error-in-tc-u?
+  (and (memq (machine-type)
+             '(pb tpb pb32l tpb32l pb32b tpb32b pb64l tpb64l pb64b tpb64b))
+       #t))
+(define (sa-native-error-clear-tc-u!) (#%$tc-field 'U (#%$tc) 0))
+;; jolt.ffi's run-time varargs path builds its foreign procedure with eval and
+;; any number of arguments, so it takes this wrapper instead of the macro's.
+(define (sa-native-error-procedure-wrap p)
+  (if sa-native-error-in-tc-u?
+      (lambda args
+        (call-with-values (lambda () (apply p args))
+          (lambda (r e) (sa-native-error-clear-tc-u!) (values r e))))
+      p))
 (define-syntax sa-foreign-procedure-native-error
-  (syntax-rules ()
-    ((_ error-convention (conv ...) name args res)
-     (foreign-procedure error-convention conv ... name args res))))
+  (lambda (x)
+    (syntax-case x ()
+      ((_ error-convention (conv ...) name (arg ...) res)
+       (with-syntax (((t ...) (generate-temporaries #'(arg ...))))
+         #'(let ((p (foreign-procedure error-convention conv ... name (arg ...) res)))
+             (if sa-native-error-in-tc-u?
+                 (lambda (t ...)
+                   (call-with-values (lambda () (p t ...))
+                     (lambda (r e) (sa-native-error-clear-tc-u!) (values r e))))
+                 p)))))))
 
 ;; (sa-foreign-procedure-blocking name args res) -> foreign procedure
 ;; SYNTAX: like sa-foreign-procedure, but the call is __collect_safe — a blocking
@@ -1226,6 +1457,55 @@
 (define (sa-baked-global sym)
   (guard (e (#t #f))
     (and (top-level-bound? sym) (top-level-value sym))))
+
+;; (sa-top-level-set! sym v) -> unspecified
+;; Write the top-level binding of SYM. rt.ss var-root-set! writes a `jolt build`
+;; app's linked def through it: the build drops each def's setter closure, and
+;; the def's jv$ binding is a top-level one of the interaction environment.
+(define (sa-top-level-set! sym v)
+  (set-top-level-value! sym v))
+
+;; (sa-expand-around! around) -> unspecified
+;; Run every expansion in the process as (AROUND THUNK), THUNK doing the
+;; expansion and answering its result. eval, compile, interpret, load and
+;; compile-file all expand through (current-expand), so this wraps that, once.
+;; rt.ss makes AROUND hold a lock, so expansions run one at a time.
+;; rt.ss installs it while it loads, before any other thread exists, and
+;; fork-thread copies the creating thread's parameters, so every thread
+;; expands through it. Contract: AROUND sees every expansion, and what the
+;; expansion answers is unchanged. Degradation: none on Chez.
+(define sa-expand-wrapped? #f)
+(define (sa-expand-around! around)
+  (unless sa-expand-wrapped?
+    (set! sa-expand-wrapped? #t)
+    (let ((expander (current-expand)))
+      (current-expand (lambda args (around (lambda () (apply expander args))))))))
+
+;; (sa-compile-settings) -> alist
+;; The settings the compiler is running under now, with sa-compile-file's
+;; TARGET-NEUTRAL keys: (optimize . 0..3) (debug . 0..3) (inspector-info . bool)
+;; (source-info . bool). Code compiled under different settings is different
+;; code, so the per-form compile cache (loader.ss) keeps them in each entry.
+;; Degradation: '() on a target that does not compile natively.
+(define (sa-compile-settings)
+  (list (cons 'optimize (optimize-level))
+        (cons 'debug (debug-level))
+        (cons 'inspector-info (and (generate-inspector-information) #t))
+        (cons 'source-info (and (generate-procedure-source-information) #t))))
+
+;; (sa-call-with-compile-settings settings thunk) -> thunk's values
+;; Run THUNK with the compiler's settings set from SETTINGS, an alist of
+;; sa-compile-settings' keys; a key it does not name keeps its current value.
+;; Degradation: (thunk) on a target that does not compile natively.
+(define (sa-call-with-compile-settings settings thunk)
+  (define (get k d) (let ((p (assq k settings))) (if p (cdr p) d)))
+  (parameterize ((optimize-level (get 'optimize (optimize-level)))
+                 (debug-level (get 'debug (debug-level)))
+                 (generate-inspector-information
+                  (get 'inspector-info (generate-inspector-information)))
+                 (generate-procedure-source-information
+                  (get 'source-info (generate-procedure-source-information))))
+    (thunk)))
 
 ;; (sa-compile-file src so profile) -> void
 ;; Compile the Scheme source file SRC to the native object SO under PROFILE:
@@ -1481,7 +1761,7 @@
   (let ((last-end (sa-monotonic-ns))
         (collect-full!
           (case-lambda
-            (() (collect (collect-maximum-generation)))
+            (() (sa-collect-full!))
             ;; ROOM: #f for an ordinary full collection, else the free bytes the tight
             ;; one has to work in
             ((room)
@@ -1491,10 +1771,11 @@
                      (lambda () (in-place-minimum-generation 1))
                      (lambda () (sa-collect-tight room))
                      (lambda () (in-place-minimum-generation saved))))
-                 (collect (collect-maximum-generation)))))))
+                 (sa-collect-full!))))))
     (collect-request-handler
       (lambda ()
-        (sa-gc-collect-guard
+        (unless (and (not sa-full-collect-requested?) (sa-collect-deferred?))
+        (sa-gc-collect-and-notify!
           (lambda ()
             (if sa-full-collect-requested?
                 ;; sa-gc-collect's full collection, run here because another thread
@@ -1502,7 +1783,7 @@
                 ;; young collection for the nursery's time share to count
                 (begin
                   (set! sa-full-collect-requested? #f)
-                  (collect (collect-maximum-generation))
+                  (sa-collect-full!)
                   (sa-pin-drain-after-collect!))
                 (let ((t0 (sa-monotonic-ns)))
                   (sa-collect-young!)
@@ -1510,7 +1791,7 @@
                   (sa-pin-drain-after-collect!)
                   (let ((t1 (sa-monotonic-ns)))
                     (observe (- t1 t0) (- t1 last-end))
-                    (set! last-end t1)))))))))
+                    (set! last-end t1))))))))))
   (set! sa-collect-handler-installed? #t)
   #t)
 ;; A tight full collection within ROOM free bytes: every generation from 1 up
@@ -1570,10 +1851,28 @@
 ;; had copied a 24MB generation 1 into a 251MB total under a 256MB ceiling, one
 ;; collection before that full one: 282MB, and on which collection it fell
 ;; depended on a few hundred KB of boot live set (jolt-exoj).
+;;
+;; Free memory goes back to the OS only from a collection into generation
+;; release-minimum-generation or older, by default Chez's oldest, which this
+;; policy collects only when the heap in use has doubled (rt.ss
+;; gc-collect-old-when-grown!). So what a burst made Chez hold stayed held: a
+;; web app (chequer) with ~15MB in use and a 16MB window held 195MB after a
+;; load test until it exited. Releasing at EVERY young collection gives it
+;; back, but a program that churns pays for it -- the window's pages go to the
+;; OS and fault back in each time: binary-trees ran 1.65x slower, bench/seqs
+;; 1.22x. So a young collection releases only when what Chez holds is over
+;; twice what the program can use before the next one, the heap in use plus a
+;; window (sa-young-release?): chequer at 6x does, a churning loop at 1.1x
+;; never does, and after a release the heap holds about that again.
 (define sa-young-count 0)
 (define sa-young-tight? #f)
+(define (sa-young-release?)
+  (let ((static (bytes-allocated 'static)))
+    (> (- (current-memory-bytes) static)
+       (* 2 (+ (- (bytes-allocated) static) (collect-trip-bytes))))))
 (define (sa-collect-young!)
   (set! sa-young-count (fx+ sa-young-count 1))
+  (release-minimum-generation (if (sa-young-release?) 1 (collect-maximum-generation)))
   (if sa-young-tight?
       (if (> (+ (current-memory-bytes) (bytes-allocated 0) (bytes-allocated 1)) sa-young-tight?)
           (collect 0 1 1)
@@ -2231,6 +2530,16 @@
 (define-syntax sa-record-slot (syntax-rules () ((_ r i) (#3%$record-ref r i))))
 ;; (sa-record-slot-set! r i v): the store, under the same proof as the read.
 (define-syntax sa-record-slot-set! (syntax-rules () ((_ r i v) (#3%$record-set! r i v))))
+;; (sa-record rtd v ...) -> a fresh record of RTD with fields V..., inherited
+;; fields first, open-coded to one allocation at any width. A record type made at
+;; run time (make-record-type-descriptor) has only record-constructor otherwise,
+;; which takes its arguments through a rest list (~35 ns at nine fields against
+;; 5 ns here). Unchecked: the caller passes exactly RTD's field count.
+;; sa-record-proc is the same as a procedure, for apply. Chez-only, like the slot
+;; ops above: records.ss's wide family is the one user, and its Gambit expansion
+;; does not reach for them.
+(define-syntax sa-record (syntax-rules () ((_ rtd v ...) (#3%$record rtd v ...))))
+(define sa-record-proc #%$record)
 ;; (sa-define-inlinable! sym expr) -> the value. Defines SYM at top level to
 ;; EXPR's value, and on a kernel carrying chez-patches/0010 records EXPR's
 ;; inlining information as a library export's is recorded, so that code
@@ -2275,6 +2584,29 @@
   (let* ((b (#%$sgetprop sym '*clo* #f))
          (a (and (box? b) (assq (machine-type) (unbox b)))))
     (and a (vector? (cdr a)) (vector-ref (cdr a) 1) #t)))
+;; (sa-with-spin-lock b e) -> e's value, evaluated holding the lock word in box b
+;; (#f free, #t held). For a section that is one short table operation, where a
+;; mutex costs more than the work. Interrupts are off while it is held, so no
+;; fiber switch or collection lands inside and the holder finishes promptly; a
+;; waiter retries with them on, so it still reaches a collection's rendezvous.
+;; box-cas! may refuse spuriously on arm64, which only costs a retry here.
+;; e must not raise, park or block: nothing releases the word on a non-local
+;; exit, so the lock would stay held and this thread's interrupts off. Keep it
+;; to one table operation on arguments known to be valid.
+(define-syntax sa-with-spin-lock
+  (syntax-rules ()
+    ((_ b e)
+     (let retry ()
+       (disable-interrupts)
+       (if (box-cas! b #f #t)
+           (begin
+             (memory-order-acquire)
+             (let ((r e))
+               (memory-order-release)
+               (let rel () (unless (box-cas! b #t #f) (rel)))
+               (enable-interrupts)
+               r))
+           (begin (enable-interrupts) (retry)))))))
 (define-syntax sa-ufx+ (syntax-rules () ((_ a b) (#3%fx+ a b))))
 (define-syntax sa-ufx- (syntax-rules () ((_ a b) (#3%fx- a b))))
 (define-syntax sa-ufx<? (syntax-rules () ((_ a b) (#3%fx<? a b))))
@@ -2300,6 +2632,107 @@
   (syntax-rules () ((_ bv at) (#3%bytevector-ieee-double-native-ref bv at))))
 (define-syntax sa-ubytevector-ieee-double-native-set!
   (syntax-rules () ((_ bv at x) (#3%bytevector-ieee-double-native-set! bv at x))))
+;; Endian-aware unchecked bytevector accessors (java/byte-buffer.ss). Each
+;; branches on 'big/'little with a compile-time (endianness ...) constant so
+;; Chez open-codes the load/store + byte-swap instead of calling a generic helper.
+(define-syntax sa-ubytevector-u16-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((b bv) (k at))
+       (if (eq? ord 'big)
+           (#3%bytevector-u16-ref b k (endianness big))
+           (#3%bytevector-u16-ref b k (endianness little)))))))
+(define-syntax sa-ubytevector-s16-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((b bv) (k at))
+       (if (eq? ord 'big)
+           (#3%bytevector-s16-ref b k (endianness big))
+           (#3%bytevector-s16-ref b k (endianness little)))))))
+(define-syntax sa-ubytevector-u16-set!
+  (syntax-rules ()
+    ((_ bv at v ord)
+     (let ((b bv) (k at) (x v))
+       (if (eq? ord 'big)
+           (#3%bytevector-u16-set! b k x (endianness big))
+           (#3%bytevector-u16-set! b k x (endianness little)))))))
+(define-syntax sa-ubytevector-u32-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((b bv) (k at))
+       (if (eq? ord 'big)
+           (#3%bytevector-u32-ref b k (endianness big))
+           (#3%bytevector-u32-ref b k (endianness little)))))))
+(define-syntax sa-ubytevector-s32-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((b bv) (k at))
+       (if (eq? ord 'big)
+           (#3%bytevector-s32-ref b k (endianness big))
+           (#3%bytevector-s32-ref b k (endianness little)))))))
+(define-syntax sa-ubytevector-u32-set!
+  (syntax-rules ()
+    ((_ bv at v ord)
+     (let ((b bv) (k at) (x v))
+       (if (eq? ord 'big)
+           (#3%bytevector-u32-set! b k x (endianness big))
+           (#3%bytevector-u32-set! b k x (endianness little)))))))
+(define-syntax sa-ubytevector-u64-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((b bv) (k at))
+       (if (eq? ord 'big)
+           (#3%bytevector-u64-ref b k (endianness big))
+           (#3%bytevector-u64-ref b k (endianness little)))))))
+(define-syntax sa-ubytevector-s64-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((b bv) (k at))
+       (if (eq? ord 'big)
+           (#3%bytevector-s64-ref b k (endianness big))
+           (#3%bytevector-s64-ref b k (endianness little)))))))
+(define-syntax sa-ubytevector-u64-set!
+  (syntax-rules ()
+    ((_ bv at v ord)
+     (let ((b bv) (k at) (x v))
+       (if (eq? ord 'big)
+           (#3%bytevector-u64-set! b k x (endianness big))
+           (#3%bytevector-u64-set! b k x (endianness little)))))))
+(define-syntax sa-ubytevector-s64-set!
+  (syntax-rules ()
+    ((_ bv at v ord)
+     (let ((b bv) (k at) (x v))
+       (if (eq? ord 'big)
+           (#3%bytevector-s64-set! b k x (endianness big))
+           (#3%bytevector-s64-set! b k x (endianness little)))))))
+(define-syntax sa-ubytevector-ieee-single-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((b bv) (k at))
+       (if (eq? ord 'big)
+           (#3%bytevector-ieee-single-ref b k (endianness big))
+           (#3%bytevector-ieee-single-ref b k (endianness little)))))))
+(define-syntax sa-ubytevector-ieee-single-set!
+  (syntax-rules ()
+    ((_ bv at x ord)
+     (let ((b bv) (k at) (v x))
+       (if (eq? ord 'big)
+           (#3%bytevector-ieee-single-set! b k v (endianness big))
+           (#3%bytevector-ieee-single-set! b k v (endianness little)))))))
+(define-syntax sa-ubytevector-ieee-double-ref
+  (syntax-rules ()
+    ((_ bv at ord)
+     (let ((b bv) (k at))
+       (if (eq? ord 'big)
+           (#3%bytevector-ieee-double-ref b k (endianness big))
+           (#3%bytevector-ieee-double-ref b k (endianness little)))))))
+(define-syntax sa-ubytevector-ieee-double-set!
+  (syntax-rules ()
+    ((_ bv at x ord)
+     (let ((b bv) (k at) (v x))
+       (if (eq? ord 'big)
+           (#3%bytevector-ieee-double-set! b k v (endianness big))
+           (#3%bytevector-ieee-double-set! b k v (endianness little)))))))
 ;; (sa-vector-copy-range! to at from start end): the R7RS shape over Chez's
 ;; (vector-copy! from from-start to to-start count).
 (define (sa-vector-copy-range! to at from start end)

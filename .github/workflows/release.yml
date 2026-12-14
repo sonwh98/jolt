@@ -131,6 +131,11 @@ jobs:
             target: x86_64-linux
             shell: bash
             container-build: quay.io/pypa/manylinux2014_x86_64
+          # aarch64-linux: the same manylinux2014 build on the arm64 runner.
+          - os: ubuntu-24.04-arm
+            target: aarch64-linux
+            shell: bash
+            container-build: quay.io/pypa/manylinux2014_aarch64
           - os: macos-15
             target: aarch64-macos
             shell: bash
@@ -180,7 +185,9 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ~/chez-opt
-          key: chez-manylinux2014-v10.4.1-static-pic-v2-${{ hashFiles('host/chez/chez-patches/*.patch') }}
+          # the target in the key: the x86_64 and aarch64 rows each build their
+          # own Chez, and one restoring the other's would install the wrong arch
+          key: chez-manylinux2014-${{ matrix.target }}-v10.4.1-static-pic-v2-${{ hashFiles('host/chez/chez-patches/*.patch') }}
 
       - name: Build jolt in ${{ matrix.container-build }} (Linux)
         if: runner.os == 'Linux' && !matrix.termux
@@ -391,9 +398,9 @@ jobs:
           # every smoke below runs the produced x86_64 binary via Rosetta 2.
           echo "JOLT_RUN_PREFIX=arch -x86_64" >> "$GITHUB_ENV"
 
-      # build-jolt compiles in a fresh Chez and cc-links; the checked-in seed is
-      # the compiler image, so no selfhost re-mint (that byte-fixpoint is a
-      # dev-machine check — see jolt-8479). `make jolt-release`, not `make jolt`.
+      # build-jolt compiles in a fresh Chez and cc-links; the seed (minted by
+      # `make seed` from the pinned stage0, #2110) is the compiler image. No
+      # selfhost check here: tests.yml runs it. `make jolt-release`, not `make jolt`.
       # JOLT_CROSS_TARGET is empty for native rows and the target machine for the cross
       # row (matrix.cross), which build-jolt.ss consumes with $JOLT_TARGET_PACK.
       - name: Build jolt (release)
@@ -728,7 +735,7 @@ jobs:
           ./jolt-bin --version
       - name: Install the library's system deps
         run: |
-          sudo apt-get update
+          sh jolt/ci/apt-update.sh
           # liblz4/zlib/tinfo are jolt's own dynamic deps; the rest is per-library.
           sudo apt-get install -y liblz4-1 zlib1g libtinfo6 ${{ matrix.apt }}
       # jolt's DateTimeFormatter localizes month/day names through libc strftime, so
@@ -737,6 +744,15 @@ jobs:
       - name: Generate the fr_FR locale (time)
         if: matrix.repo == 'time'
         run: sudo locale-gen fr_FR.UTF-8 && sudo update-locale
+      # The suites resolve Maven deps into ~/.m2; fetched fresh on every run they
+      # hit repo1.maven.org's rate limit (HTTP 429), which failed this job on the
+      # v0.8.31 tag. Cached, keyed on the deps files checked out here.
+      - name: Maven repository cache
+        uses: actions/cache@v5
+        with:
+          path: ~/.m2/repository
+          key: m2-${{ runner.os }}-${{ github.job }}-${{ matrix.repo }}-${{ hashFiles('**/deps.edn') }}
+          restore-keys: m2-${{ runner.os }}-${{ github.job }}-${{ matrix.repo }}-
       - name: Test
         run: jolt/ci/fleet-smoke.sh lib ./jolt-bin
 
@@ -783,8 +799,17 @@ jobs:
           mv "$bin" ./jolt-bin
           ./jolt-bin --version
       - run: |
-          sudo apt-get update
+          sh jolt/ci/apt-update.sh
           sudo apt-get install -y liblz4-1 zlib1g libtinfo6 libpq5 libsqlite3-0
+      # The suites resolve Maven deps into ~/.m2; fetched fresh on every run they
+      # hit repo1.maven.org's rate limit (HTTP 429), which failed this job on the
+      # v0.8.31 tag. Cached, keyed on the deps files checked out here.
+      - name: Maven repository cache
+        uses: actions/cache@v5
+        with:
+          path: ~/.m2/repository
+          key: m2-${{ runner.os }}-${{ github.job }}-${{ hashFiles('**/deps.edn') }}
+          restore-keys: m2-${{ runner.os }}-${{ github.job }}-
       - name: Test
         env:
           JOLT_TEST_PG_URI: postgres://postgres:postgres@127.0.0.1:5432/jolt_test
@@ -853,12 +878,21 @@ jobs:
           ./jolt-bin --version
       - name: Install system deps
         run: |
-          sudo apt-get update
+          sh jolt/ci/apt-update.sh
           # jolt's own deps, plus every native library any example declares: the GUI
           # apps are built (not run), but jolt loads a declared :jolt/native at
           # require time, so the .so has to be present to compile them.
           sudo apt-get install -y liblz4-1 zlib1g libtinfo6 build-essential \
             libssl3 libsqlite3-0 libgtk-4-1 libgl1
+      # The suites resolve Maven deps into ~/.m2; fetched fresh on every run they
+      # hit repo1.maven.org's rate limit (HTTP 429), which failed this job on the
+      # v0.8.31 tag. Cached, keyed on the deps files checked out here.
+      - name: Maven repository cache
+        uses: actions/cache@v5
+        with:
+          path: ~/.m2/repository
+          key: m2-${{ runner.os }}-${{ github.job }}-${{ hashFiles('**/deps.edn') }}
+          restore-keys: m2-${{ runner.os }}-${{ github.job }}-
       - name: Build every example, run the test tasks
         run: jolt/ci/examples-smoke.sh examples ./jolt-bin
 
@@ -887,7 +921,7 @@ jobs:
           name: jolt-x86_64-linux
       - name: Install build deps
         run: |
-          sudo apt-get update
+          sh jolt/ci/apt-update.sh
           # cc + the runtime's own shared deps: the gate BUILDS each bench with
           # both compilers, so this needs the same toolchain `jolt build` does.
           sudo apt-get install -y build-essential liblz4-1 zlib1g libtinfo6
@@ -1116,7 +1150,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          sudo apt-get update
+          sh jolt/ci/apt-update.sh
           sudo apt-get install -y liblz4-1 zlib1g libtinfo6
           gh release download "$VER" --repo "${{ github.repository }}" -p "jolt-${VER}-x86_64-linux.tar.gz" --dir rel-dl
           mkdir -p unpacked-rel

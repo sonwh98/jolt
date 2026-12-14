@@ -22,7 +22,8 @@
   Runs in every build and at `-e`/repl, but not the seed mint (which compiles with
   the passes off), so it stays out of the self-host fixpoint and benefits open and
   closed builds alike."
-  (:require [jolt.ir :refer [map-ir-children thread-bindings]]))
+  (:require [jolt.ir :refer [map-ir-children thread-bindings coerce-node]]
+            [jolt.passes.fold :refer [truthy-type-tests]]))
 
 ;; java.lang.Math members that ALWAYS return a double on the JVM and have a native
 ;; Chez flonum op. When every operand is a proven flonum, the Math call lowers to
@@ -44,6 +45,19 @@
    "asin" ["flasin" 1] "acos" ["flacos" 1] "atan" ["flatan" 1] "atan2" ["flatan" 2]
    "exp" ["flexp" 1] "log" ["fllog" 1] "floor" ["flfloor" 1] "ceil" ["flceiling" 1]
    "pow" ["jolt-fl-pow" 2] "abs" ["flabs" 1]})
+
+;; A host call the JVM compiler types as a primitive double or float (the
+;; analyzer's :jvm-prim-ret, read from the runtime's signature table: Math/sqrt
+;; of anything, Math/ulp of a double, Double/parseDouble, (Math/random), a
+;; (.doubleValue ^Long x)) is still that on the JVM when the branches below
+;; cannot lower it, so it types that kind and (/ (Math/sqrt 4) 0) is the double
+;; division, ##Inf (#2044). The host call answers it, so the type is a claim
+;; about the shims: :num-ret-guard has the back end check it (a stray exact
+;; answer widens as the JVM's double would), and make rettype checks the Math
+;; shims answer a flonum.
+(defn- jvm-prim-ret-kind [node1]
+  (let [k (get node1 :jvm-prim-ret)]
+    (when k [k (assoc node1 :num-ret-guard k)])))
 
 ;; java.lang.Math members that are integer-in/integer-out on the JVM, as
 ;; [op arity] over the jolt-l-* fixnum macros (host/chez/seq.ss). Without this a
@@ -93,8 +107,9 @@
 ;; Array kinds read through jolt-vaget/jolt-vaset — everything but double/float,
 ;; whose flvector the :fl-aget/:fl-aset path unboxes AND types. :bytes reads here
 ;; but writes through jolt-baset, which owns the signed-8-bit narrowing (see the
-;; aset clauses in an-invoke).
-(def ^:private boxed-akinds #{:longs :ints :bytes :objects})
+;; aset clauses in an-invoke). :chars, :shorts and :booleans read here so a nil
+;; through their hint is the NPE every other hint's is; they write generically.
+(def ^:private boxed-akinds #{:longs :ints :bytes :objects :chars :shorts :booleans})
 (def ^:private boxed-aset-kinds #{:longs :ints :objects})
 ;; Kinds jolt-valength reads the length of
 (def ^:private length-akinds (conj boxed-akinds :doubles :floats))
@@ -186,6 +201,18 @@
 
 (declare an rebind-boxed boxed-operand? jvm-long-expr? rebind-jvm-long)
 
+;; The then-branch env of an `if`: a local the test proves (double? x) is a
+;; flonum there, so its arithmetic takes the fl ops (case-based narrowing; see
+;; jolt.passes.fold/truthy-type-tests, which also reads `and` chains).
+;; Only an untyped local narrows. It stays boxed: the JVM holds an Object there,
+;; so a cast over it answers what a boxed Double's does.
+(defn- then-env [test tenv]
+  (reduce-kv (fn [te nm pred]
+               (if (and (= pred "double?") (nil? (get te nm)))
+                 (rebind-boxed (assoc te nm :double) nm true)
+                 te))
+             tenv (truthy-type-tests test)))
+
 ;; A let's bindings analyzed in its scope order (jolt.ir/thread-bindings): each
 ;; name gets its init's kind and boxedness. A letfn sibling is bound with no
 ;; kind before any init is seen. Answers [tenv' bindings' facts].
@@ -212,7 +239,8 @@
       (= op :recur) [(mapv (fn [a] (nth (an a tenv) 0)) (get node :args))]
       (= op :let) (recur-kinds (get node :body) (nth (let-scope node tenv) 0))
       (= op :let-values) (recur-kinds (:body node) (apply dissoc tenv (:names node)))
-      (= op :if) (concat (recur-kinds (get node :then) tenv) (recur-kinds (get node :else) tenv))
+      (= op :if) (concat (recur-kinds (get node :then) (then-env (get node :test) tenv))
+                         (recur-kinds (get node :else) tenv))
       (= op :do) (recur-kinds (get node :ret) tenv)
       :else [])))
 
@@ -334,17 +362,31 @@
 (defn- jvm-long-expr?
   "Whether the JVM compiler would type the (annotated) node a primitive long or int."
   [node tenv]
-  (case (get node :op)
-    :const (jvm-long-const? node)
-    :local (let [nm (get node :name)]
-             (or (= :long (get tenv nm))
-                 (contains? (or (get tenv :jvm-long-locals) #{}) nm)))
-    :coerce (contains? jvm-long-casts (get node :cast-fn))
-    :if (and (jvm-long-expr? (get node :then) tenv) (jvm-long-expr? (get node :else) tenv))
-    :do (jvm-long-expr? (get node :ret) tenv)
-    :host-call (= :long (interop-fx-kind (get node :target-type) (get node :method)))
-    :invoke (jvm-long-invoke? node tenv)
-    false))
+  ;; a spliced call of a ^long var (inline.clj long-splice) whatever its body
+  (or (true? (get node :jvm-long-splice))
+      (case (get node :op)
+        :const (jvm-long-const? node)
+        :local (let [nm (get node :name)]
+                 (or (= :long (get tenv nm))
+                     (contains? (or (get tenv :jvm-long-locals) #{}) nm)))
+        ;; a ^long RETURN coercion (an inlined fn's body, ir/coerce-node with no
+        ;; cast-fn) answers a primitive long too
+        :coerce (let [cf (get node :cast-fn)]
+                  (or (contains? jvm-long-casts cf)
+                      (and (nil? cf) (= :long (get node :kind)))))
+        :if (and (jvm-long-expr? (get node :then) tenv) (jvm-long-expr? (get node :else) tenv))
+        :do (jvm-long-expr? (get node :ret) tenv)
+        ;; a spliced call is a :let around its body (inline.clj splice-call,
+        ;; guarded-splice); its binders shadow whatever the env knew of their names
+        :let (jvm-long-expr? (get node :body)
+                             (reduce (fn [e b]
+                                       (let [nm (nth b 0)]
+                                         (assoc (assoc e nm nil) :jvm-long-locals
+                                                (disj (or (get e :jvm-long-locals) #{}) nm))))
+                                     tenv (get node :bindings)))
+        :host-call (= :long (interop-fx-kind (get node :target-type) (get node :method)))
+        :invoke (jvm-long-invoke? node tenv)
+        false)))
 
 (defn- arity-env [tenv a]
   (let [nh (into {} (get a :nhints))
@@ -393,9 +435,12 @@
 (defn- math-invoke
   "A java.lang.Math call lowered to a native flonum or fixnum op, or nil."
   [fnode node1 ars n]
-  (when (and (= :host-static (get fnode :op)) (= "Math" (get fnode :class)))
-    (or (math-fl-invoke node1 (get math-fl-ops (get fnode :member)) ars n)
-        (math-lng-invoke node1 (get math-lng-ops (get fnode :member)) ars n))))
+  (when (and (= :host-static (get fnode :op)) (= "Math" (get fnode :class))
+             ;; an int overload with its own member (abs(int) wraps at 32 bits)
+             (nil? (get fnode :entry)))
+    (let [member (get fnode :member)]
+      (or (math-fl-invoke node1 (get math-fl-ops member) ars n)
+          (math-lng-invoke node1 (get math-lng-ops member) ars n)))))
 
 ;; (aget ^doubles-array i) -> unboxed flvector read, result proven :double, so
 ;; the surrounding arithmetic unboxes to fl*/fl+. A PROVEN-:long (or fixnum-
@@ -434,45 +479,51 @@
        (= vkind :float)
        (update :args (fn [as] (assoc as 2 (assoc (nth as 2) :fl-unbox true)))))]))
 
+(def ^:private array-rules
+  "[op arity array-kinds lower] rows for array-invoke, tried in order: an
+  aget/aset/alength/aclone of that arity on an array hinted one of those kinds
+  is lowered by (lower node1 ars)."
+  [["aget" 2 #{:doubles :floats} fl-aget]
+   ;; (aget ^longs/^ints/^bytes/^objects a i) -> the direct backing read
+   ;; (jolt-vaget), skipping jolt-nth's index nil-check, coercion and
+   ;; pvec/string/cseq/record dispatch walk. NO result kind: an int/long array
+   ;; widens past the fixnum range, so an element is not provably a fixnum.
+   ["aget" 2 boxed-akinds (fn [node1 _] [nil (assoc node1 :v-aget true)])]
+   ;; (alength a) -> jolt-valength, skipping jolt-count's dispatch walk. A real
+   ;; array's length is a fixnum, so the result is :long and a loop test stays
+   ;; unboxed. A lying hint still gets jolt-alength's answer.
+   ["alength" 1 length-akinds (fn [node1 _] [:long (assoc node1 :v-alength true)])]
+   ;; (aclone a) -> jolt-vaclone: a read through the hint, so nil is the
+   ;; JVM's NullPointerException as it is for alength and aget, where the
+   ;; unhinted aclone puns nil.
+   ["aclone" 1 length-akinds (fn [node1 _] [nil (assoc node1 :v-aclone true)])]
+   ;; (aset ^longs/^ints/^objects a i v) -> the direct backing write, returning
+   ;; the stored value (JVM contract). ^bytes has its own row below rather
+   ;; than joining this one: it is the one kind that NARROWS at the store, and
+   ;; jolt-vaset answers its argument, not what was stored.
+   ["aset" 3 boxed-aset-kinds (fn [node1 _] [nil (assoc node1 :v-aset true)])]
+   ;; (aset ^bytes a i v) -> jolt-baset, which stores an in-range fixnum into
+   ;; the bytevector directly and hands everything else (a flonum, a bignum, an
+   ;; out-of-range value, a boxed backing, a lying hint) to the generic seam
+   ;; that narrows it.
+   ;;
+   ;; NO result kind, for the reason :v-aget has none: the stored byte IS a
+   ;; fixnum when the array really is one, but a lying ^bytes hint reaches the
+   ;; generic seam, which answers whatever that array's kind holds — so an
+   ;; element is not provably a fixnum and the surrounding arithmetic must not
+   ;; be told it is.
+   ["aset" 3 #{:bytes} (fn [node1 _] [nil (assoc node1 :b-aset true)])]
+   ["aset" 3 #{:doubles :floats} fl-aset]])
+
 (defn- array-invoke
-  "An aget/aset on a hinted array, lowered to its direct read or write, or nil."
+  "An aget/aset/alength/aclone on a hinted array, lowered to its direct read or
+  write (array-rules), or nil."
   [nm n node1 ars]
   (let [akind (when (pos? n) (nth (nth ars 0) 0))]
-    (cond
-      (and (= nm "aget") (= n 2) (contains? #{:doubles :floats} akind))
-      (fl-aget node1 ars)
-      ;; (aget ^longs/^ints/^bytes/^objects a i) -> the direct backing read
-      ;; (jolt-vaget), skipping jolt-nth's index nil-check, coercion and
-      ;; pvec/string/cseq/record dispatch walk. NO result kind: an int/long array
-      ;; widens past the fixnum range, so an element is not provably a fixnum.
-      (and (= nm "aget") (= n 2) (contains? boxed-akinds akind))
-      [nil (assoc node1 :v-aget true)]
-      ;; (alength a) -> jolt-valength, skipping jolt-count's dispatch walk. A real
-      ;; array's length is a fixnum, so the result is :long and a loop test stays
-      ;; unboxed. A lying hint still gets jolt-alength's answer.
-      (and (= nm "alength") (= n 1) (contains? length-akinds akind))
-      [:long (assoc node1 :v-alength true)]
-      ;; (aset ^longs/^ints/^objects a i v) -> the direct backing write, returning
-      ;; the stored value (JVM contract). ^bytes has its own clause below rather
-      ;; than joining this one: it is the one kind that NARROWS at the store, and
-      ;; jolt-vaset answers its argument, not what was stored.
-      (and (= nm "aset") (= n 3) (contains? boxed-aset-kinds akind))
-      [nil (assoc node1 :v-aset true)]
-      ;; (aset ^bytes a i v) -> jolt-baset, which stores an in-range fixnum into
-      ;; the bytevector directly and hands everything else (a flonum, a bignum, an
-      ;; out-of-range value, a boxed backing, a lying hint) to the generic seam
-      ;; that narrows it.
-      ;;
-      ;; NO result kind, for the reason :v-aget has none: the stored byte IS a
-      ;; fixnum when the array really is one, but a lying ^bytes hint reaches the
-      ;; generic seam, which answers whatever that array's kind holds — so an
-      ;; element is not provably a fixnum and the surrounding arithmetic must not
-      ;; be told it is.
-      (and (= nm "aset") (= n 3) (= :bytes akind))
-      [nil (assoc node1 :b-aset true)]
-      (and (= nm "aset") (= n 3) (contains? #{:doubles :floats} akind))
-      (fl-aset node1 ars)
-      :else nil)))
+    (some (fn [[op arity kinds lower]]
+            (when (and (= nm op) (= n arity) (contains? kinds akind))
+              (lower node1 ars)))
+          array-rules)))
 
 ;; (nth coll i) / (get coll i) with a proven-:long index (a loop counter, a
 ;; literal): the back end tests for a vector and reads it inline, falling back to
@@ -604,14 +655,62 @@
       [nil (assoc node1 :lng-op (if (= nm "quot") "jolt-pquot" "jolt-prem"))]
       :else [nil node1])))
 
+;; --- ^double/^long-hinted let/loop locals (jolt-3h7.3) ------------------------
+;; On the JVM a ^double or ^long hint on a let or loop local whose init is an
+;; Object does not convert the value -- (str x), (identity x) and (class x) see
+;; what the init answered -- but every primitive arithmetic USE unboxes it with
+;; RT.doubleCast / RT.longCast of an Object: (let [^double x (first [2])] (* x x))
+;; is 4.0, (let [^long x (first [2.5])] (* x x)) is 4, and over a string either
+;; throws ClassCastException. jolt used to ignore the hint (4, 6.25).
+;; So, as Baker's Nimble inferencer inserts a check where a declaration can't be
+;; proven (sec. 6.6), each such use is wrapped in the checked cast a ^double or
+;; ^long PARAMETER takes (jolt->fl / jolt->fx: a char is not a Number there,
+;; a double past the long range is "Value out of range for long"), which is both
+;; the JVM's answer and a proven kind the fl/fx ops can take.
+;;
+;; The analyzer marks each read of such a binding :dcast <kind> (hints.clj
+;; binding-unbox-kind), so the mark follows the binding, not its name: a later
+;; rebinding of the name is not cast, and a later binding's init that reads it
+;; is. A use whose kind the init already proved needs no cast.
+(defn- dcast-use? [a tenv]
+  (and (= :local (get a :op)) (get a :dcast) (nil? (get tenv (get a :name)))))
+;; The JVM inlines these to a Numbers (or Util) method with a primitive overload,
+;; so only at these arities does a hinted operand unbox: (+ x) and (* x) are the
+;; argument itself. `=` unboxes a ^long operand (Util.equiv(long,long) and
+;; Numbers.equal agree with = over the cast) but a ^double one is left alone
+;; (Util.equiv(double,double) is numeric ==, which the generic = over a cast
+;; would not be). The bit ops have only long overloads.
+(defn- dcast-arity? [kind nm n]
+  (cond (contains? #{"+" "*" "min" "max" "unchecked-add" "unchecked-multiply" "/"} nm) (>= n 2)
+        (contains? #{"-" "unchecked-subtract"} nm) (>= n 1)
+        (contains? #{"inc" "dec" "unchecked-inc" "unchecked-dec" "unchecked-negate"
+                     "zero?" "pos?" "neg?"} nm) (= n 1)
+        (contains? #{"<" ">" "<=" ">=" "==" "quot" "rem"} nm) (= n 2)
+        (not= kind :long) false
+        (contains? #{"bit-and" "bit-or" "bit-xor" "bit-and-not"} nm) (>= n 2)
+        (contains? #{"=" "bit-shift-left" "bit-shift-right" "unsigned-bit-shift-right"} nm) (= n 2)
+        (= "bit-not" nm) (= n 1)
+        :else false))
+(defn- dcast-arg [nm n tenv]
+  (fn [a] (if (and (dcast-use? a tenv) (dcast-arity? (get a :dcast) nm n))
+            (coerce-node (get a :dcast) a)
+            a)))
+(defn- dcast-args [node tenv]
+  (let [fnode (get node :fn) args (get node :args)]
+    (if (and (= :var (get fnode :op)) (= "clojure.core" (get fnode :ns))
+             (some (fn [a] (dcast-use? a tenv)) args))
+      (assoc node :args (mapv (dcast-arg (get fnode :name) (count args) tenv) args))
+      node)))
+
 (defn- an-invoke
   "Annotate an :invoke with its numeric kind. An arithmetic core op specializes to
   the Chez fl*/fx* op only when every operand is the same kind (:double or :long),
   except an integer literal is :wild — valid in either — so (+ ^double x 2) stays
   double. A call to a ^double/^long-returning var yields that kind without lowering
   the call (its body already coerces the return)."
-  [node tenv]
-  (let [fnode (get node :fn)
+  [node0 tenv]
+  (let [node (dcast-args node0 tenv)
+        fnode (get node :fn)
         nm (when (and (= :var (get fnode :op)) (= "clojure.core" (get fnode :ns)))
              (get fnode :name))
         fnode' (nth (an fnode tenv) 1)
@@ -636,7 +735,7 @@
       (get fnode :num-ret)
       (let [k (get fnode :num-ret)]
         [k (if (or (= k :double) (= k :float)) (assoc node1 :num-ret-guard k) node1)])
-      (nil? nm) (or (math-invoke fnode node1 ars n) [nil node1])
+      (nil? nm) (or (math-invoke fnode node1 ars n) (jvm-prim-ret-kind node1) [nil node1])
       :else (or (array-invoke nm n node1 ars)
                 (indexed-invoke nm n node1 ars)
                 (core-kind-invoke nm n node1 ars)
@@ -696,13 +795,17 @@
         lk (loop-kinds names ik (get node :body) tenv)
         te (reduce (fn [t i] (rebind-boxed (assoc t (nth names i) (nth lk i)) (nth names i) false))
                    tenv (range (count names)))]
+    ;; :loop-kinds: what each binding settled as, for Tier-0's loop OSR to cast
+    ;; the values it enters the compiled loop with (interp.ss t0-osr-source),
+    ;; which a literal init would otherwise have typed
     [nil (assoc node
                 :bindings (nth inits 1)
+                :loop-kinds lk
                 :body (nth (an (get node :body) te) 1))]))
 
 (defn- an-if [node tenv]
   (let [tr (an (get node :test) tenv)
-        thn (an (get node :then) tenv)
+        thn (an (get node :then) (then-env (get node :test) tenv))
         els (an (get node :else) tenv)
         tk (nth thn 0) ek (nth els 0)]
     [(if (= tk ek) tk nil)
@@ -762,8 +865,9 @@
       ;; a proven-receiver interop call answering a fixnum is a :long operand, so
       ;; (+ (.length s) 1) lowers to the fx path rather than generic jolt-n+.
       (= op :host-call)
-      [(interop-fx-kind (get node :target-type) (get node :method))
-       (map-ir-children (fn [c] (nth (an c tenv) 1)) node)]
+      (let [node1 (map-ir-children (fn [c] (nth (an c tenv) 1)) node)]
+        (or (jvm-prim-ret-kind node1)
+            [(interop-fx-kind (get node :target-type) (get node :method)) node1]))
       ;; every other op introduces no bindings and isn't numeric: descend with the
       ;; same env to specialize nested arithmetic, no kind.
       :else [nil (map-ir-children (fn [c] (nth (an c tenv) 1)) node)])))

@@ -454,17 +454,31 @@
 (register-empty-arm! jolt-lazyseq? (lambda (x) (jolt-empty? (jolt-seq x))))
 (define %ls-nth jolt-nth)
 (set! jolt-nth (case-lambda
-  ((coll i)   (if (jolt-lazyseq? coll) (%ls-nth (jolt-seq coll) i)   (%ls-nth coll i)))
-  ((coll i d) (if (jolt-lazyseq? coll) (%ls-nth (jolt-seq coll) i d) (%ls-nth coll i d)))))
+  ;; an empty lazy seq realizes to nil, but it is still a Sequential: RT.nthFrom
+  ;; walks it and throws, where (nth nil i) is nil
+  ((coll i)   (if (jolt-lazyseq? coll)
+                  (let ((s (jolt-seq coll)))
+                    (%ls-nth (if (jolt-nil? s) jolt-empty-list s) i))
+                  (%ls-nth coll i)))
+  ;; a negative index answers d unrealized (RT.nthFrom tests it first)
+  ((coll i d) (if (jolt-lazyseq? coll)
+                  (%ls-nth (if (and (real? i) (< i 0)) jolt-empty-list (jolt-seq coll)) i d)
+                  (%ls-nth coll i d)))))
 ;; a lazy seq prints as its realized seq — force, then re-dispatch through the
 ;; printer. An empty realized lazy seq is still a sequence, printing "()" (like a
 ;; JVM LazySeq), not "nil" — so (lazy-seq nil) and (rest '(1)) render "()".
+;; Past *print-level* it is "#" before anything is forced, as print-sequential
+;; checks the level first: an empty seq still prints "#", and one whose next
+;; element would throw is never asked for it.
 (register-pr-str-arm! jolt-lazyseq?
-  (lambda (x) (let ((s (jolt-seq x))) (if (jolt-nil? s) "()" (jolt-pr-str s)))))
+  (lambda (x) (if (jolt-print-hash?) "#"
+                  (let ((s (jolt-seq x))) (if (jolt-nil? s) "()" (jolt-pr-str s))))))
 (register-pr-readable-arm! jolt-lazyseq?
-  (lambda (x) (let ((s (jolt-seq x))) (if (jolt-nil? s) "()" (jolt-pr-readable s)))))
+  (lambda (x) (if (jolt-print-hash?) "#"
+                  (let ((s (jolt-seq x))) (if (jolt-nil? s) "()" (jolt-pr-readable s))))))
 (register-pr-stream-arm! jolt-lazyseq?
-  (lambda (p x) (let ((s (jolt-seq x))) (if (jolt-nil? s) (put-string p "()") (pr-to! p s)))))
+  (lambda (p x) (if (jolt-print-hash?) (put-string p "#")
+                    (let ((s (jolt-seq x))) (if (jolt-nil? s) (put-string p "()") (pr-to! p s))))))
 (register-str-render! jolt-lazyseq?
   (lambda (x) (let ((s (jolt-seq x))) (if (jolt-nil? s) "()" (jolt-str-render-one s)))))
 

@@ -18,11 +18,9 @@
 
 (defn constantly [x] (fn [& args] x))
 
-;; neg? throws on non-numbers via <, as Clojure's Numbers.isNeg does.
-(defn neg? [x] (< x 0))
-
-;; even?/odd? stay host primitives: (filter even? ...) is idiomatic-hot and the
-;; overlay versions cost an extra call layer per element (seq-pipe bench 4x).
+;; even?/odd?, like zero?/pos?/neg?, stay host primitives: (filter even? ...) is
+;; idiomatic-hot and the overlay versions cost an extra call layer per element
+;; (seq-pipe bench 4x).
 
 ;; Variadic bit ops — canonical Clojure arities folding the binary host op
 ;; (__bit-* seams). 2-arg call sites still compile to the native op via
@@ -97,14 +95,11 @@
 ;; makes (println …) through an OutputStreamWriter arrive at the stream beneath it.
 (defn println [& xs] (apply print xs) (__append "\n") (when *flush-on-newline* (flush)) nil)
 
-;; Transient accumulation (canonical JVM form): assoc! into a native-backed
-;; scratch table per element, then persistent! bulk-builds the HAMT once —
-;; instead of a fresh persistent assoc (full trie-path rebuild) per element.
-;; A transient map canonicalizes collection keys (it is canon-keyed, like a
-;; PHM), so counting/grouping by collection value still works across map reps.
+;; Single-pass native transient accumulation: hashes and descends the HAMT once
+;; per element, updating owned transient entry pairs in place and iterating pvec
+;; leaves / chunked seqs directly (while honoring IReduceInit and custom colls).
 (defn frequencies [coll]
-  (persistent!
-    (reduce (fn [counts x] (assoc! counts x (inc (get counts x 0)))) (transient {}) coll)))
+  (jolt.host/frequencies coll))
 
 ;; Buckets are transient vectors, not persistent ones: the JVM form rebuilds the
 ;; bucket's persistent vector per element (conj (get ret k []) x), an O(log n)
@@ -172,8 +167,38 @@
          v)))))
 
 ;; Function combinators (pure HOFs).
-(defn juxt [& fs]
-  (fn [& args] (mapv (fn [f] (apply f args)) fs)))
+;; Fixed arities matching JVM clojure.core/juxt so 1-3 fn juxtapositions and
+;; 0-3 arg calls avoid rest-seq, inner closure, mapv, transient, and apply.
+(defn juxt
+  ([f]
+   (fn
+     ([] [(f)])
+     ([x] [(f x)])
+     ([x y] [(f x y)])
+     ([x y z] [(f x y z)])
+     ([x y z & args] [(apply f x y z args)])))
+  ([f g]
+   (fn
+     ([] [(f) (g)])
+     ([x] [(f x) (g x)])
+     ([x y] [(f x y) (g x y)])
+     ([x y z] [(f x y z) (g x y z)])
+     ([x y z & args] [(apply f x y z args) (apply g x y z args)])))
+  ([f g h]
+   (fn
+     ([] [(f) (g) (h)])
+     ([x] [(f x) (g x) (h x)])
+     ([x y] [(f x y) (g x y) (h x y)])
+     ([x y z] [(f x y z) (g x y z) (h x y z)])
+     ([x y z & args] [(apply f x y z args) (apply g x y z args) (apply h x y z args)])))
+  ([f g h & fs]
+   (let [fs (cons f (cons g (cons h fs)))]
+     (fn
+       ([] (reduce (fn [acc f] (conj acc (f))) [] fs))
+       ([x] (reduce (fn [acc f] (conj acc (f x))) [] fs))
+       ([x y] (reduce (fn [acc f] (conj acc (f x y))) [] fs))
+       ([x y z] (reduce (fn [acc f] (conj acc (f x y z))) [] fs))
+       ([x y z & args] (reduce (fn [acc f] (conj acc (apply f x y z args))) [] fs))))))
 
 ;; The reference's every-pred and some-fn test predicates in a fixed order: for
 ;; the leading arities each predicate over every argument, (p1 x) (p1 y) (p2 x)
@@ -322,7 +347,7 @@
 ;; Returns a seq (JVM does), nil when n<=0 or coll is empty.
 (defn take-last [n coll]
   (let [c (vec coll) len (count c)]
-    (when (pos? len) (seq (subvec c (max 0 (- len n)))))))
+    (when (and (pos? len) (pos? n)) (seq (subvec c (max 0 (- len n)))))))
 
 ;; The JVM definition: a lazy seq (() when empty), not a vector.
 (defn drop-last
@@ -364,7 +389,12 @@
   ([f] (completing f identity))
   ([f cf] (fn ([] (f)) ([x] (cf x)) ([x y] (f x y)))))
 
-(defn abs [x] (if (neg? x) (- 0 x) x))
+;; A double or float is Math/abs of its double value, as the reference's
+;; DoubleOps answers: positive zero for -0.0, and a Double for a Float.
+(defn abs [x]
+  (if (float? x)
+    (Math/abs (double x))
+    (if (neg? x) (- 0 x) x)))
 
 (defn NaN? [x]
   (if (number? x) (not (== x x)) (throw (ClassCastException. "NaN? requires a number"))))
@@ -440,21 +470,25 @@
 (defn isa?
   ([child parent] (isa? (deref global-hierarchy) child parent))
   ([h child parent]
-   (or (= child parent)
-       ;; JVM class assignability (Object root + modeled clojure.lang/java.* ancestry),
-       ;; so a class-keyed multimethod / (isa? (class x) C) dispatches like the JVM.
-       (jolt.host/class-isa? child parent)
-       (contains? (get (get h :ancestors) child #{}) parent)
-       ;; a hierarchy relationship established on one of a class's supers
-       (and (class-tag? child)
-            (some (fn [s] (contains? (get (get h :ancestors) s #{}) parent))
-                  (jolt.host/class-supers child)))
-       (and (vector? parent) (vector? child)
-            (= (count parent) (count child))
-            (loop [ret true i 0]
-              (if (or (not ret) (= i (count parent)))
-                ret
-                (recur (isa? h (nth child i) (nth parent i)) (inc i))))))))
+   (let [anc (get h :ancestors)]
+    (or (= child parent)
+        ;; JVM class assignability (Object root + modeled clojure.lang/java.* ancestry),
+        ;; so a class-keyed multimethod / (isa? (class x) C) dispatches like the JVM.
+        (jolt.host/class-isa? child parent)
+        (contains? (get anc child #{}) parent)
+        ;; a hierarchy relationship established on one of a class's supers. None
+        ;; can be when the hierarchy derives nothing, as the global one usually
+        ;; doesn't: print-method's lookup asks this of every class it sees.
+        (and (seq anc)
+             (class-tag? child)
+             (some (fn [s] (contains? (get anc s #{}) parent))
+                   (jolt.host/class-supers child)))
+        (and (vector? parent) (vector? child)
+             (= (count parent) (count child))
+             (loop [ret true i 0]
+               (if (or (not ret) (= i (count parent)))
+                 ret
+                 (recur (isa? h (nth child i) (nth parent i)) (inc i)))))))))
 
 (defn parents
   ([tag] (parents (deref global-hierarchy) tag))

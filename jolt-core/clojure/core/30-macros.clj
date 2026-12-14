@@ -91,6 +91,115 @@
 (defn- protocol-key [sym]
   (or (jolt.host/protocol-key-of sym) (name sym)))
 
+;; deftype, defrecord, reify and extend-type/extend-protocol dispatch on names,
+;; not on a generated interface, so a head that names nothing at all used to
+;; expand anyway, its methods filed under a name no value ever carries: datahike's
+;; (defrecord DB ... data/EqualityPartition ...) loaded against a clojure.data
+;; with no such protocol (jolt-cad). The JVM resolves each head when it compiles
+;; the form, and this refuses what it would, with its messages:
+;;
+;;   - a bare name that is no protocol, var or class: "Unable to resolve symbol".
+;;     A class is what the analyzer takes as one: an :import (jolt records any
+;;     import, modelled or not), the default imports (all of which jolt
+;;     models), and the short name of any class jolt registers or deftype it
+;;     has seen (Map, StringWriter: the implicit imports, which the analyzer
+;;     also lets a bare reference reach). So this costs no program the JVM loads.
+;;   - ns/name whose namespace half is an undotted name that is no alias or
+;;     loaded namespace: "No such namespace". A DOTTED namespace that is not
+;;     loaded is let through: the JVM loads some at startup that jolt loads on
+;;     demand (data.priority-map names clojure.core.protocols/IKVReduce with no
+;;     require), and such a head keeps its bare name, the host interface's tag,
+;;     as before. One that is loaded, lacking the var: "No such var". Unlike a
+;;     qualified reference in code, which the analyzer may leave late-bound, a
+;;     head is read HERE: the key its methods are filed under is fixed as the
+;;     form expands, so a var that does not exist yet could never be the one
+;;     they dispatch on. jolt.host alone stays exempt, as everywhere.
+;;
+;; A dotted, unqualified name (java.util.RandomAccess, clojure.lang.IFn, a
+;; protocol's class spelling) stays accepted whether or not jolt models the
+;; class. The JVM would throw ClassNotFoundException for one that does not exist,
+;; but jolt cannot tell an interface it does not model from one that is not
+;; there, and libraries name unmodelled JVM interfaces routinely; their methods
+;; then answer by name, as they always have. *allow-unresolved-vars* lifts the
+;; check, as it does for any other reference.
+(defn- check-unresolved-impl-head [sym fail]
+  (let [ns-part (namespace sym)]
+    (if (nil? ns-part)
+      (when-not (or (some #{\.} (name sym)) (jolt.host/host-class-name? (name sym)))
+        (fail :analyze/unresolved-symbol
+              (str "Unable to resolve symbol: " (name sym) " in this context")
+              {:jolt.error/suggestions []}))
+      (let [target (or (get (ns-aliases *ns*) (symbol ns-part))
+                       (find-ns (symbol ns-part)))]
+        (cond
+          (and (nil? target) (not (some #{\.} ns-part)))
+          (fail :analyze/unknown-namespace (str "No such namespace: " ns-part)
+                {:jolt.error/namespace ns-part})
+          (and target (not= "jolt.host" (str (ns-name target))))
+          (fail :analyze/no-such-var (str "No such var: " sym)
+                {:jolt.error/namespace (str (ns-name target))}))))))
+
+;; A head that DOES resolve must resolve to a protocol, a class or a
+;; definterface (whose var definterface marks :jolt/interface). A var holding
+;; anything else is refused (:analyze/invalid-impl-head): in a protocol slot,
+;; "<value> is not a protocol", as the JVM's extend says (its deftype and reify
+;; die on a NullPointerException instead); for extend-type's type,
+;; "Unable to resolve classname", as the JVM says. An UNBOUND var is how a
+;; protocol defined earlier in the same fn, let or when body looks here: the
+;; defprotocol has not run when this form expands, so its key is not known.
+;; deftype, defrecord and reify refuse it, as the JVM does. extend-type and
+;; extend-protocol (slot :extend) do not: the JVM's extend reads the protocol
+;; at run time, so there the var is returned and the key is looked up when the
+;; form runs (extend-protocol-key). Before this, the methods filed under the
+;; bare name and every call answered "No implementation of method".
+(defn- check-var-impl-head [sym r slot fail]
+  (let [bound (bound? r)]
+    (cond
+      (or (:jolt/interface (meta r)) (and bound (jolt.host/class-object? @r))) nil
+      (and (= slot :extend) (not bound)) r
+      :else (fail :analyze/invalid-impl-head
+                  (cond (= slot :class) (str "Unable to resolve classname: " sym)
+                        bound (str @r " is not a protocol")
+                        :else (str r " is not a protocol: it is unbound when this form expands"))
+                  {:jolt.error/var (str r)}))))
+
+(defn- check-impl-head
+  ([sym] (check-impl-head sym :protocol))
+  ([sym slot]
+   (when (and (symbol? sym)
+              (not (jolt.host/protocol-key-of sym))
+              (not (jolt.host/allow-unresolved-vars?)))
+     (let [r (try (clojure.core/resolve sym) (catch Throwable _ nil))
+           fail (fn [kind msg extra]
+                  (throw (ex-info msg (merge {:jolt.error/kind kind
+                                              :jolt.error/type :analysis-error
+                                              :jolt.error/symbol (str sym)
+                                              :jolt.error/ns (str *ns*)}
+                                             extra))))]
+       (cond
+         (nil? r) (check-unresolved-impl-head sym fail)
+         (var? r) (check-var-impl-head sym r slot fail))))))
+
+;; The head as protocol-key files it, once check-impl-head has let it through.
+(defn- checked-protocol-key [sym]
+  (check-impl-head sym)
+  (protocol-key sym))
+
+;; extend-type's protocol key: the key itself, or, for a var still unbound when
+;; the form expands (a defprotocol earlier in the same body), a form that looks
+;; the key up when the extend runs and, if the var holds no protocol by then,
+;; throws what the JVM's extend does: "1 is not a protocol", or
+;; "Unbound: #'user/P is not a protocol".
+(defn- extend-protocol-key [sym]
+  (let [v (check-impl-head sym :extend)]
+    (if v
+      (let [fq (symbol (subs (str v) 2))]
+        `(or (jolt.host/protocol-key-of '~fq)
+             (throw (IllegalArgumentException.
+                     (str (if (bound? (var ~fq)) @(var ~fq) ~(str "Unbound: " v))
+                          " is not a protocol")))))
+      (protocol-key sym))))
+
 ;; instance? stays a MACRO: jolt class names (and host-shim class names registered
 ;; via __register-class-ctor!) don't uniformly evaluate to values, so a bare
 ;; class-name symbol is passed QUOTED to the ctx-capturing checker. A LIST in type
@@ -219,14 +328,17 @@
          (with-open ~(vec (drop 2 bindings)) ~@body)
          (finally (__close ~(first bindings)))))))
 
-;; Binds *math-context*; BigDecimal arithmetic in the dynamic scope rounds its
-;; results to the precision with the rounding mode (default HALF_UP, like
-;; java.math.MathContext).
+;; Binds *math-context* to a java.math.MathContext, expanding as the JVM's does;
+;; BigDecimal arithmetic in the dynamic scope rounds its results to it (default
+;; HALF_UP, MathContext's). The rounding mode names a RoundingMode field; a
+;; keyword spelling (:half-even) is accepted too and names the same field.
 (defmacro with-precision [precision & exprs]
-  (let [[rounding body] (if (= :rounding (first exprs))
-                          [(second exprs) (drop 2 exprs)]
-                          ['HALF_UP exprs])]
-    `(binding [clojure.core/*math-context* {:precision ~precision :rounding '~rounding}]
+  (let [[body rm] (if (= :rounding (first exprs))
+                    (let [r (second exprs)
+                          r (if (keyword? r) (symbol (.toUpperCase (.replace (name r) "-" "_"))) r)]
+                      [(drop 2 exprs) `((. java.math.RoundingMode ~r))])
+                    [exprs nil])]
+    `(binding [clojure.core/*math-context* (java.math.MathContext. ~precision ~@rm)]
        ~@body)))
 
 (defmacro with-bindings [binding-map & body]
@@ -259,8 +371,8 @@
       (throw (new IllegalArgumentException
                   (str "defonce takes a name, an optional docstring and an init: "
                        "(defonce " n-str " doc-string? init)"))))
-    `(if-let [v# (jolt.host/find-var ~ns-str ~n-str)]
-       v#
+    `(if (jolt.host/find-var ~ns-str ~n-str)
+       nil
        ~(clojure.core/if doc
           `(def ~name ~doc ~expr)
           `(def ~name ~expr)))))
@@ -313,9 +425,10 @@
 (defmacro while [test & body]
   `(loop [] (when ~test ~@body (recur))))
 
+;; n goes through long, as the reference's does: (dotimes [i 2.5] …) runs twice.
 (defmacro dotimes [bindings & body]
   (let [i (bindings 0) n (bindings 1)]
-    `(let [n# ~n]
+    `(let [n# (long ~n)]
        (loop [~i 0]
          (when (< ~i n#) ~@body (recur (inc ~i)))))))
 
@@ -652,7 +765,19 @@
         arts' (if (vector? (first arts)) (do-art arts) (map do-art arts))]
     (concat (list head) (when named? (list fname)) arts')))
 
+;; A rewritten list keeps the reader position of the list it replaces, so a
+;; method body's calls report their own lines in a backtrace, and the runtime
+;; specializer has the positions to give an inlined copy (#1861). Rebuilt by
+;; map, every list lost it.
+(declare rewrite-field-access*)
 (defn- rewrite-field-access [mplace inst shadowed form]
+  (let [r (rewrite-field-access* mplace inst shadowed form)
+        m (when (seq? form) (meta form))]
+    (if (and m (:line m) (seq? r) (not (identical? r form)))
+      (with-meta (apply list r) (merge m (meta r)))
+      r)))
+
+(defn- rewrite-field-access* [mplace inst shadowed form]
   (let [rw (fn [x] (rewrite-field-access mplace inst shadowed x))
         h (form-head-name form)]
     (cond
@@ -784,7 +909,7 @@
 (declare distinct) ; 40-lazy.clj; a defmacro body may reach ahead, a defn may not
 (defn- inline-impl-registrations [tname by-name groups]
   (mapcat (fn [g]
-            (let [proto (protocol-key (first g))
+            (let [proto (checked-protocol-key (first g))
                   names (distinct (map (fn [spec] (name (first spec))) (rest g)))]
               (cons `(register-inline-protocol! ~(name tname) ~proto)
                     (map (fn [nm]
@@ -837,7 +962,7 @@
                                                specs)))
                            {} (merge-method-specs (type-class-file tname) (mapcat rest groups)))]
     `(do
-       (def ~tname (make-deftype-ctor (quote ~tname) [~@field-kws] [~@field-tags] [~@field-muts]))
+       (def ~tname (make-deftype-ctor (quote ~tname) [~@field-kws] [~@field-tags] [~@field-muts] (quote ~(map meta fields))))
        (def ~arrow ~tname)
        ~@(inline-impl-registrations tname by-name groups)
        ~tname)))
@@ -980,6 +1105,10 @@
         ;; registration all key on one string.
         pkey (str *ns* "/" (name pname))]
     `(do
+       ;; before the def, while a protocol with no var yet (its ns removed, its
+       ;; name unmapped) can still tell itself apart from a re-evaluation: it
+       ;; starts with no extensions (protocols.ss protocol-fresh-def!)
+       (protocol-fresh-def! ~pkey ~(name pname))
        (def ~(if pdoc (with-meta pname (assoc (meta pname) :doc pdoc)) pname)
          ;; :sigs is nil, not {}, for a protocol with no methods — the JVM's
          ;; (when sigs ..) leaves the key present with a nil value.
@@ -1066,7 +1195,9 @@
   ;; (extend-type T P1 (m1 [_] ..) P2 (m2 [_] ..)) — a bare symbol switches the
   ;; current protocol (like reify), so multiple protocols extend in one form.
   ;; tsym may be a symbol/nil (name resolved at compile time) or a computed class
-  ;; expression like (Class/forName "[B") — bind its runtime name once.
+  ;; expression like (Class/forName "[B") — bind its runtime name once. A type
+  ;; symbol naming nothing is refused as a protocol head is (check-impl-head).
+  (check-impl-head tsym :class)
   (let [literal? (or (nil? tsym) (symbol? tsym))
         tn (gensym "tname")
         tref (if literal? (if (nil? tsym) "nil" (name tsym)) tn)
@@ -1076,7 +1207,7 @@
                    forms
                    (let [x (first items)]
                      (if (symbol? x)
-                       (recur (rest items) (protocol-key x) forms)
+                       (recur (rest items) (extend-protocol-key x) forms)
                        (recur (rest items) proto
                               (conj forms
                                     `(register-method ~tref ~proto ~(name (first x))
@@ -1184,7 +1315,7 @@
 ;; definterface is JVM-only; bind the name to a marker and return the name (not a
 ;; var), matching the JVM where definterface yields the interface Class.
 (defmacro definterface [name-sym & body]
-  `(do (def ~name-sym {}) (quote ~name-sym)))
+  `(do (def ~(vary-meta name-sym assoc :jolt/interface true) {}) (quote ~name-sym)))
 
 ;; Compiler.trimGenID: s up to its last "__", if it has one. Plain seq fns, not
 ;; String methods: the macro runs on every host.
@@ -1203,7 +1334,9 @@
         pos (meta form)
         nsm (munge (str *ns*))]
     (if (and spell id)
-      (str (cond (= o :top) (str nsm "$eval" (id pos))
+      ;; a top-level reify's own form tells it apart once lines are relative
+      ;; (jolt.analyzer/objx-pos-id)
+      (str (cond (= o :top) (str nsm "$eval" (id (when (map? pos) (assoc pos :jolt.analyzer/form-hash (hash form)))))
                  (vector? o) (trim-gen-id (spell o))
                  :else nsm)
            "$reify__" (id pos))
@@ -1241,7 +1374,7 @@
     ;; reify class: a protocol redefined after that is not the one the site
     ;; implements (records-dispatch.ss reify-site-shape)
     `(make-reified-at
-       (jolt.host/load-time-value (jolt.host/reify-site-shape [[~@order] [~@(map protocol-key protos)] ~cls]))
+       (jolt.host/load-time-value (jolt.host/reify-site-shape [[~@order] [~@(map checked-protocol-key protos)] ~cls]))
        ~@(map (fn [k] `(fn ~@(map (fn [x] `(~(vary-meta (nth x 1) assoc :jolt/type-method true :jolt/objx cls) ~@(method-recur-body (nth x 1) (body-sym-names (drop 2 x)) (drop 2 x))))
                                   (get methods k))))
               order))))
@@ -1315,7 +1448,7 @@
                                      ~ctor ~m)
                          `(reduce-kv assoc ~ctor ~m)))))
        ~@(mapcat (fn [g]
-                   (let [proto (protocol-key (first g))
+                   (let [proto (checked-protocol-key (first g))
                          names (distinct (map (fn [spec] (name (first spec))) (rest g)))]
                      (cons `(register-inline-protocol! ~(name name-sym) ~proto)
                            (map (fn [nm]
@@ -1323,7 +1456,7 @@
                                                            (fn ~@(map (fn [c] (type-method-clause (cons (vary-meta (first c) assoc :jolt/type-name (name name-sym)) (rest c))))
                                                                       (get by-name nm)))))
                                 names))))
-                 groups))))
+                 groups) ~name-sym)))
 
 ;; --- laziness --------------------------------------------------------------
 ;; lazy-seq / lazy-cat moved to the 00-syntax tier: the seq/coll tiers (10-seq,
@@ -1374,3 +1507,53 @@
 
 (defn eduction [& args]
   (->Eduction (apply comp (butlast args)) (last args)))
+
+;; bean — a value's JavaBean properties as a read-only map, Clojure's own design:
+;; GETTERS is {property-keyword -> no-arg fn} (jolt.host/bean-getters: a host
+;; class's getX/isX members, plus :class), and a property is read only when it is
+;; looked up or walked, as the reference's proxy reads it, so a getter that
+;; changes state or blocks runs when asked, not when the bean is made. Changing
+;; it (assoc, dissoc, conj) gives a plain map of every property read once.
+;; java.util.Map + MapEquivalence: a map compares equal to it, as to the JVM's
+;; APersistentMap proxy. The type and its factory are private, the JVM's bean
+;; class being an anonymous proxy.
+(deftype BeanMap [getters]
+  clojure.lang.ILookup
+  (valAt [_ k] (when-let [g (get getters k)] (g)))
+  (valAt [_ k d] (if-let [g (get getters k)] (g) d))
+  clojure.lang.Associative
+  (containsKey [_ k] (contains? getters k))
+  (entryAt [_ k] (when-let [g (get getters k)] (clojure.lang.MapEntry/create k (g))))
+  (assoc [this k v] (assoc (into {} (seq this)) k v))
+  clojure.lang.IPersistentMap
+  (without [this k] (dissoc (into {} (seq this)) k))
+  clojure.lang.IPersistentCollection
+  (count [_] (count getters))
+  (cons [this x] (conj (into {} (seq this)) x))
+  (empty [_] {})
+  (equiv [this o] (= (into {} (seq this)) o))
+  clojure.lang.Counted
+  clojure.lang.MapEquivalence
+  java.util.Map
+  (size [_] (count getters))
+  (get [this k] (.valAt this k))
+  clojure.lang.IHashEq
+  (hasheq [this] (hash (into {} (seq this))))
+  clojure.lang.Seqable
+  (seq [_]
+    ((fn step [ks]
+       (lazy-seq
+        (when-let [s (seq ks)]
+          (cons (clojure.lang.MapEntry/create (first s) ((get getters (first s))))
+                (step (rest s))))))
+     (keys getters)))
+  clojure.lang.IFn
+  (invoke [this k] (.valAt this k))
+  (invoke [this k d] (.valAt this k d)))
+(alter-meta! #'BeanMap assoc :private true)
+(alter-meta! #'->BeanMap assoc :private true)
+
+;; A map is its own bean (a documented divergence: the JVM answers the map
+;; class's properties, :empty and :class).
+(defn bean [x]
+  (if (map? x) x (->BeanMap (jolt.host/bean-getters x))))
